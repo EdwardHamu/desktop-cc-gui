@@ -14,4 +14,9 @@ describe("chat column alignment", () => {
   it("preserves the virtual rows' ten-pixel text insets", () => {
     expect(source("./MessageTimeline.tsx")).toMatch(/left: 10,\s+right: 10,/);
   });
+  it("retains the drop hint alongside the fork's queue typography", () => {
+    const footer = source("./ConversationFooter.tsx");
+    expect(footer).toContain('t("chat.dropFilesHint")');
+    expect(footer).toMatch(/<MessageQueue[^>]+className="conversation-footer-text mx-auto w-full max-w-3xl text-text-primary"/);
+  });
 });
