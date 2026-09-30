@@ -3,6 +3,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
+use super::plan_review::PlanReview;
 
 #[derive(Debug)]
 pub enum EngineEvent {
@@ -76,6 +77,27 @@ pub enum EngineEvent {
     /// A parked question no longer needs an answer (the CLI cancelled it or
     /// the run settled): the UI resolves the card without a choice.
     QuestionSettled { request_id: String },
+    /// 计划草稿的流式预览:正文不完整,任何批准路径都必须拒绝。
+    /// `replace` = 引擎给的是全量快照(如 ACP plan.entries),否则追加。
+    PlanDraft {
+        plan_id: String,
+        text: String,
+        replace: bool,
+    },
+    /// 完整计划到达并等待人工审批。`record` 是审批事实(落盘 + 下发);
+    /// `context` 是不透明的原生回复上下文,只停在后端注册表,永不下发
+    /// 前端(前端不能提交任意原生 RPC 方法、路径或审批 token)。
+    PlanReviewReady {
+        record: Box<PlanReview>,
+        context: Value,
+    },
+    /// 一个计划版本不再可审批(被取代/过期/取消/已决策):卡片按 status
+    /// 落定。与 QuestionSettled 同级,不复用——approve 不是问答字符串选项。
+    PlanReviewSettled {
+        plan_id: String,
+        revision: i64,
+        status: String,
+    },
     /// Context compaction started/ended (omp `auto_compaction_start/end`,
     /// forwarded by rpc-ui). Not terminal: the turn keeps running after the
     /// summary swap. The UI shows a live "compacting" indicator; `reason`
@@ -122,6 +144,25 @@ pub struct TodoItem {
     pub id: Option<String>,
     pub content: String,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl TodoItem {
+    pub fn new(content: impl Into<String>, status: impl Into<String>) -> Self {
+        Self {
+            id: None,
+            content: content.into(),
+            status: status.into(),
+            phase: None,
+            reason: None,
+            detail: None,
+        }
+    }
 }
 /// `replace: true` is a full snapshot of the todo list; `false` is a patch
 /// the frontend applies by matching on `content`.
@@ -217,6 +258,10 @@ pub(crate) fn parse_todo_result(result: &Value) -> Option<TodosPayload> {
         .and_then(Value::as_array)?;
     let mut items = Vec::new();
     for phase in phases {
+        let phase_name = phase
+            .get("name")
+            .or_else(|| phase.get("phase"))
+            .and_then(Value::as_str);
         let Some(tasks) = phase.get("tasks").and_then(Value::as_array) else {
             continue;
         };
@@ -230,10 +275,16 @@ pub(crate) fn parse_todo_result(result: &Value) -> Option<TodosPayload> {
                 continue;
             };
             let status = todo_status(task.get("status").and_then(Value::as_str));
+            let phase = phase_name.or_else(|| task.get("phase").and_then(Value::as_str)).map(str::to_string);
+            let reason = task.get("blocker").or_else(|| task.get("reason")).and_then(Value::as_str).map(str::to_string);
+            let detail = task.get("detail").or_else(|| task.get("description")).and_then(Value::as_str).map(str::to_string);
             items.push(TodoItem {
                 id: None,
                 content: content.to_string(),
                 status: status.to_string(),
+                phase,
+                reason,
+                detail,
             });
         }
     }
@@ -300,11 +351,7 @@ pub(crate) fn parse_todo_args(args: &Value) -> Option<TodosPayload> {
         return None;
     }
 
-    let pending_item = |content: &str| TodoItem {
-        id: None,
-        content: content.to_string(),
-        status: "pending".to_string(),
-    };
+    let pending_item = |content: &str| TodoItem::new(content, "pending");
     // `list` phases, each with an `items` string array, flattened.
     let phase_items = |args: &Value| -> Vec<TodoItem> {
         args.get("list")
@@ -312,10 +359,27 @@ pub(crate) fn parse_todo_args(args: &Value) -> Option<TodosPayload> {
             .map(|phases| {
                 phases
                     .iter()
-                    .filter_map(|phase| phase.get("items").and_then(Value::as_array))
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(pending_item)
+                    .flat_map(|phase| {
+                        let phase_name = phase
+                            .get("phase")
+                            .or_else(|| phase.get("name"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        phase
+                            .get("items")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(move |content| TodoItem {
+                                id: None,
+                                content: content.to_string(),
+                                status: "pending".to_string(),
+                                phase: phase_name.clone(),
+                                reason: None,
+                                detail: None,
+                            })
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -339,6 +403,9 @@ pub(crate) fn parse_todo_args(args: &Value) -> Option<TodosPayload> {
                     id,
                     content: content.to_string(),
                     status: status.to_string(),
+                    phase: entry.get("phase").and_then(Value::as_str).map(str::to_string),
+                    reason: entry.get("reason").or_else(|| entry.get("blocker")).and_then(Value::as_str).map(str::to_string),
+                    detail: entry.get("detail").or_else(|| entry.get("description")).and_then(Value::as_str).map(str::to_string),
                 })
             })
             .collect();
@@ -357,11 +424,15 @@ pub(crate) fn parse_todo_args(args: &Value) -> Option<TodosPayload> {
     {
         if args.get("taskId").is_none() && args.get("op").is_none() {
             let status = todo_status(args.get("status").and_then(Value::as_str));
+            let detail = args.get("description").or_else(|| args.get("detail")).and_then(Value::as_str).map(str::to_string);
             return Some(TodosPayload {
                 items: vec![TodoItem {
                     id: None,
                     content: subject.to_string(),
                     status: status.to_string(),
+                    phase: None,
+                    reason: None,
+                    detail,
                 }],
                 replace: false,
             });
@@ -369,27 +440,33 @@ pub(crate) fn parse_todo_args(args: &Value) -> Option<TodosPayload> {
     }
 
     // TaskUpdate tool call support: MUST have `taskId`
-    if let Some(task_id) = args
-        .get("taskId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let content = args
-            .get("subject")
+    if args.get("op").is_none() {
+        if let Some(task_id) = args
+            .get("taskId")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("");
-        let status = todo_status(args.get("status").and_then(Value::as_str));
-        return Some(TodosPayload {
-            items: vec![TodoItem {
-                id: Some(task_id.to_string()),
-                content: content.to_string(),
-                status: status.to_string(),
-            }],
-            replace: false,
-        });
+        {
+            let content = args
+                .get("subject")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("");
+            let status = todo_status(args.get("status").and_then(Value::as_str));
+            let detail = args.get("description").or_else(|| args.get("detail")).and_then(Value::as_str).map(str::to_string);
+            return Some(TodosPayload {
+                items: vec![TodoItem {
+                    id: Some(task_id.to_string()),
+                    content: content.to_string(),
+                    status: status.to_string(),
+                    phase: None,
+                    reason: None,
+                    detail,
+                }],
+                replace: false,
+            });
+        }
     }
 
     let op = args.get("op").and_then(Value::as_str)?;
@@ -428,11 +505,17 @@ pub(crate) fn parse_todo_args(args: &Value) -> Option<TodosPayload> {
                 "unblock" => "pending",
                 _ => "dropped",
             };
+            let phase = args.get("phase").and_then(Value::as_str).map(str::to_string);
+            let reason = args.get("reason").or_else(|| args.get("blocker")).and_then(Value::as_str).map(str::to_string);
+            let detail = args.get("detail").or_else(|| args.get("i")).and_then(Value::as_str).map(str::to_string);
             Some(TodosPayload {
                 items: vec![TodoItem {
                     id: None,
                     content: task.to_string(),
                     status: status.to_string(),
+                    phase,
+                    reason,
+                    detail,
                 }],
                 replace: false,
             })

@@ -6,7 +6,7 @@ import {
   type Workspace,
 } from "@/lib/ipc";
 import type { EffortLevel } from "@/components/application/ai-chat/cli-menu";
-import { listenEngineEvents, listenSessionsChanged } from "@/lib/events";
+import { listenEngineEvents, listenSessionsChanged, listenComputerUseEscape } from "@/lib/events";
 import { errorText } from "@/lib/errors";
 import { writeStored } from "@/lib/storage";
 import { subscribeTauriEvent } from "@/hooks/use-tauri-event";
@@ -25,6 +25,7 @@ import {
 } from "./persistence";
 import { EMPTY_SESSION, patchSession } from "./stream";
 import { handleEngineEvents, upsertSessionMetaInto } from "./engine-events";
+import { mergePlanReviewHistory } from "./plan-review";
 import i18n from "@/lib/i18n";
 import {
   listExternalSessionMetas,
@@ -142,6 +143,12 @@ export function createSessionActions(
         subscribeTauriEvent(() =>
           listenSessionsChanged(() => void get().refreshSessions()),
         ),
+        // Global Esc during a computer-use run: the backend arms that hotkey
+        // only while a run is active, so this fires exactly when the user
+        // needs the escape hatch out of a machine-driving turn.
+        subscribeTauriEvent(() =>
+          listenComputerUseEscape(() => void get().interrupt()),
+        ),
       );
       // Settings' CLI enable switch / channel edits: re-filter history and
       // picker options without a restart.
@@ -251,11 +258,13 @@ export function createSessionActions(
         const drafts = { ...s.drafts };
         const unseen = { ...s.unseen };
         const streamingByKey = { ...s.streamingByKey };
+        const retryingByKey = { ...s.retryingByKey };
         for (const key of Object.keys(archivedSessionKeys)) {
           delete bySession[key];
           delete drafts[key];
           delete unseen[key];
           delete streamingByKey[key];
+          delete retryingByKey[key];
         }
         for (const meta of merged) {
           const key = sessionKey(meta.engine, meta.sessionId, meta.workspacePath);
@@ -288,6 +297,7 @@ export function createSessionActions(
           drafts,
           unseen,
           streamingByKey,
+          retryingByKey,
           openTabs,
           active,
         };
@@ -384,6 +394,10 @@ export function createSessionActions(
       const existing = get().bySession[key];
       if (existing && existing.messages.length > 0) return;
       patchSession(set, key, { loading: true });
+      // 并行取计划审批历史:失败静默降级为无历史计划,绝不阻塞会话加载。
+      const plansPromise = ipc
+        .listPlanReviews(engine, sessionId)
+        .catch(() => null);
       try {
         const page = await loadHistoryPage(engine, sessionId, workspacePath, 100);
         patchSession(set, key, {
@@ -396,41 +410,60 @@ export function createSessionActions(
           usage:
             [...page.messages].reverse().find((m) => m.usage)?.usage ?? null,
         });
+        // 历史页应用后再并入计划卡片(按 planId+revision 去重;活跃等待点
+        // 可否恢复由后端状态保证,前端只按 record.status 渲染)。
+        const plans = await plansPromise;
+        if (plans && plans.length > 0) {
+          set((s) => {
+            const cur = s.bySession[key];
+            if (!cur) return {};
+            const messages = mergePlanReviewHistory(cur.messages, plans);
+            if (!messages) return {};
+            return {
+              bySession: { ...s.bySession, [key]: { ...cur, messages } },
+            };
+          });
+        }
       } catch (error) {
         patchSession(set, key, { loading: false, error: String(error) });
       }
     },
 
-    loadEarlier: async () => {
-      const { active, bySession } = get();
-      if (!active?.sessionId) return;
-      const key = sessionKey(
-        active.engine,
-        active.sessionId,
-        active.workspacePath,
+    loadEarlier: async (key) => {
+      const { active, bySession, openTabs } = get();
+      // 分屏里每格各自向上加载历史：不带 key 时仍按激活会话。
+      const targetKey =
+        key ??
+        (active
+          ? sessionKey(active.engine, active.sessionId, active.workspacePath)
+          : "");
+      if (!targetKey) return;
+      const tab = openTabs.find(
+        (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === targetKey,
       );
-      const state = bySession[key];
+      if (!tab?.sessionId) return;
+      const state = bySession[targetKey];
       if (!state?.nextBefore || state.loading) return;
-      patchSession(set, key, { loading: true });
+      patchSession(set, targetKey, { loading: true });
       try {
         const page = await loadHistoryPage(
-          active.engine,
-          active.sessionId,
-          active.workspacePath,
+          tab.engine,
+          tab.sessionId,
+          tab.workspacePath,
           100,
           state.nextBefore,
         );
-        patchSession(set, key, {
+        patchSession(set, targetKey, {
           messages: [
             ...page.messages,
-            ...(get().bySession[key] ?? EMPTY_SESSION).messages,
+            ...(get().bySession[targetKey] ?? EMPTY_SESSION).messages,
           ],
           nextBefore: page.nextBefore,
           subagentHistory: page.subagentHistory,
           loading: false,
         });
       } catch {
-        patchSession(set, key, { loading: false });
+        patchSession(set, targetKey, { loading: false });
       }
     },
 
@@ -495,14 +528,23 @@ export function createSessionActions(
         // Permanent delete: the cached session state is dead weight.
         const bySession = { ...s.bySession };
         const drafts = { ...s.drafts };
+        const streamingByKey = { ...s.streamingByKey };
+        const retryingByKey = { ...s.retryingByKey };
         delete bySession[key];
         delete drafts[key];
+        // Deleting a running session must clear its flat-map flags too:
+        // nothing re-scans a deleted key later (archive is swept by
+        // refreshSessions; a delete is gone for good).
+        delete streamingByKey[key];
+        delete retryingByKey[key];
         return {
           sessions: s.sessions.filter(
             (x) => !(x.engine === engine && x.sessionId === sessionId),
           ),
           bySession,
           drafts,
+          streamingByKey,
+          retryingByKey,
           unseen: omitKey(s.unseen, key),
         };
       });

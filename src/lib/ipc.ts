@@ -1,5 +1,5 @@
 // Transport picks Tauri IPC natively and the web-access WS bridge in browsers.
-import { invoke } from "./transport";
+import { invoke, listen } from "./transport";
 import type { NativePerformanceDiagnostics } from "./performance-types";
 import { withGrantRetry } from "./grant";
 import type { WorkspaceWallpaperSettings } from "@/features/theme/workspaceWallpaper";
@@ -42,6 +42,9 @@ export interface TodoItem {
   id?: string | null;
   content: string;
   status: TodoStatus;
+  phase?: string | null;
+  reason?: string | null;
+  detail?: string | null;
 }
 
 /** Todo-list payload on todo-class tool rows: replace = full snapshot,
@@ -119,10 +122,113 @@ export interface Workspace {
   sortOrder: number | null;
   /** Sidebar group id (工作区分组); null = ungrouped. */
   groupId: string | null;
+  /** "worktree" = git worktree child under its parent workspace row;
+   *  undefined = ordinary workspace. */
+  kind?: "worktree";
+  /** Parent workspace id; only set when kind="worktree". */
+  parentId?: string;
   /** Opaque per-workspace metadata written by host-capability callers
    *  (e.g. { wsl: { hostId, distro } } from the wsl plugin); absent for
    *  ordinary directories. */
   meta?: Record<string, unknown>;
+}
+
+/** meta.worktree：worktree 子工作区的自描述（分支/来源 PR），由宿主在
+ *  创建时写入，侧栏徽标与删除流程读取。 */
+export interface WorktreeMeta {
+  branch: string;
+  baseRef?: string;
+  prNumber?: number;
+  prTitle?: string;
+  prUrl?: string;
+}
+
+/** Reads meta.worktree with a shape check; null for ordinary workspaces or
+ *  foreign/malformed meta (plugin-owned shapes are not our business). */
+export function worktreeMetaOf(workspace: Workspace): WorktreeMeta | null {
+  const raw = workspace.meta?.worktree;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const branch = (raw as Record<string, unknown>).branch;
+  if (typeof branch !== "string" || branch.trim() === "") return null;
+  return raw as unknown as WorktreeMeta;
+}
+
+export interface WorktreeInfo {
+  path: string;
+  branch: string | null;
+  head: string;
+  isMain: boolean;
+  locked: boolean;
+  lockReason?: string;
+  /** git 判定目录已丢失（porcelain 的 prunable 属性）。 */
+  prunable: boolean;
+}
+
+export interface WorktreeCreateArgs {
+  repoPath: string;
+  parentWorkspaceId: string;
+  branch: string;
+  worktreePath: string;
+  baseRef: string | null;
+  prNumber: number | null;
+  prTitle: string | null;
+  prUrl: string | null;
+  existingBranch: boolean;
+}
+
+/** git_worktree_create 的阶段事件载荷（"worktree://create-progress"）。 */
+export type WorktreeCreateStage =
+  | "validate"
+  | "fetch"
+  | "add"
+  | "register"
+  | "done"
+  | "failed"
+  | "canceled";
+
+export type WorktreeErrorKind =
+  | "not_a_repo"
+  | "invalid_branch"
+  | "branch_not_found"
+  | "branch_exists"
+  | "branch_checked_out"
+  | "dir_exists"
+  | "pr_not_found"
+  | "fetch_failed"
+  | "base_not_found"
+  | "add_failed"
+  | "register_failed"
+  | "sparse_checkout_empty"
+  | "invalid_args"
+  | "unknown";
+
+export interface WorktreeCreateProgress {
+  creationId: string;
+  stage: WorktreeCreateStage;
+  message?: string;
+  errorKind?: WorktreeErrorKind;
+  error?: string;
+}
+
+export interface WorktreeRemoveResult {
+  orphanDirectory: boolean;
+  branchDeleted: boolean;
+  branchKeptReason?: "checked_out_elsewhere" | "unknown";
+}
+
+export interface PrPreview {
+  number: number;
+  /** "owner/repo" on GitHub. */
+  repo: string;
+  /** true = gh CLI 不可用/失败，仅 PR 号可确认。 */
+  degraded: boolean;
+  title?: string;
+  author?: string;
+  additions?: number;
+  deletions?: number;
+  state?: string;
+  branchConflict: boolean;
+  dirConflict: boolean;
 }
 
 export interface EngineInfo {
@@ -133,13 +239,98 @@ export interface EngineInfo {
   enabled: boolean;
   supportsImages: boolean;
   supportsEffort?: boolean;
+  /** Whether the engine can mount the app's computer-use driver (an MCP
+   *  server it accepts at launch). The composer's `/ccgui-cua` refuses on
+   *  engines that answer false instead of sending a text-only turn. */
+  supportsComputerUse?: boolean;
   /** Permission modes the engine honors at spawn ("auto" | "manual" |
    * "plan" | "bypass"); the composer picker greys out the rest. */
   permissions: string[];
   /** 引擎能否兑现逐次调用的工具白名单（任务工作台只读节点）；
    *  不支持的引擎会被工作台阻止运行只读节点。 */
   supportsToolConstraints?: boolean;
+  /** 计划审批能力；旧后端/旧记录缺省视为不可用之外的既有行为。 */
+  plan?: PlanApprovalInfo;
 }
+/** 计划预览与人工审批能力（后端 Engine.plan_approval）：
+ *  typed = 审批主干已接通；legacy = 引擎原生计划入口（不经主干）；
+ *  unavailable = 显式计划请求将被受控拒绝，UI 不得提供可点的计划入口。 */
+export type PlanApprovalInfo =
+  | {
+      kind: "typed";
+      reviewKind: PlanReviewKind;
+      evidence: string;
+      limitations: string;
+    }
+  | { kind: "legacy" }
+  | { kind: "unavailable"; reason: string };
+
+/** 两种原生生命周期：native_request = 原生请求真实暂停等待回答；
+ *  next_turn = 计划轮次结束后客户端仲裁，批准 = 原子创建一次执行 turn。 */
+export type PlanReviewKind = "native_request" | "next_turn";
+
+export type PlanReviewStatus =
+  | "draft"
+  | "awaiting_review"
+  | "submitting"
+  | "approved"
+  | "changes_requested"
+  | "deferred"
+  | "cancelled"
+  | "expired"
+  | "superseded";
+
+export type PlanExecutionStatus =
+  | "not_started"
+  | "starting"
+  | "running"
+  | "completed"
+  | "failed"
+  | "unknown";
+
+/** 计划审批记录（审批事实源在后端；前端 localStorage 不是权威）。 */
+export interface PlanReview {
+  planId: string;
+  engine: string;
+  sessionId: string;
+  workspacePath: string;
+  runId: string | null;
+  revision: number;
+  title: string;
+  /** 用户看到并复制的最终 Markdown，与原生最终正文逐字一致。 */
+  content: string;
+  contentHash: string;
+  /** false = 草稿/来源不确定：批准按钮必须保持不可用。 */
+  complete: boolean;
+  reviewKind: PlanReviewKind;
+  nativePlanId: string | null;
+  /** 批准将沿用的执行权限快照；批准不得改变它。 */
+  execPermission: string;
+  status: PlanReviewStatus;
+  execution: PlanExecutionStatus;
+  decision?: unknown;
+  decisionIntentAt: number | null;
+  appliedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+  supersededBy: number | null;
+}
+
+/** 决策只提交 planId + expectedRevision + decision + 可选反馈；
+ *  原生 RPC 方法、路径与审批 token 永不离开后端。 */
+export type PlanReviewDecision = "approve" | "request_changes" | "defer";
+
+export type PlanRespondOutcome =
+  | { outcome: "applied"; review: PlanReview }
+  | { outcome: "conflict"; review: PlanReview };
+export interface ComputerUsePermissionStatus {
+  accessibility: boolean;
+  screenRecording: boolean;
+  /** False on platforms with no OS-level grant flow (Windows/Linux): the UI
+   *  shows "no permission needed" instead of un-granted rows. */
+  osPermissionsRequired: boolean;
+}
+
 /** One entry of an engine's model catalog (`--list-models` probe). */
 export interface EngineModel {
   /** Selector passed to `--model` ("provider/model"). */
@@ -260,6 +451,16 @@ export interface AppSettings {
   codexHome?: string | null;
   /** Max sessions listed per workspace in the sidebar (default 5). */
   sidebarThreadLimit: number;
+  /** UI font: "" = 系统默认 (bundled stack + system fallback), "custom" =
+   *  the uploaded font file in `fontFile`. */
+  fontFamily: string;
+  /** Absolute path of the uploaded UI font file (设置 → 外观). */
+  fontFile: string;
+  /** Code font for chat code blocks and the built-in terminal: "" = 系统默认,
+   *  "custom" = the uploaded code font in `codeFontFile`. */
+  codeFontFamily: string;
+  /** Absolute path of the uploaded code font file. */
+  codeFontFile: string;
   /** Composer send gesture: "enter" (Enter sends) or "cmdEnter" (⌘/Ctrl+Enter sends). */
   composerSendShortcut: string;
   /** Keyboard shortcuts (快捷键), format "cmd+ctrl+alt+shift+key" lowercase;
@@ -302,6 +503,14 @@ export interface AppSettings {
   workspaceWallpaper?: WorkspaceWallpaperSettings | null;
   /** Proxy URL (http/https/socks5); null = unset. */
   systemProxyUrl: string | null;
+  /** Always-on-top desktop pet switch; off by default. */
+  petEnabled?: boolean;
+  /** Selected pet package id. */
+  petId?: string;
+  /** Display scale of the desktop pet. */
+  petScale?: number;
+  /** Last desktop-pet position in logical desktop pixels. */
+  petPosition?: { x: number; y: number } | null;
   /** Require a pairing key before the bridge serves a browser. */
   webAuthEnabled?: boolean | null;
   /** 8-character pairing key, minted when the switch is turned on. */
@@ -366,6 +575,12 @@ export interface MessageSearchPage {
   /** Sessions still awaiting (re)indexing at query time; >0 means the
    *  hit list can grow without the query changing. */
   pending: number;
+  /** Time the query itself took, microseconds — snippet build included,
+   *  bookkeeping counts excluded (see history/search.rs). The palette
+   *  shows it as the search-speed line. */
+  elapsedUs: number;
+  /** Messages in the content index the query ran against. */
+  totalMessages: number;
 }
 /** One entry of the workspace file index (`list_file_index`). */
 export interface FileIndexEntry {
@@ -527,6 +742,9 @@ export interface GitTreeStatus {
 
 export interface BranchInfo {
   name: string;
+  /** Remote-tracking branch (`origin/x`): checking it out materializes (or
+   *  switches to) the local branch of the same short name. */
+  isRemote: boolean;
 }
 export interface AppMetrics {
   /** Resident memory of the app process, bytes. */
@@ -660,6 +878,12 @@ export interface CliUpdatePlan {
 // Shared in-flight/cached app-settings promise: startup, the settings page
 // and the chat store all read the same settings, so fetch once.
 let settingsPromise: Promise<AppSettings> | null = null;
+// Backend writes that bypass update_app_settings (pet scale / position /
+// visibility) broadcast this event; drop the shared cache in every window so
+// a later read-modify-write save cannot resurrect the pre-write values.
+void listen("settings://changed", () => {
+  settingsPromise = null;
+});
 
 function fetchAppSettings(): Promise<AppSettings> {
   return (settingsPromise ??= invoke<AppSettings>("get_app_settings").catch((e) => {
@@ -801,6 +1025,20 @@ export interface OfficialConfigDraft {
   content: string;
 }
 
+export interface PetSummary {
+  id: string;
+  displayName: string;
+  description: string;
+  spriteVersionNumber: number;
+  builtIn: boolean;
+}
+
+export interface PetPackage extends PetSummary {
+  spritesheetPath: string;
+  spritesheetDataUrl: string;
+  frameCounts?: number[];
+}
+
 export const ipc = {
   // config
   getCliConfig: () => invoke<CliConfig>("get_cli_config"),
@@ -864,6 +1102,36 @@ export const ipc = {
     // not answer — one bad value here blanks every settings page.
     settingsPromise = null;
   },
+  listPets: () => invoke<PetSummary[]>("pet_list"),
+  /** Raw bytes of an uploaded font file, base64-encoded (设置 → 外观): the
+   *  webview cannot read the native dialog's file itself. */
+  readFontFile: (path: string) => invoke<string>("read_font_file", { path }),
+  importPet: (path: string) => invoke<PetSummary>("pet_import", { path }),
+  removePet: (id: string) => invoke<void>("pet_remove", { id }),
+  getPetPackage: (id: string) => invoke<PetPackage>("pet_get_package", { id }),
+  setPetVisible: (visible: boolean) => invoke<void>("pet_set_visible", { visible }),
+  setPetScale: async (scale: number) => {
+    const applied = await invoke<number>("pet_set_scale", { scale });
+    // pet_set_scale persists the value outside update_app_settings; invalidate
+    // the shared read cache so reopening Settings cannot show the old scale.
+    settingsPromise = null;
+    return applied;
+  },
+  setPetState: (state: {
+    sessionKey: string | null;
+    sessionName: string | null;
+    status: string;
+    lookDirection: number;
+    activity: "idle" | "thinking" | "tool" | "command" | "waiting" | "failed" | "completed";
+    changedAt: number;
+  }) =>
+    invoke<void>("pet_set_state", { next: state }),
+  savePetPosition: async (position: { x: number; y: number }) => {
+    await invoke<void>("pet_save_position", { position });
+    // pet_save_position persists outside update_app_settings (same bypass as
+    // setPetScale above); invalidate this window's shared read cache too.
+    settingsPromise = null;
+  },
   setWindowTheme: (dark: boolean) =>
     invoke<void>("set_window_theme", { dark }),
   /** 立即重启应用（标题栏样式等需重启生效的设置项用）。 */
@@ -881,9 +1149,23 @@ export const ipc = {
     effort: string | null;
     permission: string | null;
     providerId: string | null;
+    /** 电脑操控: hand the agent the app's screenshot/input driver for this
+     *  turn (see features/chat/computer-use.ts). */
+    computerUse?: boolean;
   }) => invoke<SendResult>("send_message", args),
   interruptSession: (sessionId: string) =>
     invoke<boolean>("interrupt_session", { sessionId }),
+  // 电脑操控 (computer use)
+  /** macOS TCC probe. `osPermissionsRequired` is false on Windows/Linux,
+   *  where the driver needs no OS grant. */
+  computerUsePermissionStatus: () =>
+    invoke<ComputerUsePermissionStatus>("computer_use_permission_status"),
+  /** Deep-link the matching System Settings pane (macOS). */
+  computerUseOpenPermissionSettings: (kind: "accessibility" | "screenRecording") =>
+    invoke<void>("computer_use_open_permission_settings", { kind }),
+  /** Arm/disarm the global Esc-to-stop while a computer-use run is active. */
+  computerUseSetActive: (active: boolean) =>
+    invoke<void>("computer_use_set_active", { active }),
   /** 任务工作台 agent 节点：原生桥（事件走 mission-agent://event）。 */
   missionAgentStart: (args: {
     /** 前端预生成的 runId（mission- 前缀）；先注册监听再 invoke。 */
@@ -980,6 +1262,15 @@ export const ipc = {
   listWorkspaces: () => invoke<Workspace[]>("list_workspaces"),
   addWorkspace: (path: string, meta?: Record<string, unknown>) =>
     invoke<Workspace>("add_workspace", { path, meta: meta ?? null }),
+  /** Register a git worktree as a child workspace of `parentId`. The Rust
+   *  side validates the parent row exists. */
+  addWorktreeWorkspace: (path: string, parentId: string, meta?: Record<string, unknown>) =>
+    invoke<Workspace>("add_workspace", {
+      path,
+      meta: meta ?? null,
+      kind: "worktree",
+      parentId,
+    }),
   /** Plugin-scoped workspace registration: the Rust side re-checks the
    *  plugin's manifest grants (host:workspace; meta.wsl additionally needs
    *  host:workspace:remote) — the server-side counterpart of the JS gate in
@@ -1101,6 +1392,23 @@ export const ipc = {
     requestId: string,
     answers: Record<string, string | string[]> | null,
   ) => invoke<void>("answer_question", { sessionId, requestId, answers }),
+  /** 提交计划审批决策（approve / request_changes / defer）。重复提交同一
+   *  revision 返回 conflict 与当前状态，不会重复执行。 */
+  respondPlanReview: (
+    planId: string,
+    expectedRevision: number,
+    decision: PlanReviewDecision,
+    feedback?: string,
+  ) =>
+    invoke<PlanRespondOutcome>("respond_plan_review", {
+      planId,
+      expectedRevision,
+      decision,
+      feedback: feedback ?? null,
+    }),
+  /** 会话的计划审批历史（重启后历史页加载；按 planId/revision 去重）。 */
+  listPlanReviews: (engine: string, sessionId: string) =>
+    invoke<PlanReview[]>("list_plan_reviews", { engine, sessionId }),
   revokeGrantedRoot: (path: string) => invoke<void>("revoke_granted_root", { path }),
   // git
   gitStatus: (path: string) => invoke<GitStatus>("git_status", { path }),
@@ -1126,6 +1434,43 @@ export const ipc = {
     invoke<void>("git_checkout", { path, branch }),
   gitCreateBranch: (path: string, name: string) =>
     invoke<void>("git_create_branch", { path, name }),
+  // git worktree (子工作区)
+  gitWorktreeList: (repoPath: string) =>
+    invoke<WorktreeInfo[]>("git_worktree_list", { repoPath }),
+  /** Starts a background worktree creation; progress arrives on
+   *  "worktree://create-progress" events keyed by creationId. The invoke
+   *  promise resolves when the pipeline settles (failure also arrives as a
+   *  failed-stage event). */
+  gitWorktreeCreate: (creationId: string, args: WorktreeCreateArgs) =>
+    invoke<void>("git_worktree_create", { creationId, args }),
+  gitWorktreeCreateCancel: (creationId: string) =>
+    invoke<boolean>("git_worktree_create_cancel", { creationId }),
+  gitWorktreeRemove: (
+    repoPath: string,
+    worktreePath: string,
+    branch: string | null,
+    deleteBranch: boolean,
+  ) =>
+    invoke<WorktreeRemoveResult>("git_worktree_remove", {
+      repoPath,
+      worktreePath,
+      branch,
+      deleteBranch,
+    }),
+  gitBranchMerged: (repoPath: string, branch: string, base: string) =>
+    invoke<boolean>("git_branch_merged", { repoPath, branch, base }),
+  gitResolvePr: (
+    repoPath: string,
+    input: string,
+    suggestedBranch: string,
+    worktreePath: string,
+  ) =>
+    invoke<PrPreview>("git_resolve_pr", {
+      repoPath,
+      input,
+      suggestedBranch,
+      worktreePath,
+    }),
   // open-app
   openWorkspaceIn: (path: string, options: { appName: string; args?: string[] }) =>
     invoke<void>("open_workspace_in", { path, app: options.appName, args: options.args ?? [] }),

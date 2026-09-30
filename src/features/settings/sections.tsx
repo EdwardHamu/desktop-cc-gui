@@ -1,6 +1,7 @@
 import { lazy, Suspense, type ComponentType } from "react";
 import { useTranslation } from "react-i18next";
 import Settings from "lucide-react/dist/esm/icons/settings";
+import PawPrint from "lucide-react/dist/esm/icons/paw-print";
 import Keyboard from "lucide-react/dist/esm/icons/keyboard";
 import Globe from "lucide-react/dist/esm/icons/globe";
 import FolderSymlink from "lucide-react/dist/esm/icons/folder-symlink";
@@ -14,6 +15,8 @@ import Smartphone from "lucide-react/dist/esm/icons/smartphone";
 import ChartColumn from "lucide-react/dist/esm/icons/chart-column";
 import Sparkles from "lucide-react/dist/esm/icons/sparkles";
 import Plug from "lucide-react/dist/esm/icons/plug";
+// 电脑操控入口：暂时隐藏，恢复时取消注释。
+// import MousePointer2 from "lucide-react/dist/esm/icons/mouse-pointer-2";
 import i18n from "@/lib/i18n";
 import type { SettingsNavItem } from "@/components/application/settings/settings-shell";
 import { EngineIcon } from "@/components/foundations/icons/engine-icon";
@@ -21,6 +24,7 @@ import { CLI_DISPLAY_NAMES } from "@/components/foundations/icons/engine-brands"
 import { settingsRegistry } from "@ccgui/plugin-sdk";
 import { cx } from "@/utils/cx";
 import { GeneralSection } from "./GeneralSection";
+import { PetSection } from "./PetSection";
 import { ProxySection } from "./ProxySection";
 import { WorkspacesSection } from "./WorkspacesSection";
 import { ArchivedSessionsSection } from "./ArchivedSessionsSection";
@@ -34,6 +38,8 @@ import { WebAccessSection } from "./WebAccessSection";
 import { UsageSection } from "./UsageSection";
 import { ShortcutsSection } from "@/features/shortcuts/ShortcutsSection";
 import { ENGINE_IDS, type EngineId } from "./providers";
+import { builtinSearchEntries } from "./builtin-search";
+import { registerSettingsSearchEntries } from "./settings-search";
 
 /**
  * Builtin settings sections, registered through the same extension-point
@@ -68,6 +74,9 @@ settingsRegistry.register({
   order: 0,
   component: GeneralSection,
 });
+// 页面内部的搜索行索引（settings-search.ts）：跟页面一起注册。覆盖了哪些页
+// 在 builtin-search.ts 里一眼能看全（每页一段）。
+registerSettingsSearchEntries(builtinSearchEntries);
 settingsRegistry.register({
   id: "proxy",
   key: "proxy",
@@ -166,6 +175,12 @@ const LazyMcpSection = lazySection(() =>
     default: module.McpSection,
   })),
 );
+// 电脑操控入口：暂时隐藏，恢复时取消注释。
+// const LazyComputerUseSection = lazySection(() =>
+//   import("./ComputerUseSection").then((module) => ({
+//     default: module.ComputerUseSection,
+//   })),
+// );
 
 settingsRegistry.register({
   id: "skills",
@@ -184,6 +199,25 @@ settingsRegistry.register({
   group: "capabilities",
   order: 1,
   component: LazyMcpSection,
+});
+// 电脑操控入口：暂时隐藏，恢复时取消注释。
+// settingsRegistry.register({
+//   id: "computerUse",
+//   key: "computerUse",
+//   label: () => i18n.t("settings.computerUse"),
+//   icon: MousePointer2,
+//   group: "capabilities",
+//   order: 2,
+//   component: LazyComputerUseSection,
+// });
+settingsRegistry.register({
+  id: "pet",
+  key: "pet",
+  label: () => i18n.t("settings.pet"),
+  icon: PawPrint,
+  group: "misc",
+  order: 4,
+  component: PetSection,
 });
 settingsRegistry.register({
   id: "update",

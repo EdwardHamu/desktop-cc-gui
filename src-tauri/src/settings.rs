@@ -88,6 +88,23 @@ pub struct AppSettings {
     /// behind a "show more" row.
     #[serde(default = "default_sidebar_thread_limit")]
     pub sidebar_thread_limit: u32,
+    /// UI font (设置 → 外观): "" = 系统默认 (bundled stack + system fallback;
+    /// the legacy "system" value is normalized to it frontend-side),
+    /// "custom" = the uploaded file in `font_file`.
+    #[serde(default)]
+    pub font_family: String,
+    /// Absolute path of the uploaded UI font file; only read while
+    /// `font_family == "custom"` (the frontend registers it as a FontFace).
+    #[serde(default)]
+    pub font_file: String,
+    /// Code font for chat code blocks and the built-in terminal: "" = 系统默认,
+    /// "custom" = the uploaded file in `code_font_file`.
+    #[serde(default)]
+    pub code_font_family: String,
+    /// Absolute path of the uploaded code font file (same contract as
+    /// `font_file`, for the code row).
+    #[serde(default)]
+    pub code_font_file: String,
     /// Composer send gesture: "enter" (Enter sends, Shift+Enter newline) or
     /// "cmdEnter" (Cmd/Ctrl+Enter sends, Enter newline).
     #[serde(default = "default_composer_send_shortcut")]
@@ -156,11 +173,30 @@ pub struct AppSettings {
     /// Proxy URL (http/https/socks5); None/empty = unset.
     #[serde(default)]
     pub system_proxy_url: Option<String>,
+    /// Whether the always-on-top desktop pet is visible at startup.
+    #[serde(default)]
+    pub pet_enabled: bool,
+    /// Selected pet package id.
+    #[serde(default = "default_pet_id")]
+    pub pet_id: String,
+    /// Display scale of the pet overlay; changed by right-clicking the pet.
+    #[serde(default = "default_pet_scale")]
+    pub pet_scale: f64,
+    /// Last screen position of the pet overlay, in logical desktop pixels.
+    #[serde(default)]
+    pub pet_position: Option<PetPosition>,
     /// Per-engine binary overrides. flatten keeps the legacy flat shape
     /// (`"claudeBin": …`) the frontend depends on; keys stay camelCase and
     /// unknown extra fields round-trip untouched.
     #[serde(flatten)]
     pub bin_overrides: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PetPosition {
+    pub x: f64,
+    pub y: f64,
 }
 
 fn default_theme() -> String {
@@ -218,6 +254,46 @@ fn default_language() -> String {
     "zh".to_string()
 }
 
+fn default_pet_id() -> String {
+    String::new()
+}
+
+fn default_pet_scale() -> f64 {
+    1.0
+}
+
+/// Migrate settings written by the earlier built-in-pet implementation.
+/// Only packages under the user pet directory are valid now; a stale bundled
+/// id must not make startup create a transparent overlay that can never load.
+fn normalize_pet_settings(settings: &mut AppSettings) {
+    if !settings.pet_scale.is_finite() {
+        settings.pet_scale = default_pet_scale();
+    } else {
+        settings.pet_scale = settings.pet_scale.clamp(0.5, 1.5);
+    }
+    let id = settings.pet_id.trim().to_string();
+    if id.is_empty() {
+        settings.pet_id.clear();
+        settings.pet_enabled = false;
+        return;
+    }
+    // Validate the id with the same rule the pet loader enforces: a raw
+    // is_dir check would follow ".." segments in hand-edited settings and
+    // leave pet_enabled=true behind a window that can never load a package.
+    if !crate::pets::valid_id(&id) {
+        settings.pet_id.clear();
+        settings.pet_enabled = false;
+        return;
+    }
+    let imported = crate::paths::app_home().join("pets").join(&id);
+    if !imported.is_dir() {
+        settings.pet_id.clear();
+        settings.pet_enabled = false;
+    } else {
+        settings.pet_id = id;
+    }
+}
+
 /// Random 8-character pairing key: no vowels and no look-alikes, so it can
 /// be read out loud and typed on a phone without ambiguity.
 pub fn generate_pair_key() -> String {
@@ -260,6 +336,10 @@ impl Default for AppSettings {
             codex_service_tier: None,
             codex_home: None,
             sidebar_thread_limit: default_sidebar_thread_limit(),
+            font_family: String::new(),
+            font_file: String::new(),
+            code_font_family: String::new(),
+            code_font_file: String::new(),
             composer_send_shortcut: default_composer_send_shortcut(),
             new_session_shortcut: default_new_session_shortcut(),
             interrupt_shortcut: None,
@@ -284,6 +364,10 @@ impl Default for AppSettings {
             session_completion_toast: false,
             session_completion_sound: false,
             system_proxy_url: None,
+            pet_enabled: false,
+            pet_id: default_pet_id(),
+            pet_scale: default_pet_scale(),
+            pet_position: None,
             bin_overrides: HashMap::new(),
         }
     }
@@ -406,7 +490,10 @@ pub fn read_settings() -> Result<AppSettings, String> {
     if content.trim().is_empty() {
         return Ok(AppSettings::default());
     }
-    serde_json::from_str(&content).map_err(|e| format!("parse {}: {e}", path.display()))
+    let mut settings: AppSettings =
+        serde_json::from_str(&content).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    normalize_pet_settings(&mut settings);
+    Ok(settings)
 }
 
 /// Write-then-rename so a crash mid-write never leaves a truncated file that
@@ -668,6 +755,7 @@ fn persist_settings_to(
     settings: &mut AppSettings,
     path: &std::path::Path,
 ) -> Result<Option<String>, String> {
+    normalize_pet_settings(settings);
     if settings
         .omp_openai_service_tier
         .as_deref()
@@ -1063,6 +1151,28 @@ mod tests {
         assert!(serde_json::to_string(&mac)
             .unwrap()
             .contains("\"titlebar\":\"mac\""));
+    }
+    #[test]
+    fn font_fields_default_to_bundled_and_round_trip_camel_case() {
+        let parsed: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            parsed.font_family, "",
+            "旧设置文件没有 fontFamily 字段 → 视为内置字体，不能崩"
+        );
+        assert_eq!(parsed.font_file, "");
+        assert_eq!(parsed.code_font_family, "");
+        assert_eq!(parsed.code_font_file, "");
+        let custom: AppSettings = serde_json::from_str(
+            r#"{"fontFamily":"custom","fontFile":"/tmp/My Font.ttf","codeFontFamily":"system"}"#,
+        )
+        .unwrap();
+        assert_eq!(custom.font_family, "custom");
+        assert_eq!(custom.font_file, "/tmp/My Font.ttf");
+        assert_eq!(custom.code_font_family, "system");
+        let json = serde_json::to_string(&custom).unwrap();
+        assert!(json.contains("\"fontFamily\":\"custom\""));
+        assert!(json.contains("\"fontFile\":\"/tmp/My Font.ttf\""));
+        assert!(json.contains("\"codeFontFamily\":\"system\""));
     }
 
     #[test]

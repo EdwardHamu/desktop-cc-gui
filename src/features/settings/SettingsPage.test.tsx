@@ -5,9 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineInfo, PluginInfo } from "@/lib/ipc";
 
 // The settings page never probes IPC for the rail itself (engine states come
-// from the chat store); a rejecting-any-method proxy keeps section module
-// imports and the stub page inert. `pluginReadArtwork` is called out so the
-// plugin rail-icon fallback can be asserted.
+// from the chat store); the proxy resolves any other method to null so section
+// module imports and the stub page stay inert. Methods a rendered section
+// actually consumes are called out: `pluginReadArtwork` so the plugin
+// rail-icon fallback can be asserted.
 const { pluginReadArtwork } = vi.hoisted(() => ({
   pluginReadArtwork: vi.fn(
     async (_id: string, _path: string): Promise<string> =>
@@ -218,13 +219,15 @@ describe("SettingsPage system rail", () => {
       i18n.t("settings.proxy"),
     ]);
 
-    // 其他 holds the release/feedback pages, the 性能诊断 entry and the
-    // 内测功能 gate — engine sections used to lead that group.
+    // 其他 holds the release/feedback pages, the 性能诊断 entry, the
+    // 内测功能 gate and the extracted 桌面宠物 page — engine sections used to
+    // lead that group.
     expect(itemsUnder("settings.groupMisc")).toEqual([
       i18n.t("settings.betaFeatures"),
       i18n.t("settings.checkUpdates"),
       i18n.t("settings.about"),
       i18n.t("diagnostics.title"),
+      i18n.t("settings.pet"),
     ]);
   });
 });
@@ -435,10 +438,13 @@ describe("SettingsPage capabilities rail", () => {
     expect(capabilitiesAt).toBeGreaterThan(cliAt);
     expect(workspaceAt).toBeGreaterThan(capabilitiesAt);
 
-    // Skills leads, MCP follows — both in the same static group.
+    // Skills leads, MCP follows — all in the same static group. The
+    // 电脑操控 entry is temporarily hidden (see sections.tsx).
     expect(itemsUnder("settings.groupCapabilities")).toEqual([
       i18n.t("settings.skills"),
       i18n.t("settings.mcp"),
+      // 电脑操控入口暂时隐藏：恢复时取消注释。
+      // i18n.t("settings.computerUse"),
     ]);
     // The new group is static (no fold toggle) like 系统/工作区.
     const capabilityHeading = [...document.querySelectorAll("nav span")].find(
@@ -509,7 +515,7 @@ describe("SettingsPage capabilities rail", () => {
       ).toBe("false");
     } finally {
       // Dropping the stub re-renders the open page back to General (the
-      // unknown-key fallback) and GeneralSection resolves a probe on mount;
+      // unknown-key fallback) and GeneralSection reads settings on mount;
       // flush both inside act like every other render in this file.
       await act(async () => {
         dispose();

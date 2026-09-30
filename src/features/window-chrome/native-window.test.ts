@@ -113,6 +113,14 @@ describe("native window boundary", () => {
     expect(cap.windows).toEqual(["main"]);
     expect(cap.permissions).toContain("core:window:allow-minimize");
     expect(cap.permissions).toContain("core:window:allow-toggle-maximize");
+    expect(new Set(cap.permissions).size).toBe(cap.permissions.length);
+    const pet = JSON.parse(readFileSync("src-tauri/capabilities/pet-overlay.json", "utf8"));
+    expect(pet.windows).toEqual(["pet-overlay"]);
+    expect(pet.permissions).toEqual([
+      "core:default",
+      "core:window:allow-start-dragging",
+      "core:webview:allow-set-webview-zoom",
+    ]);
     const schema = readFileSync("src-tauri/gen/schemas/desktop-schema.json", "utf8");
     expect(schema).toContain('"core:window:allow-minimize"');
     expect(schema).toContain('"core:window:allow-toggle-maximize"');

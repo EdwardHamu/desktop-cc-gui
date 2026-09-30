@@ -16,10 +16,12 @@ import { useCopied } from "@/hooks/use-copied";
 import { MessageImages } from "./MessageImages";
 import { GrantCard } from "./GrantCard";
 import { QuestionRecord } from "./QuestionCard";
+import { PlanReviewCard } from "./PlanReviewCard";
 import { MESSAGE_ANCHOR_RAIL_BAND_CLASS, MessageAnchorRail } from "./MessageAnchorRail";
 import { createAnchorRowsBuilder } from "./timeline-anchors";
 import { buildRows, collectToolKeys, rowKey, type TimelineRow } from "./timeline-rows";
 import { formatDuration } from "./format-duration";
+import { modelDisplayName } from "@/features/settings/usage-model";
 import { ProcessDisclosure, type ProcessSearchTarget } from "./ProcessDisclosure";
 import { CollapsibleMessage } from "./CollapsibleMessage";
 import { useScrollFollow, useTailPin } from "./use-scroll-follow";
@@ -167,7 +169,9 @@ function MessageMeta({ message }: { message: Message }) {
   }, [message.durationMs, t]);
 
   const modelFormatted = useMemo(() => {
-    return message.model ? t("chat.metaModel", { model: message.model }) : null;
+    return message.model
+      ? t("chat.metaModel", { model: modelDisplayName(message.model) })
+      : null;
   }, [message.model, t]);
 
   const parts = [
@@ -290,6 +294,11 @@ export const MessageRow = memo(function MessageRow({
     // The interaction lives in the dock above the composer; the timeline
     // keeps only the placeholder / settled history row.
     return <QuestionRecord message={message} />;
+  }
+  if (message.role === "plan_review") {
+    // Plan preview & approval card: one row per planId+revision; the
+    // decision actions live in the dock, settled rows stay as history.
+    return <PlanReviewCard message={message} workspacePath={workspacePath} />;
   }
   if (message.role === "user") {
     return <UserMessageRow message={message} />;
@@ -555,7 +564,9 @@ export const MessageTimeline = memo(function MessageTimeline({
   }, [session.activeEffort, items]);
 
   const activeModelFormatted = useMemo(() => {
-    return activeModel ? t("chat.metaModel", { model: activeModel }) : null;
+    return activeModel
+      ? t("chat.metaModel", { model: modelDisplayName(activeModel) })
+      : null;
   }, [activeModel, t]);
 
   const activeEffortFormatted = useMemo(() => {

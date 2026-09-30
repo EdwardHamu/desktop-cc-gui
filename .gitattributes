@@ -4,3 +4,5 @@ src-tauri/resources/curated-skills/**/*.md text eol=lf
 # by default, which flips those bytes and breaks the hash check — pin them to
 # LF on every platform so the on-disk content matches the recorded hash.
 src-tauri/resources/agent-catalogs/** text eol=lf
+# Bundled creator skill frontmatter and generated SDK docs must be stable on Windows.
+src-tauri/resources/skills/ccgui-plugin-creator/** text eol=lf
