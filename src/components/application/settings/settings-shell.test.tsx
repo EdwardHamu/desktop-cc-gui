@@ -137,6 +137,13 @@ async function click(element: HTMLElement) {
   });
 }
 
+it("separates settings from the workspace even without a wallpaper", async () => {
+  await render();
+  const shell = container.querySelector("dialog")!;
+  expect(shell.classList.contains("surface-frosted-strong")).toBe(true);
+  expect(shell.classList.contains("bg-background-full")).toBe(false);
+});
+
 describe("SettingsShell search", () => {
   it("leaves Escape to the IME and to dialogs above Settings", async () => {
     const onClose = vi.fn();

@@ -46,6 +46,7 @@ export function freezeWallpaper(src: string, video: boolean, signal: AbortSignal
     media.addEventListener(readyEvent, ready, { once: true });
     media.addEventListener("error", failed, { once: true });
     media.crossOrigin = "anonymous";
+    if (media instanceof HTMLImageElement) media.referrerPolicy = "no-referrer";
     if (media instanceof HTMLVideoElement) { media.muted = true; media.preload = "auto"; media.playsInline = true; }
     try {
       media.src = src;

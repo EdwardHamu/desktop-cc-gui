@@ -17,7 +17,10 @@ beforeEach(() => {
   vi.resetAllMocks(); vi.useFakeTimers();
   mocks.freeze.mockResolvedValue(frame); mocks.render.mockResolvedValue(new Blob(["snapshot"]));
   let id = 0; mocks.create.mockImplementation(() => `blob:glass-${++id}`);
-  vi.stubGlobal("URL", { createObjectURL: mocks.create, revokeObjectURL: mocks.revoke });
+  vi.stubGlobal("URL", class extends URL {
+    static createObjectURL = mocks.create;
+    static revokeObjectURL = mocks.revoke;
+  });
   vi.spyOn(console, "warn").mockImplementation(() => {});
   document.documentElement.classList.remove("dark");
   host = document.createElement("div"); document.body.append(host); root = createRoot(host);
@@ -26,6 +29,14 @@ afterEach(async () => {
   await act(async () => root.unmount()); host.remove();
   vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks();
 });
+it("sends HTTPS video directly to the snapshot decoder and converts local assets", async () => {
+  const mediaPath = "https://example.org/a.mp4?quality=hd";
+  await draw({ ...settings, mediaPath });
+  expect(mocks.freeze).toHaveBeenCalledWith(mediaPath, true, expect.any(AbortSignal));
+  await draw();
+  expect(mocks.freeze).toHaveBeenLastCalledWith("asset:wall.mp4", true, expect.any(AbortSignal));
+});
+
 it("builds once, shares one URL and never rebuilds on playback or unrelated renders", async () => {
   await draw();
   expect(mocks.freeze).toHaveBeenCalledOnce(); expect(mocks.render).toHaveBeenCalledOnce();

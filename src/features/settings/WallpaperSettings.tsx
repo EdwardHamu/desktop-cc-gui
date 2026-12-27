@@ -4,15 +4,18 @@
  * Kept out of GeneralSection so the upstream file stays a thin host: this
  * owns the picker, the sliders, and broadcasting the live preview.
  */
-import type { Key } from "react";
+import { useState, type Key } from "react";
 import { useTranslation } from "react-i18next";
 import { open } from "@tauri-apps/plugin-dialog";
 
+import { WallpaperLinkDialog } from "./WallpaperLinkDialog";
+import { Button } from "@/components/base/buttons/button";
 import { Select, SelectItem } from "@/components/base/select/select";
 import { Switch } from "@/components/base/switch/switch";
 import { SettingsRow } from "@/components/application/settings/settings-rows";
 import { publishWallpaperChange } from "@/features/theme/WorkspaceWallpaperGate";
 import {
+  wallpaperUrl,
   MAX_WALLPAPER_BLUR,
   MAX_WALLPAPER_DARKEN,
   MIN_WALLPAPER_BLUR,
@@ -36,6 +39,9 @@ export function WallpaperSettings({
   onChange: (next: WorkspaceWallpaperSettings) => void;
 }) {
   const { t } = useTranslation();
+
+  const [editingLink, setEditingLink] = useState(false);
+  const remote = wallpaperUrl(value.mediaPath ?? "");
 
   // Push to the live layer immediately, then let the parent persist: the
   // wallpaper is the one setting where you want to see the result instantly.
@@ -66,13 +72,13 @@ export function WallpaperSettings({
   return (
     <>
       <SettingsRow label={t("settings.wallpaper")}>
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
           {active && (
             <span
               className="max-w-[160px] truncate text-body-regular text-text-secondary"
-              title={value.mediaPath ?? undefined}
+              title={remote?.host ?? value.mediaPath ?? undefined}
             >
-              {wallpaperFileName(value.mediaPath ?? "")}
+              {remote?.host ?? wallpaperFileName(value.mediaPath ?? "")}
             </span>
           )}
           <button
@@ -82,6 +88,9 @@ export function WallpaperSettings({
           >
             {active ? t("settings.wallpaperChange") : t("settings.wallpaperChoose")}
           </button>
+          <Button type="button" size="small" variant="secondary" onClick={() => setEditingLink(true)}>
+            {t("settings.wallpaperLink")}
+          </Button>
           {active && (
             <button
               type="button"
@@ -93,6 +102,17 @@ export function WallpaperSettings({
           )}
         </div>
       </SettingsRow>
+
+      {editingLink && (
+        <WallpaperLinkDialog
+          initial={remote?.href ?? ""}
+          onClose={() => setEditingLink(false)}
+          onApply={(mediaPath) => {
+            setEditingLink(false);
+            apply({ mode: "custom", mediaPath });
+          }}
+        />
+      )}
 
       {active && (
         <>

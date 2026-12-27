@@ -5,12 +5,11 @@
  * z-index 0 with the shell above it; when mode is "none" it renders nothing at
  * all, so the default opaque canvas is completely unaffected.
  *
- * Local files are loaded through Tauri's asset protocol (already enabled with
- * a $HOME/** scope in tauri.conf.json), not fetch(), so no file bytes cross
- * the IPC boundary.
+ * Local files use Tauri assets. HTTPS media can display even when the
+ * remote host disallows canvas access for the separate glass snapshot.
  */
 import { useEffect, useRef } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { wallpaperSource } from "./wallpaper-source";
 import {
   cssObjectFit,
   isVideoWallpaper,
@@ -42,7 +41,7 @@ export function WorkspaceWallpaperHost({
     return null;
   }
 
-  const src = convertFileSrc(mediaPath);
+  const src = wallpaperSource(mediaPath);
   const fit = cssObjectFit(objectFit);
   const mediaStyle = {
     width: "100%",
@@ -55,7 +54,7 @@ export function WorkspaceWallpaperHost({
   } satisfies React.CSSProperties;
 
   return (
-    <div className="workspace-wallpaper-host" aria-hidden="true" data-media-kind={isVideo ? "video" : "image"}>
+    <div key={src} className="workspace-wallpaper-host" aria-hidden="true" data-media-kind={isVideo ? "video" : "image"}>
       {isVideo ? (
         <video
           ref={videoRef}
@@ -73,6 +72,7 @@ export function WorkspaceWallpaperHost({
         />
       ) : (
         <img
+          referrerPolicy="no-referrer"
           src={src}
           alt=""
           style={mediaStyle}

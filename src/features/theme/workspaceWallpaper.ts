@@ -35,7 +35,7 @@ export const WALLPAPER_MEDIA_EXTENSIONS = [...IMAGE_EXTENSIONS, ...VIDEO_EXTENSI
 
 export interface WorkspaceWallpaperSettings {
   mode: WorkspaceWallpaperMode;
-  /** Absolute path to the chosen media file; null when unset. */
+  /** Absolute local path or HTTPS media URL; null when unset. */
   mediaPath: string | null;
   /** Backdrop blur in px, applied to the wallpaper layer itself. */
   blur: number;
@@ -83,9 +83,20 @@ export function isWallpaperObjectFit(value: unknown): value is WorkspaceWallpape
   );
 }
 
+/** Network media must be explicit HTTPS, without embedded credentials. */
+export function wallpaperUrl(value: string): URL | null {
+  if (!/^https:\/\/[^/\\\s]/i.test(value) || /[\r\n\t\\]/.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return url.username || url.password ? null : url;
+  } catch {
+    return null;
+  }
+}
+
 /** Lowercased extension without the dot; "" when the path has none. */
 export function fileExtension(path: string): string {
-  const tail = path.split(/[\\/]/).pop() ?? "";
+  const tail = (wallpaperUrl(path)?.pathname ?? path).split(/[\\/]/).pop() ?? "";
   const dot = tail.lastIndexOf(".");
   return dot <= 0 ? "" : tail.slice(dot + 1).toLowerCase();
 }
@@ -101,6 +112,9 @@ export function isVideoWallpaper(path: string | null | undefined): boolean {
 
 export function isSupportedWallpaperMedia(path: string | null | undefined): boolean {
   if (!path) return false;
+  // Image endpoints need not have a suffix. Settings verifies decoding before saving.
+  if (wallpaperUrl(path)) return true;
+  if (/^[a-z][a-z\d+.-]*:/i.test(path) && !/^[a-z]:[\\/]/i.test(path)) return false;
   return (WALLPAPER_MEDIA_EXTENSIONS as readonly string[]).includes(fileExtension(path));
 }
 
@@ -118,7 +132,7 @@ export function resolveWorkspaceWallpaper(
   raw: Partial<WorkspaceWallpaperSettings> | null | undefined,
 ): WorkspaceWallpaperSettings {
   const mediaPath =
-    typeof raw?.mediaPath === "string" && raw.mediaPath.trim() !== "" ? raw.mediaPath : null;
+    typeof raw?.mediaPath === "string" && raw.mediaPath.trim() !== "" ? raw.mediaPath.trim() : null;
   const requested = isWallpaperMode(raw?.mode) ? raw.mode : DEFAULT_WORKSPACE_WALLPAPER.mode;
   const usable = mediaPath !== null && isSupportedWallpaperMedia(mediaPath);
   return {

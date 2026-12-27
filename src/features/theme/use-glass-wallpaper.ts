@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { wallpaperSource } from "./wallpaper-source";
 import { GLASS_CACHE_RESIZE_DELAY } from "./glass-bitmap";
 import { freezeWallpaper, renderGlassSnapshot, type FrozenWallpaper } from "./glass-snapshot";
 import { isVideoWallpaper, type WorkspaceWallpaperSettings } from "./workspaceWallpaper";
@@ -40,7 +40,7 @@ export function useGlassWallpaper(wallpaper: WorkspaceWallpaperSettings) {
     root.dataset.glassCache = key ? "loading" : "none";
     setFrozen(null);
     if (key) {
-      void Promise.resolve().then(() => freezeWallpaper(convertFileSrc(key), isVideoWallpaper(key), controller.signal)).then((frame) => {
+      void Promise.resolve().then(() => freezeWallpaper(wallpaperSource(key), isVideoWallpaper(key), controller.signal)).then((frame) => {
         if (!controller.signal.aborted) setFrozen({ key, frame });
       }).catch((error) => {
         if (controller.signal.aborted) return;

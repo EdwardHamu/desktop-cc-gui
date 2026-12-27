@@ -69,7 +69,7 @@ export function ModalShell({
     >
       <Modal
         className={cx(
-          "w-80 rounded-2lg border border-border-button-default bg-background-primary-default p-4 shadow-xl outline-none",
+          "w-80 rounded-2lg border border-border-button-default surface-frosted-strong p-4 shadow-xl outline-none",
           className,
         )}
       >
@@ -261,7 +261,7 @@ export function ConfirmPopover({ message, danger = false, anchor, onConfirm, onC
       ref={popoverRef}
       role="alertdialog"
       aria-label={message}
-      className="fixed z-120 m-0 w-72 rounded-2lg border border-border-button-default bg-background-primary-default p-3 shadow-xl"
+      className="fixed z-120 m-0 w-72 rounded-2lg border border-border-button-default surface-frosted-strong p-3 shadow-xl"
       style={{ left: pos.x, top: pos.y }}
       onContextMenu={(e) => e.preventDefault()}
     >

@@ -9,6 +9,7 @@ import {
   sanitizeWallpaperBlur,
   sanitizeWallpaperDarken,
   wallpaperFileName,
+  wallpaperUrl,
 } from "./workspaceWallpaper";
 
 describe("sanitizers", () => {
@@ -49,6 +50,28 @@ describe("path helpers", () => {
     expect(isVideoWallpaper(null)).toBe(false);
     expect(isSupportedWallpaperMedia("/x/a.webp")).toBe(true);
     expect(isSupportedWallpaperMedia("/x/a.txt")).toBe(false);
+  });
+});
+
+describe("network wallpapers", () => {
+  it("preserves signed URLs and accepts extensionless image endpoints", () => {
+    const mediaPath = "https://example.org/daily?size=large&sig=A%2Bb";
+    const saved = resolveWorkspaceWallpaper({ mode: "custom", mediaPath });
+    expect(JSON.parse(JSON.stringify(saved))).toMatchObject({ mode: "custom", mediaPath });
+    expect(isVideoWallpaper(mediaPath + "&name=movie.mp4")).toBe(false);
+    expect(isVideoWallpaper("https://example.org/clip.WEBM?q=1#t=2")).toBe(true);
+  });
+
+  it.each(["http://host/a.png", "ftp://host/a.png", "file:///a.jpg", "data:image/png,a.jpg",
+    "javascript:foo.jpg", "https://a:b@example.org/a.png", "https:///broken.jpg"])(
+    "does not activate unsupported links: %s", (mediaPath) => {
+      expect(wallpaperUrl(mediaPath)).toBeNull();
+      expect(resolveWorkspaceWallpaper({ mode: "custom", mediaPath }).mode).toBe("none");
+    },
+  );
+  it("still accepts local paths but not as network inputs", () => {
+    expect(wallpaperUrl("C:/folder/video.mp4")).toBeNull();
+    expect(isSupportedWallpaperMedia("C:/folder/video.mp4")).toBe(true);
   });
 });
 

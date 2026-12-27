@@ -305,7 +305,7 @@ export default function ChatPage() {
           id="center-tabpanel"
           role="tabpanel"
           ref={centerRowRef}
-          className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden"
+          className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-transparent"
         >
           <ChatCenterPane
             active={active}

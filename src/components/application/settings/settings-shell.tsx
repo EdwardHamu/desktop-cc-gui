@@ -996,7 +996,7 @@ export function SettingsShell({
       open
       aria-label={ariaLabel}
       className={cx(
-        "fixed inset-0 z-100 m-0 flex h-full max-h-none w-full max-w-none flex-col border-0 bg-background-full p-0 md:flex-row",
+        "fixed inset-0 z-100 m-0 flex h-full max-h-none w-full max-w-none flex-col border-0 surface-frosted-strong p-0 md:flex-row",
         "transition-opacity duration-200 ease-out",
         entered ? "opacity-100" : "opacity-0",
       )}
