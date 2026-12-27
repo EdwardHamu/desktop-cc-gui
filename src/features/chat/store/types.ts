@@ -10,6 +10,12 @@ import type {
 import type { EffortLevel } from "@/components/application/ai-chat/cli-menu";
 import type { ComposerPermission } from "@/components/application/ai-chat/permission-menu";
 import type { ActiveSession } from "./persistence";
+import type {
+  ComposerAttachmentMoves,
+  ComposerAttachments,
+  ComposerAttachmentsByKey,
+} from "./attachments";
+import type { SessionContributions } from "./session-contributions";
 import type { QueueMoveDirection, SessionState } from "./stream";
 
 /** Result of a plan-decision submit. `applied`/`conflict` come from the
@@ -26,6 +32,13 @@ export interface SendOptions {
    *  server + virtual pointer overlay) for this turn. Engines that cannot
    *  mount it are refused before the send (see computer-use.ts). */
   computerUse?: boolean;
+  /** ccgui 自己拦下的 `/compact`（底部按钮或内置 app 命令）：OMP 改走原生
+   *  compact RPC 命令。用户自定义的同名目录命令不带这个标记，仍按普通
+   *  提示词发给 CLI。 */
+  nativeCompact?: boolean;
+  /** 内部：宿主能力（插件 session-run bridge）用它在 spawn 成功后拿到
+   *  runId / 原生 sessionId，好把轮次回执给发起方。聊天发送不传。 */
+  onStarted?: (info: { runId: string; sessionId: string | null }) => void;
 }
 
 export interface ChatStore {
@@ -71,7 +84,21 @@ export interface ChatStore {
    *  (default), false = stay expanded until the user folds it. Persisted in
    *  app settings. */
   thinkingAutoCollapse: boolean;
+  thinkingDefaultCollapsed: boolean;
+  /** Per-switch edit counters. A late settings read must not undo a newer click,
+   *  even when the user has toggled back to the initial value. */
+  thinkingAutoRevision: number;
+  thinkingDefaultRevision: number;
+  /** 始终显示回复明细 (设置 → 通用 → 行为): false = reveal on hover
+   *  (default), true = keep completed replies' metadata visible. Persisted in
+   *  app settings. */
+  alwaysShowReplyDetails: boolean;
+  /** 宽幕布: true = the chat content column fills its pane instead of the
+   *  centered track (750px / 48rem by default). Persisted in app settings. */
+  wideLayout: boolean;
   bySession: Record<string, SessionState>;
+  /** Open plan approvals survive eviction from the closed-tab history cache. */
+  pendingPlanReviewsByKey: Record<string, readonly PlanReview[]>;
   /** Flat sessionKey -> streaming map, written only when a flag flips. The
    * tab strip and sidebar select this instead of scanning bySession on every
    * store write (streaming deltas would otherwise re-render them per frame). */
@@ -79,10 +106,24 @@ export interface ChatStore {
   /** Flat sessionKey -> retrying flag, written only on retry start/stop.
    * Keeps the sidebar out of the per-token bySession update path. */
   retryingByKey: Record<string, true>;
+  /** Flat sessionKey -> 分叉在飞标记（来源会话），只在分叉开始/结束时写。
+   *  分叉是点击即落盘的一次 IPC：双击会让两次调用各建一个分支，用户拿到两条
+   *  看起来一样的会话。入口据此置灰成"进行中"。只管本窗口；跨客户端的并发由
+   *  后端串行化（`fork_session_blocking`）。 */
+  forkingByKey: Record<string, true>;
   /** Sessions with activity the user has not opened yet (sidebar green dot),
    * keyed `${engine}/${sessionId}` like the sidebar thread id. In-memory only. */
   unseen: Record<string, boolean>;
   drafts: Record<string, string>;
+  /** Pending image attachments per session key. Keyed like `drafts` because a
+   * single ChatConversation instance serves every session the tab strip and
+   * the split panes show: attachments belong to the conversation, not to the
+   * component. In-memory only (pasted-image files are swept at startup). */
+  composerAttachments: ComposerAttachmentsByKey;
+  /** Recent key changes of conversations (pending → native id, engine
+   * retarget, no-tab composer → first chat): a picture still being saved
+   * when its tab changed key lands on the new key, not the old one. */
+  composerAttachmentMoves: ComposerAttachmentMoves;
   /** File-tree "+" click asking the active composer to insert an @path
    * mention; nonce re-fires for the same path. */
   pendingMention: { path: string; nonce: number } | null;
@@ -90,6 +131,22 @@ export interface ChatStore {
    * session); surfaced as a dismissable banner in ChatPage. */
   actionError: string | null;
   initialized: boolean;
+  /** Session lifecycle events already emitted for the current frontend lifetime. */
+  restoredSessionKeys: Record<string, true>;
+  createdSessionKeys: Record<string, true>;
+  /** `persistence:"session"` internal contributions remembered per
+   * (engine, nativeSessionId) scope and keyed by contribution id; re-injected
+   * on every later turn of that session. Bounded; cleared with the tab or
+   * session. */
+  sessionContributions: SessionContributions;
+  /** A never-launched tab retargeted to another runtime; consumed on first send. */
+  pendingRuntimeSwitch: {
+    sourceEngine: string;
+    targetEngine: string;
+    sourceSessionId: string | null;
+    targetSessionId: string | null;
+    workspacePath: string;
+  } | null;
 
   init: () => Promise<void>;
   refreshSessions: () => Promise<void>;
@@ -98,13 +155,31 @@ export interface ChatStore {
    * history list, migrating the engine pref off a disabled CLI. */
   refreshEngines: () => Promise<void>;
   refreshWorkspaces: () => Promise<void>;
-  addWorkspace: (path: string, meta?: Record<string, unknown>) => Promise<void>;
+  /** 登记工作区（单个 / 多个目录同一入口，侧栏「添加工作区」支持一次多选）：
+   *  返回真正登记成功的路径（失败原因只留 actionError）——零工作区的
+   *  「新建会话」据此取首个成功目录接着开待发会话（见 use-chat-sidebar 的
+   *  handleAddWorkspace）。 */
+  addWorkspaces: (paths: string[]) => Promise<string[]>;
   reorderWorkspaces: (ids: string[]) => Promise<void>;
+  setWorkspacePinned: (id: string, pinned: boolean) => Promise<void>;
   removeWorkspace: (id: string) => Promise<void>;
   selectSession: (
     engine: string,
     sessionId: string,
     workspacePath: string,
+  ) => Promise<void>;
+  /** Re-read one native transcript without changing the active tab or composer.
+   *  `onAccepted` runs once the refresh is accepted: never when the session
+   *  still runs, the check fails or Stop, archive or deletion supersedes it. */
+  reloadSession: (session: SessionMeta, options?: { onAccepted?: () => void }) => Promise<void>;
+  /** 会话分叉：以某条历史消息为分叉点，开一个继承上下文的新会话 tab。
+   *  后端**点击即落盘**（写好继承的前缀转录本并登记新会话），返回的新 tab
+   *  可以直接读历史。`anchor` 省略即从来源会话末尾（完整轮次边界）分叉。 */
+  forkSession: (
+    engine: string,
+    sessionId: string,
+    workspacePath: string,
+    anchor?: { userTextSha256: string; seqHint?: number; tailOccurrence?: number } | null,
   ) => Promise<void>;
   closeTab: (
     engine: string,
@@ -124,7 +199,11 @@ export interface ChatStore {
     workspacePath: string,
     toIndex: number,
   ) => void;
-  startNewChat: (workspacePath: string) => void;
+  workspaceDefaultEngines: Record<string, string>;
+  unavailableNewChat: { workspacePath: string; engine: string; onOpened?: () => void } | null;
+  dismissUnavailableNewChat: () => void;
+  setWorkspaceDefaultEngine: (workspaceId: string, engine: string) => Promise<void>;
+  startNewChat: (workspacePath: string, engineOverride?: string, onOpened?: () => void) => void;
   setActiveEngine: (engine: string) => void;
   setPermission: (permission: ComposerPermission) => void;
   setEffort: (engine: string, effort: EffortLevel) => Promise<void>;
@@ -158,14 +237,24 @@ export interface ChatStore {
     workspaceId: string,
     alias: string | null,
   ) => Promise<void>;
-  /** Move a workspace into / out of the sidebar's archived section. */
+  /** Save one workspace or a confirmed parent/worktree group in one write. */
   setWorkspaceArchived: (
-    workspaceId: string,
+    workspaceIds: string | readonly string[],
     archived: boolean,
   ) => Promise<void>;
   setSendShortcut: (shortcut: string) => void;
   setThinkingAutoCollapse: (autoCollapse: boolean) => void;
+  setThinkingDefaultCollapsed: (collapsed: boolean) => void;
+  /** 始终显示回复明细 (设置 → 通用 → 行为), persisted in app settings. */
+  setAlwaysShowReplyDetails: (alwaysShow: boolean) => void;
+  /** 宽幕布 (设置 → 通用 → 外观), persisted in app settings. */
+  setWideLayout: (wide: boolean) => void;
   setDraft: (key: string, text: string) => void;
+  /** Replace one session's pending image attachments (null = clear). */
+  setComposerAttachments: (
+    key: string,
+    next: ComposerAttachments | null,
+  ) => void;
   /** Ask the active composer to insert an @path mention at the caret. */
   requestMention: (path: string) => void;
   clearPendingMention: () => void;
@@ -176,16 +265,24 @@ export interface ChatStore {
    *  computer-use command); the composer keeps the user's draft. */
   setSessionError: (key: string, message: string) => void;
   loadEarlier: (key?: string) => Promise<void>;
-  /** 发送。`target` 不传时发给当前激活会话；分屏里每格带上自己的会话。 */
+  /** Refresh hidden delegation status deliveries from the latest history page. */
+  refreshSubagentStatus: (key: string) => Promise<void>;
+  /** Cancel retries and discard an in-flight subagent-status result. */
+  cancelSubagentStatusRefresh: (key: string) => void;
+  /** 仅当前发送得到成功回执且未取消时返回 true。`target` 不传时发给当前激活会话；分屏里每格带上自己的会话。 */
   send: (
     prompt: string,
     images: string[],
     options?: SendOptions,
     target?: ActiveSession | null,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   /** Answer a permission-denial grant card: persist the directory grant
    * (accept) or mark the card declined. */
   respondToGrant: (key: string, seq: number, accept: boolean) => Promise<void>;
+  /** Native tool approvals are bound to the displayed request, never a row number. */
+  respondToToolPermission: (
+    key: string, runId: string, requestId: string, allow: boolean,
+  ) => Promise<void>;
   /** Answer a pending AskUserQuestion card: send the picked labels (null =
    * skipped) to the parked CLI process via the control protocol. */
   respondToQuestion: (
@@ -208,7 +305,7 @@ export interface ChatStore {
   resumePlanReview: (key: string, resume: string | null) => void;
   /** Re-send the session's last user message (grant card's one-click retry
    * after a directory grant takes effect on the next launch). */
-  resendLastUser: (key: string) => Promise<void>;
+  resendLastUser: (key: string) => Promise<boolean>;
   /** Enqueue a message while a turn streams (default: the active session). */
   queueMessage: (
     text: string,
@@ -223,11 +320,11 @@ export interface ChatStore {
   moveQueued: (id: string, direction: QueueMoveDirection, key?: string) => void;
   /** Send one queued message now: it takes the head of the queue, and a
    *  running turn is stopped so the send is not left behind it. */
-  sendQueuedNow: (id: string, key?: string) => Promise<void>;
+  sendQueuedNow: (id: string, key?: string) => Promise<boolean>;
   /** Drop every queued message from a session (default: the active one). */
   clearQueue: (key?: string) => void;
   /** Stop the running turn (default: the active session). */
-  interrupt: (target?: ActiveSession | null) => Promise<void>;
+  interrupt: (target?: ActiveSession | null, runId?: string) => Promise<void>;
   archiveSession: (session: SessionMeta) => Promise<void>;
   deleteSession: (engine: string, sessionId: string) => Promise<void>;
   pinSession: (
@@ -240,8 +337,13 @@ export interface ChatStore {
     sessionId: string,
     title: string,
   ) => Promise<void>;
-  /** Send /compact to compress conversation context. */
-  compactContext: (key?: string) => Promise<void>;
+  /** Send /compact to compress conversation context. `trigger` records who
+   *  asked: the composer action/command ("manual") or the per-session
+   *  auto-compaction threshold ("threshold"). */
+  compactContext: (
+    key?: string,
+    options?: { trigger?: "manual" | "threshold" },
+  ) => Promise<void>;
   /** Re-fetch the latest token usage from session history for the current session. */
   refreshSessionUsage: (key?: string) => Promise<void>;
 }

@@ -1,12 +1,27 @@
 mod agy;
-mod codex_titles;
+pub(crate) mod codex_image_budget;
+pub(crate) mod codex_titles;
+pub(crate) mod claude_sessions;
 pub(crate) mod discovery;
+pub(crate) mod edit;
 mod extract;
+pub(crate) mod images;
 pub mod reader;
 pub mod scanner;
 pub mod search;
 
-pub use extract::{parse_session_file, scan_summary_file, ParsedSession, ScanSummary};
+pub use extract::{
+    internal_frame_hash, parse_session_file, recordable_internal_frame_hash, scan_summary_file,
+    ParsedSession, ScanSummary,
+};
+
+// `user_row_lines` 只服务于分叉切点（`engine::fork`），不该出现在对外面上，
+// 所以按 crate 可见性单独再导出，而不是并进上面的 `pub use`。
+pub(crate) use extract::{codex_fork_lines, user_row_lines};
+
+// `open_line_reader` 同样只给 crate 内部用：分叉复制 dsh 转录本前缀时必须走
+// **同一条**解码路径（多帧 zstd），不能自己再包一层。
+pub(crate) use extract::open_line_reader;
 
 use crate::engine::TodosPayload;
 use serde::{Deserialize, Serialize};
@@ -17,6 +32,9 @@ use std::path::{Path, PathBuf};
 #[serde(rename_all = "camelCase")]
 pub struct Message {
     pub seq: i64,
+    /// Only present on a summary paired with a command in the same native turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_command_seq: Option<i64>,
     pub role: String,
     pub text: String,
     pub ts: Option<String>,
@@ -24,6 +42,9 @@ pub struct Message {
     /// chip in the timeline. None for non-tool rows and path-less tools.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// A client joining mid-call must be able to pair the live receipt with this row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
     /// Full tool-call arguments (object / array / string). Rendered in the
     /// expandable tool-call panel. None when the engine only recorded a name.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,8 +64,11 @@ pub struct Message {
     pub effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<i64>,
-    /// Image attachments on user messages: data URLs (claude/pi/omp) or
-    /// absolute paths (kimi/codex). Empty for every other row.
+    /// Image attachments on user messages: data URLs (claude/pi/omp/opencode)
+    /// or absolute paths (kimi/agy) as parsed. Pages swap data URLs for a
+    /// `ccgui-image:<sha>.<ext>` store reference or `ccgui-image:unavailable`
+    /// (`history::reader`), resolved by `load_session_image`, so a page never
+    /// carries pixel bytes inline. Empty for every other row.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
 }
@@ -96,6 +120,10 @@ pub struct SessionFile {
 }
 
 pub fn stat_signature(path: &Path) -> Option<(i64, i64)> {
+    // OpenCode ≥1.18 keeps every session in one SQLite file; the virtual
+    // address below carries the session id, so stat the shared database.
+    let target = split_opencode_db_path(path).map(|(db, _)| db);
+    let path = target.as_deref().unwrap_or(path);
     let meta = std::fs::metadata(path).ok()?;
     let mtime_ms = meta
         .modified()
@@ -104,6 +132,33 @@ pub fn stat_signature(path: &Path) -> Option<(i64, i64)> {
         .ok()?
         .as_millis() as i64;
     Some((meta.len() as i64, mtime_ms))
+}
+
+/// Separator between the OpenCode SQLite database path and the session id in
+/// a history row's `file_path`. The record separator is illegal in filenames
+/// on Windows and vanishingly rare elsewhere, so it cannot collide with a
+/// real on-disk path — the virtual address is never opened directly.
+const OPENCODE_DB_SEP: char = '\u{1f}';
+
+/// Virtual history address for one SQLite-backed OpenCode session:
+/// `<…/opencode.db>\u{1f}<sessionId>`. Keeps the path-keyed scan/read/delete
+/// pipeline working while the transcript itself lives in one shared db.
+pub(crate) fn opencode_db_session_path(db: &Path, session_id: &str) -> PathBuf {
+    let mut address = db.to_string_lossy().into_owned();
+    address.push(OPENCODE_DB_SEP);
+    address.push_str(session_id);
+    PathBuf::from(address)
+}
+
+/// Split a virtual address back into `(db_path, session_id)`. None for every
+/// real on-disk path (the OpenCode storage-tree layout included).
+pub(crate) fn split_opencode_db_path(path: &Path) -> Option<(PathBuf, String)> {
+    let text = path.to_str()?;
+    let (db, session_id) = text.split_once(OPENCODE_DB_SEP)?;
+    if db.is_empty() || session_id.is_empty() {
+        return None;
+    }
+    Some((PathBuf::from(db), session_id.to_string()))
 }
 
 /// &str entry point: skips the `Value::String` wrapper allocation the
@@ -260,19 +315,33 @@ pub(crate) fn unwrap_user_turn(text: &str) -> String {
     source.trim().to_string()
 }
 
-/// Strip one leading `<tag>…</tag>`. An unterminated block is left intact
-/// so a following `<user_query>` is not swallowed.
+// Codex can concatenate several user input parts, each with its own BOM.
+fn trim_context_start(text: &str) -> &str {
+    text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+/// Strip one balanced leading block. AGENTS.md may itself contain a block
+/// with the same tag. Leave incomplete blocks intact in the message body.
 fn strip_leading_named_block<'a>(text: &'a str, tag: &str) -> &'a str {
-    let trimmed = text.trim_start();
+    let trimmed = trim_context_start(text);
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let Some(inner) = trimmed.strip_prefix(&open) else {
         return trimmed;
     };
-    match inner.find(&close) {
-        Some(end) => inner[end + close.len()..].trim_start(),
-        None => trimmed,
+    let mut depth = 1usize;
+    for (pos, _) in inner.match_indices('<') {
+        let tail = &inner[pos..];
+        if tail.starts_with(&open) {
+            depth += 1;
+        } else if let Some(after) = tail.strip_prefix(&close) {
+            depth -= 1;
+            if depth == 0 {
+                return trim_context_start(after);
+            }
+        }
     }
+    trimmed
 }
 /// Claude Code slash-command envelope: the CLI logs the typed command as
 /// `<command-message>/<command-name>/<command-args>` tags and the expanded
@@ -292,6 +361,36 @@ pub(crate) fn slash_command_display(text: &str) -> Option<String> {
     } else {
         format!("{name} {args}")
     })
+}
+
+/// The turn is nothing but the command tags. Extra typed text stays a real
+/// user message even when it mentions the tags.
+pub(crate) fn slash_command_envelope_only(text: &str) -> bool {
+    if slash_command_display(text).is_none() {
+        return false;
+    }
+    let mut rest = text.to_string();
+    for tag in ["command-message", "command-name", "command-args"] {
+        rest = strip_one_tag_pair(&rest, tag);
+    }
+    rest.trim().is_empty()
+}
+
+fn strip_one_tag_pair(text: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let Some(start) = text.find(&open) else {
+        return text.to_string();
+    };
+    let after = start + open.len();
+    let Some(rel) = text[after..].find(&close) else {
+        return text.to_string();
+    };
+    let end = after + rel + close.len();
+    let mut out = String::with_capacity(text.len() - (end - start));
+    out.push_str(&text[..start]);
+    out.push_str(&text[end..]);
+    out
 }
 
 /// Body of the first `<tag>…</tag>` pair, trimmed. None when absent or
@@ -321,21 +420,18 @@ const INJECTED_LEADING_TAGS: &[&str] = &[
 /// (codex instructions / environment / skills), then unwrap the Grok-style
 /// `<user_query>` envelope. Noise-only turns come back empty.
 pub(crate) fn clean_user_turn(text: &str) -> String {
-    let mut rest = text.trim_start();
-    if let Some(display) = slash_command_display(rest) {
-        return display;
-    }
+    let mut rest = trim_context_start(text);
     loop {
         let prev_len = rest.len();
         // The `# AGENTS.md instructions` heading precedes the `<INSTRUCTIONS>`
         // block; drop it only when that block actually follows.
         if let Some(after) = rest.strip_prefix("# AGENTS.md instructions") {
-            let after = after.trim_start();
+            let after = trim_context_start(after);
             // Codex appends the workspace path: `# AGENTS.md instructions for
             // <path>\n\n<INSTRUCTIONS>` — skip the heading line first.
             let after = match after.strip_prefix("for ") {
                 Some(tail) => match tail.find('\n') {
-                    Some(nl) => tail[nl + 1..].trim_start(),
+                    Some(nl) => trim_context_start(&tail[nl + 1..]),
                     None => after,
                 },
                 None => after,
@@ -344,9 +440,8 @@ pub(crate) fn clean_user_turn(text: &str) -> String {
                 rest = after;
             }
         }
-        for tag in INJECTED_LEADING_TAGS {
-            let open = format!("<{tag}>");
-            if rest.starts_with(&open) {
+        if let Some((tag, _)) = rest.strip_prefix('<').and_then(|s| s.split_once('>')) {
+            if INJECTED_LEADING_TAGS.contains(&tag) {
                 rest = strip_leading_named_block(rest, tag);
             }
         }
@@ -354,7 +449,8 @@ pub(crate) fn clean_user_turn(text: &str) -> String {
             break;
         }
     }
-    unwrap_user_turn(rest)
+    // Command examples inside instructions are not typed commands.
+    slash_command_display(rest).unwrap_or_else(|| unwrap_user_turn(rest))
 }
 
 fn strip_title_noise(text: &str) -> String {
@@ -409,8 +505,21 @@ fn strip_title_noise(text: &str) -> String {
         }
     }
     cleaned.push_str(rest);
-    let unwrapped = clean_user_turn(&cleaned);
-    if is_injected_user_context(&unwrapped) {
+    let mut unwrapped = clean_user_turn(&cleaned);
+    // Old derived titles may have lost the opening block (#1673). Apply
+    // this repair only to titles so a literal closing tag stays a user turn.
+    if let Some(after) = unwrapped.strip_prefix("</INSTRUCTIONS>") {
+        let after = trim_context_start(after);
+        if after.is_empty() || after.starts_with("<environment_context>") {
+            unwrapped = clean_user_turn(after);
+        }
+    }
+    // A truncated context block may still be useful in the transcript,
+    // but must never supply a sidebar title.
+    if is_injected_user_context(&unwrapped)
+        || unwrapped.starts_with("<INSTRUCTIONS>")
+        || unwrapped.starts_with("<environment_context>")
+    {
         return String::new();
     }
     unwrapped
@@ -514,6 +623,53 @@ mod tests {
     }
 
     #[test]
+    fn codex_title_strips_nested_instructions_and_boms_only_at_the_front() {
+        let typed = "看看 <INSTRUCTIONS> 和 </INSTRUCTIONS> 是怎么用的 🙂";
+        for depth in 1..=8 {
+            let context = format!(
+                " \u{feff}# AGENTS.md instructions for C:\\项目\r\n\r\n\u{feff}{}内部规则{}\u{feff}<environment_context><cwd>/tmp</cwd></environment_context>",
+                "<INSTRUCTIONS>".repeat(depth),
+                "</INSTRUCTIONS>".repeat(depth),
+            );
+            assert_eq!(clean_user_turn(&context), "");
+            let prompt = format!("{context}{context}\n\u{feff}{typed}");
+            assert_eq!(clean_user_turn(&prompt), typed);
+            assert_eq!(stripped(&prompt), typed);
+        }
+    }
+
+    #[test]
+    fn codex_title_does_not_interpret_examples_inside_instructions_as_commands() {
+        let prompt = "<INSTRUCTIONS><command-message>test</command-message><command-name>/test</command-name></INSTRUCTIONS>请检查";
+        assert_eq!(clean_user_turn(prompt), "请检查");
+    }
+
+    #[test]
+    fn codex_title_cleanup_keeps_literal_closing_tags_in_messages() {
+        let literal = "</INSTRUCTIONS>";
+        assert_eq!(clean_user_turn(literal), literal);
+        let with_context = format!("<INSTRUCTIONS>规则</INSTRUCTIONS>{literal}");
+        assert_eq!(clean_user_turn(&with_context), literal);
+        assert_eq!(stripped(literal), "");
+        let prompt = format!("{literal}<environment_context>示例</environment_context>标题");
+        assert_eq!(clean_user_turn(&prompt), prompt);
+        assert_eq!(stripped(&prompt), "标题");
+    }
+
+    #[test]
+    fn codex_title_ignores_orphaned_closing_tag_and_truncated_context() {
+        let prefix = "</INSTRUCTIONS><environment_context>\n  <cwd>/tmp</cwd>\n  <shel";
+        assert_eq!(stripped(prefix), "");
+        assert_eq!(stripped("<INSTRUCTIONS>\n内部规则"), "");
+        assert_eq!(
+            stripped(&format!("{prefix}l>zsh</shell></environment_context>标题")),
+            "标题"
+        );
+        let literal = "</INSTRUCTIONS> 是什么？";
+        assert_eq!(stripped(literal), literal);
+    }
+
+    #[test]
     fn clean_keeps_typed_tail_after_agents_instructions() {
         let text = "<agents-instructions>\n# Global Instructions\n</agents-instructions>\n\n你好啊";
         assert_eq!(clean_user_turn(text), "你好啊");
@@ -557,6 +713,17 @@ mod tests {
     fn clean_keeps_typed_body_mentioning_one_command_tag() {
         let text = "帮我看看 <command-name> 这个标签是什么意思";
         assert_eq!(clean_user_turn(text), text);
+    }
+
+    #[test]
+    fn envelope_only_requires_both_command_tags() {
+        let text = "<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args></command-args>";
+        assert!(slash_command_envelope_only(text));
+        assert!(!slash_command_envelope_only(
+            "帮我看看 <command-name> 这个标签是什么意思"
+        ));
+        let with_tail = format!("{text}\n然后再看看这个报错");
+        assert!(!slash_command_envelope_only(&with_tail));
     }
 
     #[test]

@@ -19,6 +19,7 @@ use super::EngineModel;
 pub(super) struct EmbeddedRegistry {
     /// alias family → resolved first-party model id ("opus" → "claude-opus-5").
     alias_defaults: std::collections::HashMap<String, String>,
+    provider_defaults: std::collections::HashMap<(String, String), String>,
     /// model id → human name ("claude-opus-5" → "Opus 5").
     display_names: std::collections::HashMap<String, String>,
     /// The CLI's built-in default alias when no model is configured.
@@ -60,6 +61,9 @@ fn parse_registry(bytes: &[u8]) -> EmbeddedRegistry {
     // window to keep unrelated `{default:"…"}` code from leaking in.
     let aliases_re = Regex::new(r"aliases:\{").unwrap();
     let family_re = Regex::new(r#"([a-z]+):\{default:"([^"]+)""#).unwrap();
+    let provider_family_re =
+        Regex::new(r#"([a-z]+):\{default:"[^"]+",per_provider:\{([^}]+)\}"#).unwrap();
+    let provider_re = Regex::new(r#"([a-z]+):"([^"]+)""#).unwrap();
     let best_re = Regex::new(r#",best:"([^"]+)""#).unwrap();
     for m in aliases_re.find_iter(bytes) {
         let window = &bytes[m.start()..(m.start() + 2048).min(bytes.len())];
@@ -68,6 +72,17 @@ fn parse_registry(bytes: &[u8]) -> EmbeddedRegistry {
                 String::from_utf8_lossy(&f[1]).into_owned(),
                 String::from_utf8_lossy(&f[2]).into_owned(),
             );
+        }
+        for family in provider_family_re.captures_iter(window) {
+            for provider in provider_re.captures_iter(&family[2]) {
+                registry.provider_defaults.insert(
+                    (
+                        String::from_utf8_lossy(&family[1]).into_owned(),
+                        String::from_utf8_lossy(&provider[1]).into_owned(),
+                    ),
+                    String::from_utf8_lossy(&provider[2]).into_owned(),
+                );
+            }
         }
         if registry.best.is_none() {
             if let Some(b) = best_re.captures(window) {
@@ -152,6 +167,7 @@ struct CliModelConfig {
     model_key: Option<String>,
     /// env.ANTHROPIC_DEFAULT_<FAMILY>_MODEL overrides, keyed by family.
     overrides: std::collections::HashMap<String, String>,
+    provider_flags: std::collections::HashMap<String, String>,
 }
 
 impl CliModelConfig {
@@ -163,10 +179,18 @@ impl CliModelConfig {
     /// The CLI's effective default model id: env.ANTHROPIC_MODEL beats the
     /// `model` key (the CLI applies settings env as real environment
     /// variables); a bare family alias there resolves through its override.
+    /// A `[1m]` suffix on the raw default survives the override, the same
+    /// contract as the launch selector — otherwise the "default" route
+    /// would silently downgrade a 1M pick.
     fn resolved_default(&self) -> Option<String> {
         let raw = self.env_model.as_deref().or(self.model_key.as_deref())?;
         let family = raw.strip_suffix("[1m]").unwrap_or(raw);
-        Some(self.override_for(family).unwrap_or(raw).to_string())
+        let resolved = self.override_for(family).unwrap_or(raw);
+        Some(if family.len() != raw.len() && !resolved.ends_with("[1m]") {
+            format!("{resolved}[1m]")
+        } else {
+            resolved.to_string()
+        })
     }
 }
 
@@ -191,10 +215,112 @@ fn resolve_launch_model_from(config: &CliModelConfig, selector: &str) -> String 
             .resolved_default()
             .unwrap_or_else(|| selector.to_string());
     }
+    // 用户显式选了「1M 变体」（`<family>[1m]`）：后缀只用于查家族映射，命中
+    // 覆盖时把它接回映射值上——曾经这里返回不带后缀的覆盖值，官方配置下同一
+    // 个后缀被静默吞掉，1M 请求降级成普通窗口，而渠道侧（claude_channel）是
+    // 保留的。未命中覆盖时 `unwrap_or_else` 已原样返回选择器，不动。
+    let wants_1m = bare != selector;
     config
         .override_for(bare)
-        .map(str::to_string)
+        .map(|resolved| {
+            if wants_1m && !resolved.ends_with("[1m]") {
+                format!("{resolved}[1m]")
+            } else {
+                resolved.to_string()
+            }
+        })
         .unwrap_or_else(|| selector.to_string())
+}
+
+/// Resolve only the comparison evidence; keep the CLI's selector unchanged.
+/// Remote binaries are not inferred from the host's registry.
+pub(crate) fn comparison_model(
+    selector: &str,
+    bin: Option<&std::path::Path>,
+    channel_env: Option<&std::collections::HashMap<String, String>>,
+    workspace: &std::path::Path,
+    remote: bool,
+) -> Option<String> {
+    let config = match channel_env {
+        Some(env) => {
+            let mut config = CliModelConfig::default();
+            merge_settings_json(&mut config, &serde_json::json!({"env": env}).to_string());
+            config
+        }
+        None if remote => CliModelConfig::default(),
+        None => {
+            let mut config = CliModelConfig::default();
+            let env: std::collections::HashMap<_, _> = FAMILY_ENV_KEYS
+                .iter()
+                .map(|(_, key, _)| *key)
+                .chain([
+                    "ANTHROPIC_MODEL",
+                    "CLAUDE_CODE_USE_BEDROCK",
+                    "CLAUDE_CODE_USE_VERTEX",
+                    "CLAUDE_CODE_USE_FOUNDRY",
+                ])
+                .filter_map(|key| std::env::var(key).ok().map(|value| (key, value)))
+                .collect();
+            merge_settings_json(&mut config, &serde_json::json!({"env": env}).to_string());
+            for dir in [claude_config_dir(), workspace.join(".claude")] {
+                for name in ["settings.json", "settings.local.json"] {
+                    if let Ok(content) = std::fs::read_to_string(dir.join(name)) {
+                        merge_settings_json(&mut config, &content);
+                    }
+                }
+            }
+            config
+        }
+    };
+    let registry = if remote {
+        None
+    } else {
+        bin.and_then(embedded_registry)
+    };
+    comparison_model_from(selector, &config, registry.as_ref())
+}
+
+fn comparison_model_from(
+    selector: &str,
+    config: &CliModelConfig,
+    registry: Option<&EmbeddedRegistry>,
+) -> Option<String> {
+    let selector = if selector == "default" {
+        config
+            .resolved_default()
+            .or_else(|| registry.and_then(|r| r.best.clone()))?
+    } else {
+        selector.to_string()
+    };
+    let bare = selector.strip_suffix("[1m]").unwrap_or(&selector);
+    // 比对值是「具体模型名」，不是启动器：`[1m]` 属于选择器/启动侧约定，server
+    // 上报的模型名不带它——前端 compareModel 的 bareModel 也是先剥掉 `[1m]` 再比。
+    // 所以这里保持既有的「剥后缀」语义，只有启动值那条路需要把它接回去。
+    let mapped = config.override_for(bare).unwrap_or(bare);
+    if !CLI_ALIASES.iter().any(|(alias, _)| *alias == mapped) {
+        return Some(mapped.to_string());
+    }
+    let registry = registry?;
+    let provider = [
+        ("CLAUDE_CODE_USE_BEDROCK", "bedrock"),
+        ("CLAUDE_CODE_USE_VERTEX", "vertex"),
+        ("CLAUDE_CODE_USE_FOUNDRY", "foundry"),
+    ]
+    .into_iter()
+    .find_map(|(key, provider)| {
+        config
+            .provider_flags
+            .get(key)
+            .filter(|value| value.as_str() == "1" || value.as_str() == "true")
+            .map(|_| provider)
+    });
+    match provider {
+        Some(provider) => registry
+            .provider_defaults
+            .get(&(mapped.to_string(), provider.to_string()))
+            .cloned(),
+        None => registry.alias_defaults.get(mapped).cloned(),
+    }
 }
 
 fn read_cli_config_from(dir: &std::path::Path) -> CliModelConfig {
@@ -222,6 +348,15 @@ fn merge_settings_json(config: &mut CliModelConfig, content: &str) {
         return;
     };
     let env = v.get("env");
+    for key in [
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ] {
+        if let Some(value) = pick(env.and_then(|e| e.get(key))) {
+            config.provider_flags.insert(key.to_string(), value);
+        }
+    }
     if let Some(m) = pick(env.and_then(|e| e.get("ANTHROPIC_MODEL"))) {
         config.env_model = Some(m);
     }
@@ -350,9 +485,12 @@ mod tests {
             resolve_launch_model_from(&config, "opus"),
             "gemini-3.8-flash"
         );
+        // `<family>[1m]` + 覆盖：用户点的是「1M 变体」，后缀必须跟到映射值上。
+        // 曾经这里返回不带后缀的覆盖值——同一个后缀在渠道侧（claude_channel）
+        // 会被保留、在官方配置侧被吞掉，1M 请求静默降级成普通窗口。
         assert_eq!(
             resolve_launch_model_from(&config, "opus[1m]"),
-            "gemini-3.8-flash"
+            "gemini-3.8-flash[1m]"
         );
         // "default" → the CLI's configured default, override applied.
         assert_eq!(
@@ -430,13 +568,26 @@ mod tests {
     #[test]
     fn resolved_default_maps_alias_through_override() {
         let config = CliModelConfig {
+            provider_flags: Default::default(),
             env_model: None,
             model_key: Some("opus[1m]".to_string()),
             overrides: [("opus".to_string(), "grok-4.5".to_string())]
                 .into_iter()
                 .collect(),
         };
-        assert_eq!(config.resolved_default().as_deref(), Some("grok-4.5"));
+        // 默认模型写成 `<family>[1m]` 且命中覆盖：后缀跟到映射值上，
+        // 与 resolve_launch_model_from 的选择器路径同一条约定。
+        assert_eq!(config.resolved_default().as_deref(), Some("grok-4.5[1m]"));
+        // 覆盖值自带 `[1m]` 时不叠双后缀。
+        let config = CliModelConfig {
+            provider_flags: Default::default(),
+            env_model: None,
+            model_key: Some("opus[1m]".to_string()),
+            overrides: [("opus".to_string(), "grok-4.5[1m]".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(config.resolved_default().as_deref(), Some("grok-4.5[1m]"));
         // A raw id passes through untouched.
         let config = CliModelConfig {
             env_model: Some("k3".to_string()),
@@ -451,6 +602,85 @@ mod tests {
         parse_registry(
             br#"[{id:"claude-opus-4-5",family:"opus",display_name:"Opus 4.5"},{id:"claude-opus-5",family:"opus",display_name:"Opus 5"},{id:"claude-fable-5",family:"fable",display_name:"Fable 5"}],aliases:{opus:{default:"claude-opus-5",per_provider:{bedrock:"claude-opus-5",gateway:"claude-opus-4-7"}},fable:{default:"claude-fable-5"}},defaults:{},best:"fable",latest_per_family:{opus:"claude-opus-5"}});"#,
         )
+    }
+
+    #[test]
+    fn comparison_resolves_aliases_overrides_and_provider_variants() {
+        let registry = fake_registry();
+        let mut config = CliModelConfig::default();
+        assert_eq!(
+            comparison_model_from("opus", &config, Some(&registry)).as_deref(),
+            Some("claude-opus-5")
+        );
+        assert_eq!(
+            comparison_model_from("opus[1m]", &config, Some(&registry)).as_deref(),
+            Some("claude-opus-5")
+        );
+        assert_eq!(
+            comparison_model_from("default", &config, Some(&registry)).as_deref(),
+            Some("claude-fable-5")
+        );
+        merge_settings_json(&mut config, r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}"#);
+        assert_eq!(
+            comparison_model_from("opus", &config, Some(&registry)).as_deref(),
+            Some("claude-opus-5")
+        );
+        merge_settings_json(
+            &mut config,
+            r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"0","CLAUDE_CODE_USE_VERTEX":"1"}}"#,
+        );
+        assert_eq!(
+            comparison_model_from("opus", &config, Some(&registry)),
+            None
+        );
+        merge_settings_json(
+            &mut config,
+            r#"{"model":"opus","env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"custom-opus"}}"#,
+        );
+        assert_eq!(
+            comparison_model_from("opus", &config, Some(&registry)).as_deref(),
+            Some("custom-opus")
+        );
+        // 1M 变体的比对值同样是「具体模型名」：bareModel 会先剥掉 `[1m]` 再比，
+        // 徽标左侧已经显示用户选的 `opus[1m]`，右侧该给实际模型名。
+        assert_eq!(
+            comparison_model_from("opus[1m]", &config, Some(&registry)).as_deref(),
+            Some("custom-opus")
+        );
+        assert_eq!(
+            comparison_model_from("default", &config, None).as_deref(),
+            Some("custom-opus")
+        );
+    }
+
+    #[test]
+    fn remote_comparison_uses_only_explicit_channel_mapping() {
+        let empty = std::collections::HashMap::new();
+        let workspace = std::path::Path::new("/unused");
+        assert_eq!(comparison_model("opus", None, None, workspace, true), None);
+        assert_eq!(
+            comparison_model("opus", None, Some(&empty), workspace, true),
+            None
+        );
+        let mapped = [("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), "remote-opus".into())]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            comparison_model("opus", None, Some(&mapped), workspace, true).as_deref(),
+            Some("remote-opus")
+        );
+    }
+
+    #[test]
+    fn comparison_does_not_guess_aliases_without_a_registry() {
+        let config = CliModelConfig::default();
+        for selector in ["opus", "sonnet", "haiku", "fable", "default"] {
+            assert_eq!(comparison_model_from(selector, &config, None), None);
+        }
+        assert_eq!(
+            comparison_model_from("claude-opus-5-5", &config, None).as_deref(),
+            Some("claude-opus-5-5")
+        );
     }
 
     #[test]

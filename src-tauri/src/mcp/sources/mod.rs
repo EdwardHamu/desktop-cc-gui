@@ -8,11 +8,12 @@
 //! `disabled_mcp_servers`；opencode：`enabled`），其余来源返回 `writable=false`
 //! 与原因码，由 UI 本地化展示，不提供会写坏别人配置的假开关。
 
-use super::{McpConfigSection, McpSourceError, McpSourceInfo};
-use std::path::PathBuf;
+use super::{parse_json, McpConfigEntry, McpConfigSection, McpSourceError, McpSourceInfo};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
 
-mod read;
-mod write;
+pub(crate) mod read;
+pub(crate) mod write;
 
 pub(super) use read::{probe_target_from_json, probe_target_from_toml};
 pub(super) use write::write_enabled;
@@ -28,6 +29,17 @@ pub(super) const SOURCE_CLAUDE_LOCAL: &str = "claude_local";
 pub(super) const SOURCE_CLAUDE_PROJECT: &str = "claude_project";
 pub(super) const SOURCE_CODEX_USER: &str = "codex_user";
 pub(super) const SOURCE_CODEX_PROJECT: &str = "codex_project";
+pub(super) const SOURCE_OMP_USER: &str = "omp_user";
+pub(super) const SOURCE_OMP_PROJECT: &str = "omp_project";
+
+pub(super) fn entry_name_for_source<'a>(source: &str, name: &'a str) -> &'a str {
+    match source {
+        SOURCE_CODEX_USER | SOURCE_CODEX_PROJECT | SOURCE_CLAUDE_USER | SOURCE_CLAUDE_LOCAL
+        | SOURCE_CLAUDE_PROJECT | SOURCE_OMP_USER | SOURCE_OMP_PROJECT | "opencode_user"
+        | "opencode_project" | "grok_user" => name,
+        _ => name.trim(),
+    }
+}
 
 /// 只读原因码：UI 按 `mcp.readonlyReason.<code>` 本地化。
 pub(super) const REASON_UNVERIFIED_WRITE: &str = "unverified_write";
@@ -37,36 +49,39 @@ pub(super) const REASON_DSH_PLUGIN: &str = "dsh_plugin";
 pub(super) const REASON_JSONC_READONLY: &str = "jsonc_readonly";
 /// 启停写按项目存（Claude 用户/local），没有活动工作区就没有写入位置。
 pub(super) const REASON_NEEDS_WORKSPACE: &str = "needs_workspace";
+/// OMP 用户级 mcp.json 的 `disabledServers` / `enabledServers` 名单里有这个名字：
+/// 实际启停以名单为准，只改条目的 `enabled` 字段不一定生效。
+pub(super) const REASON_OMP_SERVER_LIST: &str = "omp_server_list";
 
 /// 一个配置来源：条目标识前缀、引擎、作用域与写入能力。
-pub(super) struct SourceSpec {
-    pub id: &'static str,
-    pub engine: &'static str,
-    pub scope: &'static str,
-    pub writable: bool,
+pub(crate) struct SourceSpec {
+    pub(crate) id: &'static str,
+    pub(crate) engine: &'static str,
+    pub(crate) scope: &'static str,
+    pub(crate) writable: bool,
     /// 旧来源的说明文案（保留原样，不翻译）。
-    pub readonly_reason: Option<&'static str>,
+    pub(crate) readonly_reason: Option<&'static str>,
     /// 新来源的原因码（UI 本地化）。
-    pub readonly_reason_code: Option<&'static str>,
+    pub(crate) readonly_reason_code: Option<&'static str>,
 }
 
 /// 服务器表里的字段名（不同 CLI 的写法差异都收在这里；`*_alt` 是同一含义
 /// 的第二个键名，先看 `x` 再看 `x_alt`）。
 #[derive(Clone, Copy)]
-pub(super) struct Fields {
-    pub(super) command: &'static str,
-    pub(super) args: &'static str,
-    pub(super) env: &'static str,
-    pub(super) cwd: &'static str,
-    pub(super) url: &'static str,
-    pub(super) url_alt: &'static str,
-    pub(super) headers: &'static str,
-    pub(super) transport: &'static str,
-    pub(super) transport_alt: &'static str,
+pub(crate) struct Fields {
+    pub(crate) command: &'static str,
+    pub(crate) args: &'static str,
+    pub(crate) env: &'static str,
+    pub(crate) cwd: &'static str,
+    pub(crate) url: &'static str,
+    pub(crate) url_alt: &'static str,
+    pub(crate) headers: &'static str,
+    pub(crate) transport: &'static str,
+    pub(crate) transport_alt: &'static str,
 }
 
 /// Claude 形状：`command` 字符串 + `args` 数组。
-pub(super) const CLAUDE_FIELDS: Fields = Fields {
+pub(crate) const CLAUDE_FIELDS: Fields = Fields {
     command: "command",
     args: "args",
     env: "env",
@@ -76,6 +91,14 @@ pub(super) const CLAUDE_FIELDS: Fields = Fields {
     headers: "headers",
     transport: "type",
     transport_alt: "",
+};
+/// Codex：服务器表没有 `type`（有 `command` 即 stdio，有 `url` 即 streamable
+/// HTTP），静态请求头叫 `http_headers`。`env_http_headers` / `bearer_token_env_var`
+/// 不在表单管理范围内，更新时原样保留。
+pub(crate) const CODEX_FIELDS: Fields = Fields {
+    headers: "http_headers",
+    transport: "",
+    ..CLAUDE_FIELDS
 };
 /// Kimi CLI：传输方式键叫 `transport`（`type` 也兼容）。
 pub(super) const KIMI_FIELDS: Fields = Fields {
@@ -104,24 +127,24 @@ pub(super) const OPENCODE_FIELDS: Fields = Fields {
 
 /// 原生启停语义：`enabled` 缺省 true；`disabled` 缺省 false。
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Toggle {
+pub(crate) enum Toggle {
     Enabled,
     Disabled,
 }
 
-struct Source {
-    id: &'static str,
-    engine: &'static str,
-    scope: &'static str,
+pub(crate) struct Source {
+    pub(crate) id: &'static str,
+    pub(crate) engine: &'static str,
+    pub(crate) scope: &'static str,
     /// json | toml | yaml
-    format: &'static str,
-    servers_key: &'static str,
-    fields: Fields,
+    pub(crate) format: &'static str,
+    pub(crate) servers_key: &'static str,
+    pub(crate) fields: Fields,
     /// `command` 是数组（opencode local 形式）。
-    command_is_array: bool,
-    toggle: Option<Toggle>,
-    writable: bool,
-    readonly_reason_code: &'static str,
+    pub(crate) command_is_array: bool,
+    pub(crate) toggle: Option<Toggle>,
+    pub(crate) writable: bool,
+    pub(crate) readonly_reason_code: &'static str,
 }
 
 macro_rules! json_source {
@@ -142,7 +165,7 @@ macro_rules! json_source {
 }
 
 /// 新来源表。`paths()` 负责把每个来源解析成候选文件（第一个存在的生效）。
-const SOURCES: &[Source] = &[
+pub(crate) const SOURCES: &[Source] = &[
     Source {
         id: "kimi_user",
         engine: "kimi",
@@ -203,14 +226,16 @@ const SOURCES: &[Source] = &[
         writable: false,
         readonly_reason_code: REASON_GROK_PROJECT,
     },
+    // OMP 自己的 mcp.json：`enabled: false` 即停用（与 `/mcp disable` 写的同一字段，
+    // 文档 mcp-config「Server fields」），可以就地启停。
     json_source!(
         "omp_user",
         "omp",
         "user",
         Some(Toggle::Enabled),
         false,
-        false,
-        REASON_UNVERIFIED_WRITE
+        true,
+        ""
     ),
     json_source!(
         "omp_project",
@@ -218,8 +243,8 @@ const SOURCES: &[Source] = &[
         "project",
         Some(Toggle::Enabled),
         false,
-        false,
-        REASON_UNVERIFIED_WRITE
+        true,
+        ""
     ),
     Source {
         id: "opencode_user",
@@ -335,13 +360,43 @@ const SOURCES: &[Source] = &[
         writable: false,
         readonly_reason_code: REASON_DSH_PLUGIN,
     },
+    // CodeBuddy natively supports MCP (官方 .codebuddy 目录文档：
+    // ~/.codebuddy/mcp.json 与项目 .mcp.json，CLI 有 codebuddy mcp 子命令)。
+    // 写语义尚未在真实 CLI 上对拍，先只读接入。
+    json_source!(
+        "codebuddy_user",
+        "codebuddy",
+        "user",
+        Some(Toggle::Enabled),
+        false,
+        false,
+        REASON_UNVERIFIED_WRITE
+    ),
+    json_source!(
+        "codebuddy_local",
+        "codebuddy",
+        "project",
+        Some(Toggle::Enabled),
+        false,
+        false,
+        REASON_UNVERIFIED_WRITE
+    ),
+    json_source!(
+        "codebuddy_project",
+        "codebuddy",
+        "project",
+        Some(Toggle::Enabled),
+        false,
+        false,
+        REASON_SHARED_PROJECT_FILE
+    ),
 ];
 
 /// dsh 里一个 MCP 服务 = 一个 `dsh-mcp-client` 插件实例。
 const DSH_MCP_PLUGIN: &str = "@deepseek-ai/dsh-mcp-client";
 
 /// 全部来源（Claude / Codex 的特殊来源 + 声明表）。
-pub(super) fn source_spec(id: &str) -> Option<SourceSpec> {
+pub(crate) fn source_spec(id: &str) -> Option<SourceSpec> {
     match id {
         SOURCE_CLAUDE_USER => Some(SourceSpec {
             id: SOURCE_CLAUDE_USER,
@@ -431,11 +486,7 @@ pub(super) fn engine_source_infos(engine: &str, workspace: Option<&str>) -> Vec<
             // 展示实际生效的候选（第一个存在的），否则第一个预期位置。
             let path = first_existing(candidates.clone())
                 .or_else(|| candidates.into_iter().next())?;
-            Some(McpSourceInfo {
-                source: source.id.to_string(),
-                exists: path.is_file(),
-                path: path.to_string_lossy().into_owned(),
-            })
+            Some(super::crud::source_info(source.id, &path, workspace))
         })
         .collect()
 }
@@ -446,6 +497,9 @@ pub(super) fn engine_support(id: &str) -> &'static str {
         // PI CLI 明确不内置 MCP（上游文档：No MCP），本项目不伪造来源。
         "pi" => "none",
         "dsh" => "plugin",
+        // mcode 自己的 MCP 配置在 ~/.minimax/config.yaml 里管理；本项目尚未
+        // 接管其读写，先如实标 none，不要让它以 native 身份顶着空来源列表。
+        "minimax" => "none",
         _ => "native",
     }
 }
@@ -458,14 +512,51 @@ fn kimi_home() -> PathBuf {
 fn grok_home() -> PathBuf {
     crate::engine::engine_home(Some("GROK_HOME"), ".grok")
 }
+fn omp_profile_name() -> Option<String> {
+    let selected = std::env::var("OMP_PROFILE")
+        .or_else(|_| std::env::var("PI_PROFILE"))
+        .ok()?;
+    let name = selected.trim();
+    let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let valid_name = name != "default"
+        && !name.ends_with('.')
+        && name.len() <= 64
+        && name.bytes().next().is_some_and(alphanumeric)
+        && name.bytes().all(|byte| alphanumeric(byte) || matches!(byte, b'.' | b'_' | b'-'));
+    if !valid_name {
+        return None;
+    }
+    let stem = name.split('.').next()?;
+    let reserved = matches!(stem, "con" | "prn" | "aux" | "nul")
+        || (stem.len() == 4
+            && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    (!reserved).then(|| name.to_owned())
+}
+
 /// OMP 的 agent 目录（用户级 mcp.json 就在其下）。
-fn omp_agent_dir() -> PathBuf {
-    for key in ["OMP_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"] {
-        if let Some(dir) = std::env::var_os(key).filter(|value| !value.is_empty()) {
-            return PathBuf::from(dir);
+fn omp_agent_dir() -> Option<PathBuf> {
+    let profile = omp_profile_name();
+    if profile.is_none() {
+        for key in ["PI_CODING_AGENT_DIR", "OMP_CODING_AGENT_DIR"] {
+            if let Some(dir) = std::env::var_os(key).filter(|value| !value.is_empty()) {
+                return Some(PathBuf::from(dir));
+            }
         }
     }
-    crate::engine::engine_home(None, ".omp").join("agent")
+    let config = std::env::var_os("PI_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from(".omp"), PathBuf::from);
+    if config.has_root()
+        || matches!(config.components().next(), Some(std::path::Component::Prefix(_)))
+    {
+        return None;
+    }
+    let root = crate::paths::home_dir().join(config);
+    Some(match profile {
+        Some(profile) => root.join("profiles").join(profile).join("agent"),
+        None => root.join("agent"),
+    })
 }
 fn opencode_home() -> PathBuf {
     crate::engine::engine_home(Some("XDG_CONFIG_HOME"), ".config").join("opencode")
@@ -480,27 +571,40 @@ fn dsh_home() -> PathBuf {
     crate::engine::engine_home(Some("DSH_HOME"), ".dsh")
 }
 
+fn codebuddy_home() -> PathBuf {
+    crate::engine::engine_home(Some("CODEBUDDY_CONFIG_DIR"), ".codebuddy")
+}
+
 fn join_all(home: PathBuf, names: &[&str]) -> Vec<PathBuf> {
     names.iter().map(|name| home.join(name)).collect()
 }
 
 /// 一个来源的候选文件（按优先级；读取时取第一个存在的）。
-fn candidate_paths(id: &str, workspace: Option<&str>) -> Vec<PathBuf> {
+pub(super) fn candidate_paths(id: &str, workspace: Option<&str>) -> Vec<PathBuf> {
     let workspace_path = workspace.map(PathBuf::from);
     match id {
         "kimi_user" => vec![kimi_home().join("mcp.json")],
         "kimi_local" => workspace_path
             .map(|path| vec![path.join(".kimi-code").join("mcp.json")])
             .unwrap_or_default(),
-        "kimi_project" | "qoder_project" | "qoder_cn_project" => workspace_path
-            .map(|path| vec![path.join(".mcp.json")])
+        "kimi_project" | "qoder_project" | "qoder_cn_project" | "codebuddy_project" => {
+            workspace_path
+                .map(|path| vec![path.join(".mcp.json")])
+                .unwrap_or_default()
+        }
+        "codebuddy_user" => vec![codebuddy_home().join("mcp.json")],
+        "codebuddy_local" => workspace_path
+            .map(|path| vec![path.join(".codebuddy").join("mcp.json")])
             .unwrap_or_default(),
         "grok_user" => vec![grok_home().join("config.toml")],
         "grok_project" => workspace_path
             .map(|path| vec![path.join(".grok").join("config.toml")])
             .unwrap_or_default(),
-        "omp_user" => vec![omp_agent_dir().join("mcp.json")],
-        "omp_project" => workspace_path
+        SOURCE_OMP_USER => omp_agent_dir()
+            .into_iter()
+            .map(|dir| dir.join("mcp.json"))
+            .collect(),
+        SOURCE_OMP_PROJECT => workspace_path
             .map(|path| vec![path.join(".omp").join("mcp.json")])
             .unwrap_or_default(),
         "opencode_user" => join_all(opencode_home(), &["opencode.json", "opencode.jsonc"]),
@@ -562,5 +666,46 @@ pub(super) fn append_entries(section: &mut McpConfigSection, workspace: Option<&
             }),
         }
     }
+    if let Some(path) = first_existing(candidate_paths("omp_user", workspace)) {
+        apply_omp_server_lists(&mut section.entries, &path);
+    }
+}
+
+/// OMP 判断停用不只看条目的 `enabled`（omp 18.12 `mcp/config.ts` 的 suppress
+/// 规则，对用户级与工作区条目都生效）：用户级 mcp.json 的 `disabledServers`
+/// 名单直接停用；`enabled: false` 的条目在 `enabledServers` 名单里时仍启用。
+/// 名单里出现的名字按这条规则显示真实状态，并改成只读：只改 `enabled` 字段
+/// 改不动名单，开关会看起来没反应。读不到 / 解析失败时不动（错误已由来源本身上报）。
+pub(super) fn apply_omp_server_lists(entries: &mut [McpConfigEntry], user_path: &Path) {
+    let (disabled, enabled) = omp_server_lists(user_path);
+    if disabled.is_empty() && enabled.is_empty() {
+        return;
+    }
+    for entry in entries.iter_mut().filter(|entry| entry.engine == "omp") {
+        let in_disabled = disabled.contains(&entry.name);
+        let in_enabled = enabled.contains(&entry.name);
+        if !in_disabled && !in_enabled {
+            continue;
+        }
+        entry.enabled = !in_disabled && (entry.enabled || in_enabled);
+        entry.writable = false;
+        entry.readonly_reason = None;
+        entry.readonly_reason_code = Some(REASON_OMP_SERVER_LIST.to_string());
+    }
+}
+
+/// OMP 用户级 mcp.json 的 `(disabledServers, enabledServers)`；读不到即两张空表。
+pub(super) fn omp_server_lists(user_path: &Path) -> (Vec<String>, Vec<String>) {
+    let root = std::fs::read_to_string(user_path)
+        .ok()
+        .and_then(|raw| parse_json(&raw, &user_path.to_string_lossy()).ok());
+    let names = |key: &str| -> Vec<String> {
+        root.as_ref()
+            .and_then(|root| root.get(key))
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default()
+    };
+    (names("disabledServers"), names("enabledServers"))
 }
 

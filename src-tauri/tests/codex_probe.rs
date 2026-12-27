@@ -134,6 +134,14 @@ fn build_state(home: &std::path::Path) -> (AppState, Arc<Capture>) {
             Arc::clone(&emitter),
             ccgui_next_lib::terminal::TERMINAL_OUTPUT_EVENT,
         ),
+        plugin_sink: EventSink::with_name(
+            Arc::clone(&emitter),
+            ccgui_next_lib::event_sink::PLUGIN_AGENT_EVENT_NAME,
+        ),
+        mission_sink: EventSink::with_name(
+            Arc::clone(&emitter),
+            ccgui_next_lib::event_sink::MISSION_AGENT_EVENT_NAME,
+        ),
         terminals: ccgui_next_lib::terminal::TerminalRegistry::default(),
         processes: Arc::new(ProcessRegistry::default()),
         emitters: BroadcastEmit::new(emitter),
@@ -142,6 +150,9 @@ fn build_state(home: &std::path::Path) -> (AppState, Arc<Capture>) {
         dsh_host: Arc::new(ccgui_next_lib::dsh_host::DshHostState::default()),
         opencode_server: std::sync::Arc::new(
             ccgui_next_lib::engine::opencode_server::OpencodeServerState::default(),
+        ),
+        omp_daemon: std::sync::Arc::new(
+            ccgui_next_lib::engine::omp_daemon::OmpDaemonState::default(),
         ),
         worktree_creations: ccgui_next_lib::git_worktree::CreationRegistry::default(),
     };
@@ -161,12 +172,15 @@ async fn send_codex_and_wait(
         workspace.to_string_lossy().to_string(),
         None,
         "hi".to_string(),
+        Vec::new(),
+        None,
         None,
         None,
         None,
         None,
         None,
         Some("run-client-probe".into()),
+        None,
         None,
     )
     .await

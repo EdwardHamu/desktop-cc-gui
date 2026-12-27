@@ -130,6 +130,24 @@
   @keyframes refresh-spin {
     to { transform: rotate(360deg); }
   }
+
+  /* 编辑精选轮播的进度条：跑满一圈就是“换下一张”，所以**它就是计时器**
+   * （animationend 触发翻页，悬停暂停时条与翻页同时冻结）。
+   * 用 scaleX 而不是 width：不每帧触发布局。见 docs/ui-ux-spec.zh-CN.md §3
+   * 的「编辑精选轮播」规则。 */
+  --animate-spotlight-progress: spotlight-progress 6s linear forwards;
+  @keyframes spotlight-progress {
+    from { transform: scaleX(0); }
+    to { transform: scaleX(1); }
+  }
+
+  /* 编辑器查找/替换浮层入场：淡入 + 轻微下滑。规则见
+   * docs/ui-ux-spec.zh-CN.md §3 的「代码编辑器查找/替换」条目。 */
+  --animate-editor-search-in: editor-search-in 150ms ease-out;
+  @keyframes editor-search-in {
+    from { opacity: 0; transform: translateY(-4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
 }
 
 /* ---------------------------------------------------------------------------
@@ -163,8 +181,8 @@
   /* Font families — variable fonts loaded locally via @fontsource-variable
    * (imported at the top of src/index.css). Referenced by --font-sans and
    * --font-mono in @theme above. */
-  --font-inter: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
-  --font-mono-source: "JetBrains Mono Variable", ui-monospace, monospace;
+  --font-inter: "Inter Variable";
+  --font-mono-source: "JetBrains Mono Variable";
   /* Re-assert the theme font stacks UNLAYERED (values must stay in sync with
    * the @theme block above). Plugin bundles are injected in `@layer
    * ccgui-plugins`, which outranks the `theme` layer, and a plugin built with
@@ -257,9 +275,9 @@
   --color-surface-frosted-border: rgb(255 255 255 / 0.14);
   --blur-frosted:                 16px;
 
-  /* Sidebar session status dots (globals.css .sidebar-thread-status-*):
-   * breathing blue while a turn streams, solid green for unseen activity. */
+  /* Sidebar session status dots (globals.css .sidebar-thread-status-*). */
   --color-status-streaming: #2f80ed;
+  --color-status-awaiting:  var(--color-amber-500);
   --color-status-unseen:    var(--color-green-500);
 
   /* Border */
@@ -406,6 +424,7 @@
 
   /* Sidebar status dots read brighter against the dark canvas. */
   --color-status-streaming: var(--color-blue-400);
+  --color-status-awaiting:  var(--color-amber-400);
   --color-status-unseen:    var(--color-green-400);
 
   /* Foreground */

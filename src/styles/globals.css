@@ -48,39 +48,24 @@
  * --------------------------------------------------------------------------- */
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Pure compositor opacity pulse: animating background-position with
+ * background-clip: text forced per-frame CPU glyph re-rasterization and GPU
+ * texture uploads in Chromium/WebView2. Opacity stays strictly on the GPU
+ * compositor thread with negligible CPU cost. */
 @keyframes ai-chat-text-shimmer {
-  from {
-    background-position: 200% center;
-  }
-
-  to {
-    background-position: -100% center;
-  }
+  from { opacity: 0.58; }
+  to { opacity: 1; }
 }
 
 .agent-progress-loading-text {
-  color: transparent;
-  background-image: linear-gradient(
-    100deg,
-    var(--color-text-secondary) 16%,
-    var(--color-text-secondary) 38%,
-    var(--color-text-primary) 50%,
-    var(--color-text-secondary) 62%,
-    var(--color-text-secondary) 84%
-  );
-  background-position: 200% center;
-  background-size: 300% 100%;
-  background-clip: text;
-  -webkit-background-clip: text;
-  animation: ai-chat-text-shimmer 3.4s linear infinite;
-  will-change: background-position;
+  color: var(--color-text-secondary);
+  animation: ai-chat-text-shimmer 1.2s ease-in-out infinite alternate;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .agent-progress-loading-text {
-    color: var(--color-text-secondary);
-    background-image: none;
     animation: none;
+    opacity: 1;
   }
 }
 
@@ -297,9 +282,9 @@ input[type="search"]::-webkit-search-cancel-button {
   }
 }
 
-/* Sidebar session status dot, ported from desktop-cc-gui's .thread-status:
- * breathing blue heartbeat while a turn streams, solid green for sessions
- * with unseen activity. Colors are the --color-status-* tokens in theme.css. */
+/* Sidebar session status dots use the --color-status-* tokens in theme.css.
+ * Streaming breathes in blue, requests awaiting input glow in amber, and
+ * unseen activity has a solid green dot. */
 .sidebar-thread-status {
   width: 6px;
   height: 6px;
@@ -315,6 +300,10 @@ input[type="search"]::-webkit-search-cancel-button {
 
 .sidebar-thread-status-retrying {
   animation: none;
+}
+.sidebar-thread-status-awaiting {
+  background: var(--color-status-awaiting);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-status-awaiting) 16%, transparent);
 }
 .sidebar-thread-status-unseen {
   background: var(--color-status-unseen);
@@ -373,28 +362,45 @@ input[type="search"]::-webkit-search-cancel-button {
   }
 }
 
-/* Agent Thinking (components/application/agent-thinking): the agent thinking state
- * above a chat composer. The label reuses the ai-chat-text-shimmer travel;
- * its base/highlight both derive from the tone the component sets via
- * --bui-agent-thinking-tone, so every tone shimmers consistently. */
+/* Agent Thinking (components/application/agent-thinking): hold each opacity
+ * frame for 200ms without re-rasterizing the label on every frame. */
 .bui-agent-thinking-label {
-  color: transparent;
-  background-image: linear-gradient(
-    100deg,
-    color-mix(in oklab, var(--bui-agent-thinking-tone) 55%, transparent) 30%,
-    var(--bui-agent-thinking-tone) 50%,
-    color-mix(in oklab, var(--bui-agent-thinking-tone) 55%, transparent) 70%
-  );
-  background-position: 200% center;
-  background-size: 300% 100%;
-  background-clip: text;
-  -webkit-background-clip: text;
-  animation: ai-chat-text-shimmer 2.6s steps(13, end) infinite;
-  will-change: background-position;
+  color: var(--bui-agent-thinking-tone);
+  animation: ai-chat-text-shimmer 2.6s steps(13, end) infinite alternate;
 }
 
-/* Provider backoff keeps the status visible without competing with the
- * sidebar's scroll; the indicator remains on its deterministic first frame. */
+/* Sample five 640ms laps at 200ms intervals. Each keyframe holds the
+ * comet's opacity until the next sample; per-dot delays are whole frames. */
+@keyframes bui-agent-thinking-dot {
+  0% { opacity: 1; }
+  6.25% { opacity: 0.12; }
+  12.5% { opacity: 0.12; }
+  18.75% { opacity: 0.12; }
+  25% { opacity: 0.17988; }
+  31.25% { opacity: 0.12; }
+  37.5% { opacity: 0.12; }
+  43.75% { opacity: 0.32208; }
+  50% { opacity: 0.12; }
+  56.25% { opacity: 0.12; }
+  62.5% { opacity: 0.51206; }
+  68.75% { opacity: 0.12; }
+  75% { opacity: 0.12; }
+  81.25% { opacity: 0.73986; }
+  87.5% { opacity: 0.12; }
+  93.75% { opacity: 0.12; }
+  100% { opacity: 1; }
+}
+
+.bui-agent-thinking-dot {
+  animation-name: bui-agent-thinking-dot;
+  animation-timing-function: step-end;
+  animation-iteration-count: infinite;
+}
+
+/* Provider backoff or hidden keep-alive tab freezes motion cleanly. */
+.bui-agent-thinking-static .bui-agent-thinking-dot {
+  animation: none;
+}
 .bui-agent-thinking-static .bui-agent-thinking-star {
   animation: none;
   transform: none;
@@ -442,8 +448,13 @@ input[type="search"]::-webkit-search-cancel-button {
 @media (prefers-reduced-motion: reduce) {
   .bui-agent-thinking-label {
     color: var(--bui-agent-thinking-tone);
-    background-image: none;
     animation: none;
+    opacity: 1;
+  }
+
+  .bui-agent-thinking-dot {
+    animation: none;
+    opacity: 0.55;
   }
 
   /* Stars rest visible instead of frozen at scale(0). */
@@ -492,17 +503,20 @@ input[type="password"]::-ms-clear {
   display: none;
 }
 
-/* Search palettes (⌘K commands / ⌘L sessions / ⌘P files): the field is
- * borderless and focus is the caret plus the keyboard-highlighted row, so it
- * never paints a focus box of its own. Tailwind's `outline-none` alone is not
- * enough everywhere: Windows WebView2 was seen drawing a ring over the field
- * (solid edge + tinted inner band) where macOS WKWebView draws none, and any
- * stylesheet that lands after the host's — a plugin's `ctx.theme.injectCss` is
- * unlayered by design and outranks every layer — wins a normal declaration
- * here. The important flags keep the field flat; nothing else on these three
- * inputs paints an outline or a shadow. See docs/ui-ux-spec.zh-CN.md. */
+/* Search palettes (⌘K commands / ⌘L sessions / ⌘P files) and the editor
+ * find/replace fields: the field is borderless and the focus ring belongs to
+ * the surrounding group, so the input itself never paints a focus box.
+ * Tailwind's `outline-none` alone is not enough everywhere: Windows WebView2
+ * was seen drawing a ring over the field (solid edge + tinted inner band)
+ * where macOS WKWebView draws none, and any stylesheet that lands after the
+ * host's — a plugin's `ctx.theme.injectCss` is unlayered by design and
+ * outranks every layer — wins a normal declaration here. The important flags
+ * keep the field flat; nothing else on these inputs paints an outline or a
+ * shadow. See docs/ui-ux-spec.zh-CN.md. */
 .palette-search-field:focus,
-.palette-search-field:focus-visible {
+.palette-search-field:focus-visible,
+.editor-search-input:focus,
+.editor-search-input:focus-visible {
   outline: none !important;
   box-shadow: none !important;
 }

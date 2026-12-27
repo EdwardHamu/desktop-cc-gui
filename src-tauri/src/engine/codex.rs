@@ -46,32 +46,55 @@ fn apply_computer_use(
     if req.computer_use != Some(true) {
         return Ok(());
     }
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("resolve own exe for computer use: {e}"))?;
-    let name = crate::computer_use::MCP_SERVER_NAME;
+    let spec = crate::computer_use::computer_use_spec()?;
+    let name = spec.name;
+    let args = spec
+        .args
+        .iter()
+        .map(|arg| toml_string(arg))
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut overrides = vec![
-        format!(
-            "mcp_servers.{name}.command={}",
-            toml_string(&exe.to_string_lossy())
-        ),
-        format!(
-            "mcp_servers.{name}.args=[{}]",
-            toml_string("--computer-use-mcp")
-        ),
+        format!("mcp_servers.{name}.command={}", toml_string(&spec.command)),
+        format!("mcp_servers.{name}.args=[{args}]"),
     ];
     // Overlay control channel: the child reports action targets so the main
     // app's virtual cursor can follow (absent in tests).
-    if let (Some(base), Some(token)) = (
-        crate::cu_overlay::control_base(),
-        crate::cu_overlay::control_token(),
-    ) {
+    for (key, value) in &spec.env {
         overrides.push(format!(
-            "mcp_servers.{name}.env.CCGUI_CU_CONTROL={}",
-            toml_string(&base)
+            "mcp_servers.{name}.env.{key}={}",
+            toml_string(value)
         ));
+    }
+    for value in overrides {
+        cmd.arg("-c").arg(value);
+    }
+    Ok(())
+}
+
+/// Mount the per-bot memory tool on this one launch. Same `-c` override
+/// mechanism as the computer-use driver above: no file is written, and the
+/// Bot id rides in argv so concurrent sessions cannot cross ledgers.
+fn apply_memory(cmd: &mut tokio::process::Command, req: &SendRequest) -> Result<(), String> {
+    let Some(bot_id) = req.memory_bot.as_deref() else {
+        return Ok(());
+    };
+    let spec = crate::memory::mcp::bound_spec(bot_id)?;
+    let name = spec.name;
+    let args = spec
+        .args
+        .iter()
+        .map(|arg| toml_string(arg))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut overrides = vec![
+        format!("mcp_servers.{name}.command={}", toml_string(&spec.command)),
+        format!("mcp_servers.{name}.args=[{args}]"),
+    ];
+    for (key, value) in &spec.env {
         overrides.push(format!(
-            "mcp_servers.{name}.env.CCGUI_CU_TOKEN={}",
-            toml_string(&token)
+            "mcp_servers.{name}.env.{key}={}",
+            toml_string(value)
         ));
     }
     for value in overrides {
@@ -206,6 +229,9 @@ pub(super) fn apply_channel(
     }
     // Keep the existing provider contract: unrelated native hooks, trust and
     // MCP settings are inherited, not replaced by a channel's document.
+    // `disable_response_storage` is retired by current Codex versions: they
+    // log it as an ignored session flag, so saved legacy channels must not
+    // keep injecting it as a process override.
     for key in [
         "model",
         "model_provider",
@@ -213,7 +239,6 @@ pub(super) fn apply_channel(
         "model_context_window",
         "model_auto_compact_token_limit",
         "preferred_auth_method",
-        "disable_response_storage",
         "model_providers",
     ] {
         if (key == "model" && req.model.is_some())
@@ -226,6 +251,15 @@ pub(super) fn apply_channel(
         }
     }
     Ok(())
+}
+
+// Native client identity makes Codex treat the app-server as first-party,
+// unlocking skill MCP auto-install. Keep it off on every app-server launch,
+// including metadata-only RPCs. Older CLIs ignore unknown feature keys.
+pub(super) fn app_server_subcommand(cmd: &mut tokio::process::Command) {
+    cmd.arg("-c")
+        .arg("features.skill_mcp_dependency_install=false")
+        .arg("app-server");
 }
 
 impl Engine for CodexEngine {
@@ -251,12 +285,13 @@ impl Engine for CodexEngine {
     }
 
     /// The command the driver spawns. Model/effort/provider flags land on it
-    /// from [`apply_channel`] like any child; only the switch that enables the
-    /// question tool has to be here.
+    /// from [`apply_channel`] like any child; only the app-server's own
+    /// switches live here (the question tool on, skill MCP auto-install off).
     fn host_command(&self, req: &SendRequest, bin: &str) -> Result<BuiltCommand, String> {
         let mut cmd = command_for_binary(bin);
         apply_computer_use(&mut cmd, req)?;
-        cmd.arg("app-server");
+        apply_memory(&mut cmd, req)?;
+        app_server_subcommand(&mut cmd);
         // Without this the model never asks: it emits a plain agent message
         // (plus a sleep item) instead of a client request.
         cmd.arg("--enable");
@@ -295,6 +330,28 @@ impl Engine for CodexEngine {
     fn supports_computer_use(&self) -> bool {
         true
     }
+    fn supports_memory(&self) -> bool {
+        true
+    }
+    /// 按需条目：`-c mcp_servers.<name>.command/args` 按键合并到用户定义上，
+    /// env/cwd/timeout 等继续继承。`-c` 写在 app-server 之后也生效（同上面
+    /// 的 service_tier）。
+    fn mount_on_demand(
+        &self,
+        built: &mut BuiltCommand,
+        servers: &[crate::mcp::launch::OnDemandServer],
+        _workspace: &std::path::Path,
+    ) -> Result<(), String> {
+        for server in servers {
+            let Some(overrides) = server.codex_overrides(toml_string) else {
+                continue;
+            };
+            for value in overrides {
+                built.command.arg("-c").arg(value);
+            }
+        }
+        Ok(())
+    }
     fn supports_effort(&self) -> bool {
         true
     }
@@ -330,6 +387,10 @@ impl Engine for CodexEngine {
         // Refuse before spawning instead of mounting a server that dies.
         if req.computer_use == Some(true) {
             return Err("操作电脑不支持远程工作区(WSL):注入的是本机驱动".into());
+        }
+        // Same reason: the memory server is this app's own binary.
+        if req.memory_bot.is_some() {
+            return Err("记忆工具不支持远程工作区(WSL):注入的是本机程序".into());
         }
         let mut cmd = command_for_binary(bin);
         cmd.arg("exec");
@@ -623,6 +684,8 @@ mod tests {
             session_id: None,
             workspace: std::path::PathBuf::from("/tmp"),
             prompt: "hi".into(),
+            prompt_contributions: Vec::new(),
+            native_compact: false,
             images: Vec::new(),
             model: Some("gpt-6-astra".into()),
             effort: None,
@@ -631,7 +694,10 @@ mod tests {
             additional_dirs: Vec::new(),
             provider_id: None,
             computer_use: None,
+            memory_bot: None,
             allowed_tools: None,
+            no_tools: false,
+            workspace_extensions: false,
         }
     }
 
@@ -692,10 +758,16 @@ mod tests {
         let command = mounted("command")
             .and_then(toml::Value::as_str)
             .unwrap_or_else(|| panic!("driver not mounted: {args:?}"));
-        assert!(!command.is_empty());
+        // The driver is the separate helper binary, never this executable.
+        assert_eq!(
+            std::path::Path::new(command)
+                .file_stem()
+                .and_then(|s| s.to_str()),
+            Some(crate::computer_use::HELPER_BIN)
+        );
         assert_eq!(
             mounted("args").and_then(toml::Value::as_array),
-            Some(&vec![toml::Value::from("--computer-use-mcp")])
+            Some(&Vec::new())
         );
         // `-c` is a top-level option: the app-server subcommand has to come
         // after every override.
@@ -774,7 +846,7 @@ mod tests {
     fn channel_toml_is_applied_for_new_and_resumed_sessions_without_auth_in_argv() {
         let provider = serde_json::json!({"settingsConfig": {
             "auth": {"OPENAI_API_KEY":"test-channel-secret"},
-            "config": "model_provider = \"relay\"\nmodel = \"channel-model\"\nmodel_reasoning_effort = \"low\"\n[model_providers.relay]\nname = \"Relay\"\nbase_url = \"https://relay.example/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n[model_providers.relay.http_headers]\nX-Route = \"channel\"\n"
+            "config": "disable_response_storage = true\nmodel_provider = \"relay\"\nmodel = \"channel-model\"\nmodel_reasoning_effort = \"low\"\n[model_providers.relay]\nname = \"Relay\"\nbase_url = \"https://relay.example/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n[model_providers.relay.http_headers]\nX-Route = \"channel\"\n"
         }});
         for session_id in [None, Some("existing-session".into())] {
             let mut req = base_req();
@@ -785,6 +857,7 @@ mod tests {
             assert_eq!(config["model_provider"].as_str(), Some("relay"));
             assert_eq!(config["model_reasoning_effort"].as_str(), Some("high"));
             assert!(!config.contains_key("model"), "explicit -m wins");
+            assert!(!config.contains_key("disable_response_storage"));
             let relay = &config["model_providers"]["relay"];
             assert_eq!(relay["base_url"].as_str(), Some("https://relay.example/v1"));
             assert!(relay.get("http_headers").is_none());
@@ -888,6 +961,42 @@ mod tests {
             .map(|a| a.to_string_lossy().to_string())
             .collect();
         assert!(args.iter().any(|a| a == "model_reasoning_effort=\"high\""));
+    }
+
+    /// Native identity makes Codex treat the app-server client as first-party,
+    /// which unlocks skill MCP-dependency auto-install. Under approval "never"
+    /// plus full access it writes the skill's MCP servers into the global
+    /// config.toml without asking (verified on codex 0.167, repo-provided
+    /// skills included), so every app-server launch must keep it off.
+    #[test]
+    fn host_command_disables_skill_mcp_dependency_install() {
+        for permission in [Some("bypass"), Some("auto"), Some("plan"), None] {
+            let mut req = base_req();
+            req.permission = permission.map(str::to_string);
+            let built = CodexEngine.host_command(&req, "fake-bin").unwrap();
+            assert_eq!(
+                overrides(&built.command)
+                    .get("features")
+                    .and_then(|features| features.get("skill_mcp_dependency_install")),
+                Some(&toml::Value::Boolean(false)),
+                "{permission:?}"
+            );
+            let args: Vec<String> = built
+                .command
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().to_string())
+                .collect();
+            let flag = args
+                .iter()
+                .position(|a| a == "features.skill_mcp_dependency_install=false")
+                .unwrap_or_else(|| panic!("{args:?}"));
+            let subcommand = args
+                .iter()
+                .position(|a| a == "app-server")
+                .unwrap_or_else(|| panic!("{args:?}"));
+            assert!(flag < subcommand, "{args:?}");
+        }
     }
 
     fn parse(line: &str) -> Vec<EngineEvent> {

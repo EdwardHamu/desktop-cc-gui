@@ -1,7 +1,7 @@
 import Globe from "lucide-react/dist/esm/icons/globe";
 import MessageSquarePlus from "lucide-react/dist/esm/icons/message-square-plus";
 import Plus from "lucide-react/dist/esm/icons/plus";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ReactNode } from "react";
 import { needsWindowControls, useTitlebarStyle } from "@/features/settings/titlebar";
@@ -17,6 +17,76 @@ import { TabStripContextMenu } from "./TabStripContextMenu";
 
 export type { SessionTabItem };
 
+/** Trailing "+" tab button: click = new session, right-click = the
+ *  session/browser chooser anchor. */
+function NewTabButton({
+  onNew,
+  onNewBrowser,
+  onOpenMenu,
+}: {
+  onNew: () => void;
+  onNewBrowser?: () => void;
+  onOpenMenu: (point: { x: number; y: number }) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <button
+      type="button"
+      aria-label={t("chat.newChat")}
+      title={t("chat.newChat")}
+      onClick={onNew}
+      onContextMenu={
+        onNewBrowser
+          ? (e) => {
+              e.preventDefault();
+              onOpenMenu({ x: e.clientX, y: e.clientY });
+            }
+          : undefined
+      }
+      className="ml-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-foreground-icon-tertiary opacity-0 transition-opacity hover:bg-background-secondary-hover hover:text-foreground-icon-primary focus-visible:opacity-100 group-hover:opacity-100"
+    >
+      <Plus className="size-4" aria-hidden />
+    </button>
+  );
+}
+
+/** New-session / new-browser menu, anchored where the right-click landed. */
+function NewTabMenu({
+  menu,
+  onNew,
+  onNewBrowser,
+  onDismiss,
+}: {
+  menu: { x: number; y: number };
+  onNew: () => void;
+  onNewBrowser: () => void;
+  onDismiss: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <ContextMenu
+      x={menu.x}
+      y={menu.y}
+      ariaLabel={t("chat.newChat")}
+      entries={[
+        {
+          id: "new-session",
+          label: t("chat.newSession"),
+          icon: <MessageSquarePlus className="size-4" aria-hidden />,
+          onSelect: onNew,
+        },
+        {
+          id: "new-browser",
+          label: t("chat.newBrowser"),
+          icon: <Globe className="size-4" aria-hidden />,
+          onSelect: onNewBrowser,
+        },
+      ]}
+      onClose={onDismiss}
+    />
+  );
+}
+
 interface SessionTabStripProps {
   tabs: SessionTabItem[];
   activeKey: string | null;
@@ -24,8 +94,12 @@ interface SessionTabStripProps {
   onClose: (key: string) => void;
   /** Tab right-click menu entry: close every tab. Omit to hide the menu. */
   onCloseAll?: () => void;
-  /** Tab right-click menu entry: close every tab but the one in view. */
-  onCloseInactive?: () => void;
+  /** Tab right-click menu entry: close every tab but the target. */
+  onCloseInactive?: (targetKey?: string) => void;
+  /** Tab right-click menu entry: close all tabs to the left of the target tab. */
+  onCloseLeft?: (targetKey: string) => void;
+  /** Tab right-click menu entry: close all tabs to the right of the target tab. */
+  onCloseRight?: (targetKey: string) => void;
   closeLabel: string;
   /** Drag-reorder: dragged tab key dropped before/after a target tab key. */
   onReorder?: (draggedKey: string, targetKey: string, before: boolean) => void;
@@ -58,6 +132,8 @@ export function SessionTabStrip({
   onClose,
   onCloseAll,
   onCloseInactive,
+  onCloseLeft,
+  onCloseRight,
   closeLabel,
   onReorder,
   actions,
@@ -67,7 +143,6 @@ export function SessionTabStrip({
   trafficLightInset = true,
 }: SessionTabStripProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
-  const { t } = useTranslation();
   // 页签向下拖出页签条 = 拖到对话区分屏（横向仍是排序）。没有分屏 provider 时
   // （独立渲染/测试）保持原行为。
   const splitDrag = useOptionalSplitDrag();
@@ -96,7 +171,18 @@ export function SessionTabStrip({
   const titlebarStyle = useTitlebarStyle();
   // 左侧红绿灯区：macOS 系统原生红绿灯 或 Windows 仿 mac 自绘按钮。
   const customControls = needsWindowControls(titlebarStyle);
-  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; tab: SessionTabItem } | null>(null);
+  const handleShowTabMenu = useCallback((tab: SessionTabItem, position: { x: number; y: number }) => {
+    setMenu({ ...position, tab });
+  }, []);
+  // The menu holds a snapshot of the right-clicked tab. If that tab leaves
+  // the strip while the menu is open (⌘W, an external close, a new chat
+  // re-keyed to its native id), drop the menu instead of letting Close
+  // Others / Split act on a tab that no longer exists.
+  const menuTargetOpen = menu !== null && tabs.some((tab) => tab.key === menu.tab.key);
+  useEffect(() => {
+    if (menu && !menuTargetOpen) setMenu(null);
+  }, [menu, menuTargetOpen]);
   // "+" button right-click menu (新建会话 / 新建浏览器), separate anchor
   // state from the tab menu.
   const [newMenu, setNewMenu] = useState<{ x: number; y: number } | null>(null);
@@ -147,7 +233,7 @@ export function SessionTabStrip({
           dragged={dropTarget?.draggedKey === tab.key}
           dropBefore={dropTarget?.key === tab.key ? dropTarget.before : null}
           closeLabel={closeLabel}
-          onShowMenu={onCloseAll || onCloseInactive ? setMenu : undefined}
+          onShowMenu={handleShowTabMenu}
           onSelect={onSelect}
           onClose={onClose}
           onPointerDown={onReorder ? handleTabPointerDown(tab) : undefined}
@@ -156,23 +242,11 @@ export function SessionTabStrip({
       ))}
       </div>
       {onNew && (
-        <button
-          type="button"
-          aria-label={t("chat.newChat")}
-          title={t("chat.newChat")}
-          onClick={onNew}
-          onContextMenu={
-            onNewBrowser
-              ? (e) => {
-                  e.preventDefault();
-                  setNewMenu({ x: e.clientX, y: e.clientY });
-                }
-              : undefined
-          }
-          className="ml-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-foreground-icon-tertiary opacity-0 transition-opacity hover:bg-background-secondary-hover hover:text-foreground-icon-primary focus-visible:opacity-100 group-hover:opacity-100"
-        >
-          <Plus className="size-4" aria-hidden />
-        </button>
+        <NewTabButton
+          onNew={onNew}
+          onNewBrowser={onNewBrowser}
+          onOpenMenu={setNewMenu}
+        />
       )}
       </div>
       {actions && (
@@ -181,31 +255,20 @@ export function SessionTabStrip({
         </div>
       )}
       <TabStripContextMenu
-        menu={menu}
+        menu={menuTargetOpen ? menu : null}
+        tabs={tabs}
         onCloseAll={onCloseAll}
         onCloseInactive={onCloseInactive}
+        onCloseLeft={onCloseLeft}
+        onCloseRight={onCloseRight}
         onDismiss={() => setMenu(null)}
       />
       {newMenu && onNewBrowser && onNew && (
-        <ContextMenu
-          x={newMenu.x}
-          y={newMenu.y}
-          ariaLabel={t("chat.newChat")}
-          entries={[
-            {
-              id: "new-session",
-              label: t("chat.newSession"),
-              icon: <MessageSquarePlus className="size-4" aria-hidden />,
-              onSelect: onNew,
-            },
-            {
-              id: "new-browser",
-              label: t("chat.newBrowser"),
-              icon: <Globe className="size-4" aria-hidden />,
-              onSelect: onNewBrowser,
-            },
-          ]}
-          onClose={() => setNewMenu(null)}
+        <NewTabMenu
+          menu={newMenu}
+          onNew={onNew}
+          onNewBrowser={onNewBrowser}
+          onDismiss={() => setNewMenu(null)}
         />
       )}
     </div>

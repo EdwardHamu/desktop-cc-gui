@@ -7,7 +7,6 @@ import { EMPTY_SESSION, runRouting } from "./store/stream";
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     rescanSessions: vi.fn(async () => {}),
-    usageRecord: vi.fn(async () => {}),
   },
 }));
 vi.mock("@/lib/events", () => ({
@@ -98,7 +97,7 @@ describe("a turn this client did not start", () => {
 
     expect(useChatStore.getState().bySession[KEY]!.streaming).toBe(false);
     // Clearing drops the map entry rather than storing a false (see
-    // setStreamingFlag): no dot, no key.
+    // setSessionFlag): no dot, no key.
     expect(useChatStore.getState().streamingByKey[KEY]).toBeUndefined();
   });
 

@@ -1,8 +1,11 @@
 import { ipc, type PluginInfo } from "@/lib/ipc";
+import { getAppVersion, pickDirectory, pickFile } from "@/lib/platform";
 import i18n from "@/lib/i18n";
 import { buildAgentCatalog } from "../conversation/agent-catalog";
-import { getAppVersion } from "@/lib/platform";
+import { APP_VERSION } from "@/version/app-version";
 import { invoke } from "@/lib/transport";
+import { ipcUsageBackend } from "./usage-bridge";
+import { useChatStore } from "@/features/chat/store";
 import {
   createPluginContext,
   injectBundleCss,
@@ -54,16 +57,50 @@ export interface LoaderBackend extends PluginContextBackend {
 }
 
 export const ipcBackend: LoaderBackend = {
+  ...ipcUsageBackend,
   agentCatalog: (workspacePath) => buildAgentCatalog(ipc, workspacePath, (key) => i18n.t(key)),
+  windowGetState: (pluginId) => invoke("plugin_window_state", { pluginId }),
+  windowSetNormalBounds: (pluginId, bounds) =>
+    invoke("plugin_window_set_normal_bounds", { pluginId, bounds }),
+  windowSampleWechat: (pluginId) => invoke("plugin_window_sample_wechat", { pluginId }),
+  modelListEngines: (pluginId) => invoke("plugin_list_engines", { pluginId }),
+  modelListEngineModels: (pluginId, engine, workspace) =>
+    invoke("plugin_list_engine_models", { pluginId, engine, workspace: workspace ?? null }),
+  modelCatalog: (pluginId, options) =>
+    invoke("plugin_model_catalog", {
+      pluginId,
+      workspace: options?.workspace ?? null,
+      refreshProviders: options?.refreshProviders ?? false,
+    }),
   list: () => ipc.pluginList(),
   readFile: (id, name) => ipc.pluginReadFile(id, name),
   quarantine: (id, error) => ipc.pluginQuarantine(id, error),
   setEnabled: (id, enabled) => ipc.pluginSetEnabled(id, enabled),
-  appVersion: async () => (await getAppVersion()) ?? "0.0.0",
+  // A missing native version bridge must not turn every installed plugin into
+  // a false `incompatible` result.  The fallback is the version of this host
+  // build and is only used when the bridge is unavailable.
+  appVersion: async () => (await getAppVersion()) ?? APP_VERSION,
   get: (id, key) => ipc.pluginStorageGet(id, key),
   set: (id, key, value) => ipc.pluginStorageSet(id, key, value),
   delete: (id, key) => ipc.pluginStorageDelete(id, key),
   bridgeInvoke: (command, args) => invoke(command, args),
+  workspaceMetadata: async (id) => {
+    const workspacePath = useChatStore.getState().active?.workspacePath;
+    if (!workspacePath) throw new Error("no active workspace");
+    return ipc.pluginWorkspaceMetadata(id, workspacePath);
+  },
+  pickDirectory: (title = "Select plugin document storage directory") => pickDirectory(title),
+  pickFile,
+  documentStorageGetLocation: (id) => ipc.pluginDocumentStorageGetLocation(id),
+  documentStorageSelectLocation: (id, kind, customPath) =>
+    ipc.pluginDocumentStorageSelectLocation(id, kind, customPath),
+  documentStorageReadText: (id, relativePath) =>
+    ipc.pluginDocumentStorageReadText(id, relativePath),
+  documentStorageWriteTextAtomic: (id, relativePath, content, expectedVersion) =>
+    ipc.pluginDocumentStorageWriteTextAtomic(id, relativePath, content, expectedVersion),
+  documentStorageRemove: (id, relativePath, expectedVersion) =>
+    ipc.pluginDocumentStorageRemove(id, relativePath, expectedVersion),
+  documentStorageList: (id, prefix) => ipc.pluginDocumentStorageList(id, prefix),
 };
 
 /** Run a handle's registration stack in reverse (unload order). A throwing
@@ -71,7 +108,9 @@ export const ipcBackend: LoaderBackend = {
  *  strand the rest of the stack. Shared by unloadPlugin and loadPlugin's
  *  partial-registration cleanup. */
 function disposeHandle(handle: PluginHandle): void {
-  for (const dispose of [...handle.disposers].reverse()) {
+  handle.disposed = true;
+  // Cancellation can unwind CSS before a pending bundle read rejects.
+  for (const dispose of handle.disposers.splice(0).reverse()) {
     try {
       dispose();
     } catch (error) {
@@ -86,14 +125,16 @@ interface ActivePlugin {
   handle: PluginHandle;
   /** Cleanup returned by activate (runs before the disposer stack). */
   cleanup?: Disposer;
-  /** Blob URL the JS bundle was imported from, revoked on unload. */
-  blobUrl?: string;
 }
 
 const active = new Map<string, ActivePlugin>();
-/** Ids with a loadPlugin call between its first await and completion —
- *  the re-entrancy guard `active` can't provide before `active.set` runs. */
-const loading = new Set<string>();
+/** Identity matters: an unload can be followed by a new load of the same id
+ *  before the old read returns. Only the current attempt may publish state. */
+interface PendingLoad {
+  /** Bundle CSS may already be mounted while main.js is still loading. */
+  handle?: PluginHandle;
+}
+const loading = new Map<string, PendingLoad>();
 const crashCounts: Record<string, number> = {};
 const states = new Map<string, PluginRuntimeEntry>();
 const stateListeners = new Set<() => void>();
@@ -176,11 +217,11 @@ async function importBlobOnce(code: string): Promise<Record<string, unknown>> {
  *  bundle, and quarantining on the first abort permanently disables a healthy
  *  plugin. A persistent cause (blocked blob: CSP, missing bytes) fails both
  *  attempts and still quarantines. */
-async function importBlob(code: string): Promise<Record<string, unknown>> {
+async function importBlob(code: string, current: () => boolean): Promise<Record<string, unknown>> {
   try {
     return await importBlobOnce(code);
   } catch (error) {
-    if (!isModuleFetchFailure(error)) throw error;
+    if (!current() || !isModuleFetchFailure(error)) throw error;
     console.warn("[plugins] module script fetch failed; retrying once", error);
     return await importBlobOnce(code);
   }
@@ -217,26 +258,32 @@ export async function loadPlugin(
     setState(id, "quarantined", info.lastError ?? undefined);
     return;
   }
-  loading.add(id);
+  const attempt: PendingLoad = {};
+  const current = () => loading.get(id) === attempt;
+  loading.set(id, attempt);
   try {
     const appVersion = await backend.appVersion();
+    if (!current()) return;
     if (info.minAppVersion && compareVersions(info.minAppVersion, appVersion) > 0) {
       setState(id, "incompatible", `requires app ≥ ${info.minAppVersion}`);
       return;
     }
     setState(id, "loading");
+    if (!current()) return;
     // Hoisted so the catch can unwind registrations an activate made before
     // throwing — otherwise its CSS/settings/bus listeners leak while the
     // plugin shows quarantined.
     let handle: PluginHandle | undefined;
     try {
       let manifest: PluginManifest;
-      let builtinCleanup: void | Disposer = undefined;
+      let activate = plugin.builtinActivate;
       if (plugin.builtinActivate) {
         if (!plugin.manifest) throw new Error(`builtin plugin ${id} must carry its manifest`);
         manifest = plugin.manifest;
       } else {
-        manifest = JSON.parse(await backend.readFile(id, "manifest.json")) as PluginManifest;
+        const raw = await backend.readFile(id, "manifest.json");
+        if (!current()) return;
+        manifest = JSON.parse(raw) as PluginManifest;
       }
       const problems = validateManifest(manifest);
       if (problems.length > 0) throw new Error(`invalid manifest: ${problems.join("; ")}`);
@@ -248,70 +295,77 @@ export async function loadPlugin(
         return;
       }
 
+      // Both external tiers use the install-reviewed stylesheet. Validate
+      // and mount it before importing any JS, without a runtime theme grant.
+      let stylesCss: string | undefined;
+      if (manifest.tier === "declarative" || !activate) {
+        try {
+          stylesCss = await backend.readFile(id, "styles.css");
+        } catch {
+          // styles.css is optional.
+        }
+        if (!current()) return;
+      }
       const newHandle = createPluginContext(manifest, backend, { appVersion });
       handle = newHandle;
+      if (stylesCss) injectBundleCss(newHandle, stylesCss);
       if (manifest.tier === "declarative") {
-        // Bundle styles.css: injected like the js branch below — it is the
-        // install-time-reviewed artifact, not a runtime permission-gated API
-        // call, so a declarative plugin needs no theme permission for it.
-        let stylesCss: string | undefined;
-        try {
-          stylesCss = await backend.readFile(id, "styles.css");
-        } catch {
-          // styles.css is optional.
-        }
-        if (stylesCss) injectBundleCss(newHandle, stylesCss);
-        runAsPlugin(() => applyDeclarativePlugin(newHandle));
-      } else if (plugin.builtinActivate) {
-        builtinCleanup = runAsPlugin(() => plugin.builtinActivate!(newHandle.ctx));
-      } else {
-        // Bundle styles.css (Obsidian three-file convention): injected for js
-        // plugins too — it's the install-time-reviewed artifact, not a runtime
-        // permission-gated API call. Optional file; absence is fine, but a
-        // remote-reference violation fails the load.
-        let stylesCss: string | undefined;
-        try {
-          stylesCss = await backend.readFile(id, "styles.css");
-        } catch {
-          // styles.css is optional.
-        }
-        if (stylesCss) injectBundleCss(newHandle, stylesCss);
+        activate = () => applyDeclarativePlugin(newHandle);
+      } else if (!activate) {
+        attempt.handle = newHandle;
         const code = await backend.readFile(id, "main.js");
-        const mod = await importBlob(code);
+        if (!current()) return;
+        const mod = await importBlob(code, current);
+        if (!current()) return;
         if (typeof mod.default !== "function") {
           throw new Error("main.js must `export default function activate(ctx)`");
         }
-        builtinCleanup = runAsPlugin(() => (mod.default as (c: unknown) => void | Disposer)(newHandle.ctx));
+        activate = mod.default as NonNullable<LoadablePlugin["builtinActivate"]>;
       }
-      active.set(id, {
-        handle: newHandle,
-        cleanup: typeof builtinCleanup === "function" ? builtinCleanup : undefined,
-      });
+      // Activation is synchronous but may itself trigger unload through a
+      // registration listener. Wait for its cleanup before unwinding.
+      attempt.handle = undefined;
+      const cleanup = runAsPlugin(() => activate(newHandle.ctx));
+      const entry = { handle: newHandle, cleanup: typeof cleanup === "function" ? cleanup : undefined };
+      if (!current()) return disposePlugin(entry);
+      active.set(id, entry);
       setState(id, "active");
     } catch (error) {
       if (handle) disposeHandle(handle);
-      fail(id, backend, error, true);
+      if (current()) fail(id, backend, error, true);
     }
+  } catch (error) {
+    // The app version probe is a host failure. A cancelled probe no longer
+    // owns the manager's error state.
+    if (current()) throw error;
   } finally {
-    loading.delete(id);
+    if (current()) loading.delete(id);
   }
 }
 
 /** Unload: activate cleanup first, then context registrations reversed. A
  *  throwing disposer is logged and unwinding continues — partial teardown
  *  must never strand the rest of the stack. */
-export function unloadPlugin(id: string): void {
-  const entry = active.get(id);
-  if (!entry) return;
-  active.delete(id);
+function disposePlugin(entry: ActivePlugin): void {
   if (entry.cleanup) {
     try {
       runAsPlugin(entry.cleanup);
     } catch (error) {
-      console.error(`[plugins] ${id} cleanup threw`, error);
+      console.error(`[plugins] ${entry.handle.manifest.id} cleanup threw`, error);
     }
   }
   disposeHandle(entry.handle);
+}
+
+export function unloadPlugin(id: string): void {
+  if (bootstrapInFlight) unloadedDuringBootstrap.add(id);
+  const attempt = loading.get(id);
+  const entry = active.get(id);
+  if (!entry && !attempt) return;
+  loading.delete(id);
+  active.delete(id);
+  if (attempt?.handle) disposeHandle(attempt.handle);
+  if (entry) disposePlugin(entry);
   setState(id, "installed");
 }
 
@@ -358,6 +412,9 @@ export function prunePluginRuntimeState(id: string): void {
 
 let bootstrapped = false;
 let bootstrapInFlight: Promise<PluginInfo[]> | null = null;
+// A disable/uninstall can precede the per-id load, while listing plugins or
+// awaiting builtins. Never let this pass's older snapshot undo it.
+const unloadedDuringBootstrap = new Set<string>();
 
 /** True once a full bootstrap pass has listed the backend and run the load
  *  loop. The manager store reads this to re-kick bootstrap when the startup
@@ -390,6 +447,7 @@ export function bootstrapPlugins(
     })
     .finally(() => {
       bootstrapInFlight = null;
+      unloadedDuringBootstrap.clear();
     });
   return bootstrapInFlight;
 }
@@ -423,6 +481,7 @@ async function doBootstrap(
   // absent record = enabled, never quarantined.
   await Promise.all(
     builtins.map(async (builtin) => {
+      if (unloadedDuringBootstrap.has(builtin.info.id)) return;
       const record = byId[builtin.info.id];
       const info = {
         ...builtin.info,
@@ -436,7 +495,7 @@ async function doBootstrap(
             { info, manifest: builtin.manifest, builtinActivate: builtin.builtinActivate },
             backend,
           );
-        else setState(info.id, "installed");
+        else if (!active.has(info.id) && !loading.has(info.id)) setState(info.id, "installed");
       } catch (error) {
         console.error(`[plugins] bootstrap load of ${info.id} threw`, error);
       }
@@ -445,9 +504,10 @@ async function doBootstrap(
   await Promise.all(
     installed.map(async (info) => {
       if (info.source === "builtin") return; // handled above
+      if (unloadedDuringBootstrap.has(info.id)) return;
       try {
         if (info.enabled) await loadPlugin({ info }, backend);
-        else setState(info.id, "installed");
+        else if (!active.has(info.id) && !loading.has(info.id)) setState(info.id, "installed");
       } catch (error) {
         // Reached only when loadPlugin itself rejects outside its own error
         // handling (e.g. the app-version probe); the next retry re-attempts.

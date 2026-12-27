@@ -1,5 +1,38 @@
 use std::path::PathBuf;
 
+fn read_portable_app_home() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let path = exe_dir.join("portable-data.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let raw = value.get("appHome")?.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    // A portable home must be absolute: a relative path would resolve against
+    // whatever directory the process happened to launch from and scatter app
+    // data across machines.
+    if path.is_relative() {
+        return None;
+    }
+    // It must also sit OUTSIDE the user's home directory: tauri.conf.json's
+    // assetProtocol scope statically denies only `$HOME/.ccgui-next`, so an
+    // in-home portable dir (e.g. ~/portable-ccgui/data) would let webview JS
+    // read provider API keys and session history through the asset: protocol.
+    if path.starts_with(home_dir()) {
+        return None;
+    }
+    Some(path)
+}
+
+/// Portable-mode home, resolved once: portable mode is decided at launch (the
+/// pointer file sits next to the exe), and app_home() has ~40 callers —
+/// several on per-IPC paths — so an uncached disk read + JSON parse on every
+/// call is pure waste.
+static PORTABLE_HOME: std::sync::LazyLock<Option<PathBuf>> =
+    std::sync::LazyLock::new(read_portable_app_home);
+
 /// Home dir without panicking: a headless/odd environment falls back to the
 /// current directory so startup degrades instead of crashing.
 ///
@@ -32,6 +65,9 @@ pub(crate) static HOME_ENV_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::ne
 
 /// Application home directory: ~/.ccgui-next/
 pub fn app_home() -> PathBuf {
+    if let Some(path) = PORTABLE_HOME.as_ref() {
+        return path.clone();
+    }
     home_dir().join(".ccgui-next")
 }
 
@@ -92,7 +128,53 @@ pub fn db_path() -> PathBuf {
     app_home().join("app.db")
 }
 
+/// Directory containing the running executable (portable/program storage base).
+pub fn program_dir() -> Result<PathBuf, String> {
+    std::env::current_exe()
+        .map_err(|error| format!("resolve current executable: {error}"))?
+        .parent()
+        .map(PathBuf::from)
+        .ok_or_else(|| "current executable has no parent directory".to_string())
+}
+
 pub fn ensure_dirs() -> std::io::Result<()> {
-    std::fs::create_dir_all(app_home())?;
+    let home = app_home();
+    std::fs::create_dir_all(&home)?;
+    restrict_to_owner(&home);
     Ok(())
+}
+
+/// The app home holds API keys (config.json), access tokens (settings.json)
+/// and session data. Older builds created it 0755 and wrote files 0644, so
+/// any local user could read them; an owner-only directory closes that for
+/// files written before atomic_write kept modes. Best effort: a directory we
+/// do not own (or a filesystem without modes) is left as is.
+fn restrict_to_owner(dir: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(dir) {
+            if meta.permissions().mode() & 0o077 != 0 {
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+#[cfg(all(test, unix))]
+mod owner_only_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn app_home_is_narrowed_to_its_owner() {
+        let dir = std::env::temp_dir().join(format!("ccgui-home-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::restrict_to_owner(&dir);
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

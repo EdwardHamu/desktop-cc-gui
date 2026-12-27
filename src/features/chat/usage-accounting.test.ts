@@ -1,14 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ipc } from "@/lib/ipc";
 import { useChatStore } from "./store";
-import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
+import { handleEngineEvents, type ChatEngineEvent, type EngineEventDeps } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
 import { EMPTY_SESSION, runRouting } from "./store/stream";
 import { parseUsage } from "./usage";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
-    usageRecord: vi.fn(async () => {}),
     rescanSessions: vi.fn(async () => {}),
   },
 }));
@@ -32,8 +30,8 @@ function deps(): EngineEventDeps {
   };
 }
 
-function event(kind: "usage" | "done", seq: number, data: unknown) {
-  return { runId, sessionId: "s-1", engine: "codex", seq, kind, data };
+function event(kind: ChatEngineEvent["kind"], seq: number, data: unknown, engine = "codex"): ChatEngineEvent {
+  return { runId, sessionId: "s-1", engine, seq, kind, data };
 }
 
 function report(inputTokens: number, outputTokens: number) {
@@ -65,36 +63,32 @@ describe("usage accounting", () => {
     });
   });
 
-  it("ledgers a mid-turn report as it arrives, and not again when the turn ends", () => {
-    // Codex reports each request while the turn runs; the page has to grow
-    // with it instead of waiting for the turn to finish.
-    handleEngineEvents([event("usage", 2, report(1000, 40))], deps());
-    expect(ipc.usageRecord).toHaveBeenCalledWith(
-      expect.objectContaining({
-        engine: "codex",
-        input: 1000,
-        output: 40,
-        reports: 1,
-      }),
-    );
-
-    // The turn then settles: its own payload must not add a second row for
-    // the same tokens.
-    handleEngineEvents([event("done", 9, { usage: null })], deps());
-    expect(ipc.usageRecord).toHaveBeenCalledTimes(1);
+  it.each(["done", "error"] as const)("never writes a tool-only turn's %s onto the previous reply", (kind) => {
+    const old = { seq: 2, role: "assistant", text: "旧回复", ts: null,
+      model: "first", usage: report(100, 33), durationMs: 3900 };
+    useChatStore.setState({
+      bySession: { [KEY]: {
+        ...session(), turnStartedAt: Date.now() - 12000, activeModel: "second",
+        messages: [old, { seq: 3, role: "user", text: "继续", ts: null }],
+      } },
+    });
+    handleEngineEvents([
+      event("message", 1, { role: "tool", text: "Read" }),
+      event(kind, 2, kind === "done" ? { usage: report(200, 8) } : "failed"),
+    ], deps());
+    expect(session().streaming).toBe(false);
+    expect(session().messages[0]).toBe(old);
   });
 
-  it("ledgers a turn that reports once, at the end, exactly once", () => {
-    // Claude reports nothing until its result line: that payload is the row.
-    handleEngineEvents(
-      [event("done", 9, { usage: { input_tokens: 7, output_tokens: 3 } })],
-      deps(),
-    );
-    expect(ipc.usageRecord).toHaveBeenCalledWith(
-      expect.objectContaining({ input: 7, output: 3, reports: 1 }),
-    );
-    expect(ipc.usageRecord).toHaveBeenCalledTimes(1);
-  });
+  it.each([null, { model_context_window: 128000 }])(
+    "keeps previous occupancy out of a new reply with no token report (%j)",
+    (usage) => {
+      useChatStore.setState({ bySession: { [KEY]: { ...session(), usage: report(100, 33) } } });
+      handleEngineEvents([event("done", 1, { usage })], deps());
+      expect(parseUsage(session().usage)).toMatchObject({ input: 100, output: 33 });
+      expect(parseUsage(session().messages.at(-1)?.usage)).toBeNull();
+    },
+  );
 
   it("sums the reply's reports for the strip and keeps occupancy separate", () => {
     handleEngineEvents([event("usage", 2, report(1000, 40))], deps());
@@ -114,4 +108,135 @@ describe("usage accounting", () => {
     expect(parseUsage(assistant?.usage)).toMatchObject({ input: 1500, output: 50 });
     expect(parseUsage(settled.usage)).toMatchObject({ input: 500, output: 10 });
   });
+
+  it("stamps Claude's resolved custom model instead of the selected family alias", () => {
+    const tab = { engine: "claude", sessionId: "s-1", workspacePath: "/tmp/ws", model: "haiku" };
+    const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+    const model = "gpt-6-astra-cc-format[1m]";
+    runRouting.set(runId, key);
+    useChatStore.setState({
+      active: tab,
+      openTabs: [tab],
+      models: { claude: "sonnet" },
+      bySession: { [key]: { ...EMPTY_SESSION, streaming: true, activeModel: tab.model } },
+    });
+
+    handleEngineEvents([
+      event("model", 1, model, "claude"),
+      event("delta", 2, "Custom model reply", "claude"),
+      event("done", 3, { usage: { input_tokens: 7, output_tokens: 3 } }, "claude"),
+    ], deps());
+
+    expect(useChatStore.getState().bySession[key]!.messages.at(-1)).toMatchObject({
+      role: "assistant", text: "Custom model reply", model, live: false,
+    });
+    // Keep the selector for the next send: aliases must still follow channel remaps.
+    expect(useChatStore.getState().openTabs[0].model).toBe("haiku");
+  });
+
+  it("keeps OMP ACP context occupancy separate from multi-step billed turn totals", () => {
+    const ompKey = sessionKey("omp", "s-omp", "/tmp/ws");
+    const ompRun = `usage-run-${++runCounter}`;
+    runRouting.set(ompRun, ompKey);
+    useChatStore.setState({
+      bySession: {
+        [ompKey]: {
+          ...EMPTY_SESSION,
+          streaming: true,
+          messages: [{ seq: 2, role: "assistant", text: "done", live: true, ts: null }],
+        },
+      },
+    });
+    const acpUsage = {
+      inputTokens: 120_000,
+      outputTokens: 4_500,
+      cacheRead: 180_000,
+      cacheWrite: 15_000,
+      totalTokens: 319_500,
+      model_context_window: 256_000,
+      context_usage: {
+        input_tokens: 42_000,
+        total_tokens: 42_000,
+        model_context_window: 256_000,
+      },
+    };
+    const ompEvent = (kind: ChatEngineEvent["kind"], seq: number, data: unknown): ChatEngineEvent => ({
+      runId: ompRun,
+      sessionId: "s-omp",
+      engine: "omp",
+      seq,
+      kind,
+      data,
+    });
+
+    handleEngineEvents(
+      [
+        ompEvent("usage", 2, acpUsage),
+        ompEvent("done", 3, { usage: acpUsage }),
+      ],
+      deps(),
+    );
+
+    const settled = useChatStore.getState().bySession[ompKey]!;
+    // Context meter reads real window occupancy (42k / 256k), not the 319.5k multi-step sum.
+    expect(parseUsage(settled.usage)).toMatchObject({
+      total: 42_000,
+      contextWindow: 256_000,
+    });
+    // Assistant message row keeps the multi-step billed breakdown.
+    const assistant = settled.messages.filter((m) => m.role === "assistant").at(-1);
+    expect(parseUsage(assistant?.usage)).toMatchObject({
+      input: 120_000,
+      output: 4_500,
+      cacheRead: 180_000,
+      cacheWrite: 15_000,
+      total: 319_500,
+      contextWindow: 256_000,
+    });
+  });
+
+  it("keeps OMP ACP occupancy separate when only done carries the combined usage", () => {
+    const ompKey = sessionKey("omp", "s-omp-done-only", "/tmp/ws");
+    const ompRun = `usage-run-${++runCounter}`;
+    runRouting.set(ompRun, ompKey);
+    useChatStore.setState({
+      bySession: {
+        [ompKey]: {
+          ...EMPTY_SESSION,
+          streaming: true,
+          messages: [{ seq: 2, role: "assistant", text: "done", live: true, ts: null }],
+        },
+      },
+    });
+    const acpUsage = {
+      inputTokens: 120_000,
+      outputTokens: 4_500,
+      cacheRead: 180_000,
+      cacheWrite: 15_000,
+      totalTokens: 319_500,
+      model_context_window: 256_000,
+      context_usage: {
+        input_tokens: 42_000,
+        total_tokens: 42_000,
+        model_context_window: 256_000,
+      },
+    };
+    handleEngineEvents(
+      [{ runId: ompRun, sessionId: "s-omp-done-only", engine: "omp", seq: 2, kind: "done", data: { usage: acpUsage } }],
+      deps(),
+    );
+
+    const settled = useChatStore.getState().bySession[ompKey]!;
+    expect(parseUsage(settled.usage)).toMatchObject({ total: 42_000, contextWindow: 256_000 });
+    const assistant = settled.messages.filter((m) => m.role === "assistant").at(-1);
+    expect(parseUsage(assistant?.usage)).toMatchObject({
+      input: 120_000,
+      output: 4_500,
+      cacheRead: 180_000,
+      cacheWrite: 15_000,
+      total: 319_500,
+      contextWindow: 256_000,
+    });
+  });
+
 });

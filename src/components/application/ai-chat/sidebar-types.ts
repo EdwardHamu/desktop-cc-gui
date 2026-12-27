@@ -1,4 +1,4 @@
-export type ThreadAction = "pin" | "rename" | "archive" | "delete";
+export type ThreadAction = "pin" | "rename" | "copyPath" | "copyClaudeResume" | "reveal" | "edit" | "refresh" | "archive" | "delete";
 
 export interface AiChatThread {
   id?: string;
@@ -14,12 +14,13 @@ export interface AiChatThread {
   /** Provider backoff is active; keep the running dot visible but static. */
   retrying?: boolean;
   unseen?: boolean;
-  /** Pending tab: first message not sent, so pin/rename/copy-id do not apply. */
+  /** Pending tab: no native file exists yet, so only split/delete apply. */
   isDraft?: boolean;
 }
 
 export interface AiChatRepo {
   id?: string;
+  pinned?: boolean;
   /** Workspace path — the git store's status cache is keyed by it (worktree
    *  child rows read dirty counts through this). */
   path?: string;
@@ -48,6 +49,7 @@ export interface AiChatRepo {
 export interface AiChatWorktreeMeta {
   branch: string;
   prNumber?: number;
+  prTitle?: string;
 }
 
 /** A workspace group section (工作区二级分类): named groups render with a

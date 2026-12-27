@@ -139,6 +139,29 @@ body {
 ::highlight(ccgui-chat-search-current) {
   background-color: color-mix(in srgb, #f97316 55%, transparent);
 }
+/* 文件 Markdown 预览（Streamdown）：查找用独立的 highlight 名，与对话搜索
+   可同时开启；链接沿用聊天 Markdown 的绿色点状下划线——Streamdown 只在
+   自己的 link 组件上带 `text-primary underline`，自定义 `a` 组件替换后
+   这些类会丢，所以 MarkdownPreview 显式加 .md-preview-link。 */
+::highlight(ccgui-md-search) {
+  background-color: color-mix(in srgb, #eab308 35%, transparent);
+}
+::highlight(ccgui-md-search-current) {
+  background-color: color-mix(in srgb, #f97316 55%, transparent);
+}
+.md-preview-link {
+  color: var(--md-link-color);
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-decoration-thickness: 1px;
+  text-decoration-color: currentColor;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.md-preview-link:hover {
+  text-decoration-thickness: 2px;
+  opacity: 0.95;
+}
 /* Horizontal scroll strips (tab bar) without a visible scrollbar. */
 .scrollbar-none {
   scrollbar-width: none;
@@ -193,9 +216,24 @@ body {
 .prose-chat > * + * {
   margin-top: 1.5em;
 }
+/* Large replies are parsed as several sibling trees. The wrapper keeps
+ * block rhythm identical to the single-tree path, including the larger gap
+ * before a heading that opens a new chunk. */
+.prose-chat > .md-chunk > * {
+  margin: 0;
+}
+.prose-chat > .md-chunk > * + * {
+  margin-top: 1.5em;
+}
+.prose-chat > .md-chunk:not(:first-child) > :where(h1, h2):first-child {
+  margin-top: 2em;
+}
+.prose-chat > .md-chunk:not(:first-child) > :where(h3, h4, h5, h6):first-child {
+  margin-top: 1.6em;
+}
 
 .prose-chat :where(strong) {
-  font-weight: 600;
+  font-weight: min(900, calc(600 + var(--ui-font-weight-offset, 0)));
 }
 .prose-chat :where(em) {
   font-style: italic;
@@ -205,16 +243,29 @@ body {
   display: none;
 }
 
+/* ---- Images: local workspace files and remote URLs share one frame ---- */
+.prose-chat :where(img.md-image) {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border: 1px solid var(--md-border);
+  border-radius: 10px;
+}
+.prose-chat :where(.md-image-fallback) {
+  color: var(--color-text-secondary);
+  font-size: 0.9em;
+}
+
 /* ---- Headings: chat-scaled doc hierarchy, h1/h2 get a hairline ---- */
 .prose-chat :where(h1, h2, h3, h4, h5, h6) {
-  font-weight: 600;
+  font-weight: min(900, calc(600 + var(--ui-font-weight-offset, 0)));
   letter-spacing: -0.02em;
   line-height: 1.2;
   color: var(--color-text-primary);
 }
 .prose-chat :where(h1) {
   font-size: 1.85em;
-  font-weight: 800;
+  font-weight: min(900, calc(800 + var(--ui-font-weight-offset, 0)));
   letter-spacing: -0.025em;
   line-height: 1.15;
   text-wrap: balance;
@@ -238,10 +289,12 @@ body {
   padding-bottom: 0.3em;
   border-bottom: 1px solid var(--md-border);
 }
-.prose-chat > :where(p, ul, ol, pre, blockquote, table, .md-codeblock, .md-codeblock-single-wrap) + :where(h1, h2) {
+.prose-chat > :where(p, ul, ol, pre, blockquote, table, .md-codeblock, .md-codeblock-single-wrap) + :where(h1, h2),
+.prose-chat > .md-chunk > :where(p, ul, ol, pre, blockquote, table, .md-codeblock, .md-codeblock-single-wrap) + :where(h1, h2) {
   margin-top: 2em;
 }
-.prose-chat > :where(p, ul, ol, pre, blockquote, table, .md-codeblock, .md-codeblock-single-wrap) + :where(h3, h4, h5, h6) {
+.prose-chat > :where(p, ul, ol, pre, blockquote, table, .md-codeblock, .md-codeblock-single-wrap) + :where(h3, h4, h5, h6),
+.prose-chat > .md-chunk > :where(p, ul, ol, pre, blockquote, table, .md-codeblock, .md-codeblock-single-wrap) + :where(h3, h4, h5, h6) {
   margin-top: 1.6em;
 }
 
@@ -342,8 +395,8 @@ body {
 
 /* ---- Code ---- */
 .prose-chat code {
-  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
-  font-size: 0.875em;
+  font-family: var(--font-mono);
+  font-size: var(--code-font-size, 13px);
 }
 /* Inline code chip: muted rounded surface, body weight. Inside a file link
    the green comes from the anchor rule above. */
@@ -377,7 +430,7 @@ body {
   color: var(--color-text-secondary);
 }
 .md-codeblock-language {
-  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 500;
   line-height: 1;
@@ -406,7 +459,7 @@ body {
   padding: 12px 16px 14px;
   overflow-x: auto;
   white-space: pre;
-  font-size: 13px;
+  font-size: var(--code-font-size, 13px);
   line-height: 1.7;
   color: var(--color-text-primary);
 }
@@ -447,7 +500,7 @@ body {
   background: var(--md-codeblock-bg);
   overflow-x: auto;
   white-space: pre;
-  font-size: 13px;
+  font-size: var(--code-font-size, 13px);
   line-height: 1.7;
   color: var(--color-text-primary);
 }

@@ -44,6 +44,93 @@ pub struct PiFamilyEngine {
     pub home_dir_name: &'static str, // ".pi" | ".omp"
     /// omp rpc-ui v2 大帧的重组缓冲:chunkId → 分片。pi 的 json 模式用不到。
     rpc_chunks: std::sync::Mutex<std::collections::HashMap<String, RpcChunkAcc>>,
+    /// This run's served-model sidecar, set before the reader starts and only
+    /// when the injected extension was told to write it. `message_end`
+    /// consults it when the runtime did not set `upstreamModel` itself.
+    served_models_file: std::sync::OnceLock<std::path::PathBuf>,
+}
+
+/// A sidecar untouched this long belongs to no live run: the extension
+/// appends on every provider response, and the reader removes the file when
+/// the run settles. Leftovers come from runs the reader never settled (app
+/// quit mid-turn, crash).
+const SERVED_MODELS_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+fn served_models_dir() -> std::path::PathBuf {
+    crate::paths::app_home().join("served-models")
+}
+
+/// Sidecar path for one run's provider-reported served models.
+pub(crate) fn served_models_path(run_id: &str) -> std::path::PathBuf {
+    served_models_dir().join(format!("{run_id}.tsv"))
+}
+
+/// Whether this launch loads the ask bridge extension, which is what writes
+/// the served-model sidecar. Read-only pi runs pass `--no-extensions`, and an
+/// omp plan request runs over ACP without it.
+pub(crate) fn loads_served_model_bridge(engine: &str, req: &SendRequest) -> bool {
+    match engine {
+        "omp" => !acp_plan_requested(req),
+        "pi" => req.allowed_tools.is_none() && !req.no_tools,
+        _ => false,
+    }
+}
+
+/// Fresh sidecar path for a run: the directory exists, no stale file sits at
+/// the path, and leftovers from unsettled runs are swept once per process.
+/// `None` when the directory cannot be created — the run then reports no
+/// served model instead of pointing the extension at an unwritable path.
+pub(crate) fn prepare_served_models_file(run_id: &str) -> Option<std::path::PathBuf> {
+    static SWEEP: std::sync::Once = std::sync::Once::new();
+    let dir = served_models_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    SWEEP.call_once(|| sweep_stale_served_models(&dir, SERVED_MODELS_STALE_AFTER));
+    let path = served_models_path(run_id);
+    let _ = std::fs::remove_file(&path);
+    Some(path)
+}
+
+fn sweep_stale_served_models(dir: &std::path::Path, stale_after: std::time::Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("tsv") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= stale_after);
+        if stale {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Last `responseId<TAB>model` row for `response_id`. The extension may append
+/// retries/subagent calls to the same file; the newest matching row wins.
+fn parse_served_model_sidecar(text: &str, response_id: &str) -> Option<String> {
+    text.lines().rev().find_map(|line| {
+        let (id, model) = line.split_once('\t')?;
+        (id == response_id && !model.trim().is_empty()).then(|| model.trim().to_string())
+    })
+}
+
+/// Only a row keyed by this message's own response id is evidence. A message
+/// without one (user, tool result, a failed call) adopts nothing: omp's
+/// background calls (session title and the like) go through the same
+/// observed `fetch`, so a lone row need not belong to this turn.
+fn served_model_from_sidecar(
+    sidecar: Option<&std::path::Path>,
+    response_id: Option<&str>,
+) -> Option<String> {
+    let (sidecar, response_id) = (sidecar?, response_id?);
+    let text = std::fs::read_to_string(sidecar).ok()?;
+    parse_served_model_sidecar(&text, response_id)
 }
 
 /// v2 `rpc_chunk` 分片序列的重组中间态。
@@ -60,13 +147,113 @@ pub(crate) const CONFIRM_YES_LABEL: &str = "确认";
 /// 的 ask_user 工具,逐题调 ctx.ui.select/input —— rpc 模式下它们成为
 /// extension_ui_request 帧,由本应用渲染成问题卡并应答。选项语义对齐 omp
 /// 的 ask 降级链:单选一帧 select;多选是「选到 Done 为止」的循环;Other
-/// 哨兵转 input 收自由文本。运行时零导入(jiti 不需要解析任何依赖),
-/// parameters 直接给 JSON Schema(TypeBox schema 本就是 JSON Schema)。
+/// 哨兵转 input 收自由文本。运行时只导入 node:fs 写上游模型 sidecar,
+/// 其余零依赖;parameters 直接给 JSON Schema(TypeBox schema 本就是 JSON Schema)。
 const PI_ASK_BRIDGE: &str = r#"// CC GUI ask bridge — pi sessions get their ask_user tool from this
 // extension. One select/input dialog per question (pi's wire format has no
 // multi-select), mirroring omp's degraded ask chain so the host app renders
 // both engines with the same card.
+import { appendFileSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+// The provider response names the model that actually served the turn in its
+// own `model` field (OpenAI Responses `response.created/completed`, Anthropic
+// `message_start`, OpenAI Completions first chunk). The runtime keeps only the
+// requested id on the assistant message, so observe the response here and
+// append `responseId<TAB>model` for the host's response-check bridge. The env
+// is set per run; unset means the host does not want the observation.
+const SERVED_MODEL_FILE = process.env.CCGUI_SERVED_MODEL_FILE;
+const SERVED_MODEL_MAX_BYTES = 256 * 1024;
+
+function recordServedModel(id: unknown, model: unknown): boolean {
+	if (!SERVED_MODEL_FILE || typeof id !== "string" || !id) return false;
+	if (typeof model !== "string" || !model.trim()) return false;
+	try {
+		appendFileSync(SERVED_MODEL_FILE, `${id}\t${model.trim()}\n`);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function observeSseBody(response: Response): Promise<void> {
+	const reader = response.body?.getReader();
+	if (!reader) return;
+	const decoder = new TextDecoder();
+	let buffer = "";
+	let bytes = 0;
+	try {
+		while (bytes < SERVED_MODEL_MAX_BYTES) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			bytes += value.byteLength;
+			buffer += decoder.decode(value, { stream: true });
+			let newline = buffer.indexOf("\n");
+			while (newline >= 0) {
+				const line = buffer.slice(0, newline).trim();
+				buffer = buffer.slice(newline + 1);
+				newline = buffer.indexOf("\n");
+				if (!line.startsWith("data:")) continue;
+				const data = line.slice(5).trim();
+				if (!data || data === "[DONE]") continue;
+				try {
+					const parsed = JSON.parse(data) as Record<string, any>;
+					const id = parsed.response?.id ?? parsed.message?.id ?? parsed.id;
+					const model =
+						parsed.response?.model ?? parsed.message?.model ?? parsed.model;
+					if (recordServedModel(id, model)) {
+						void reader.cancel().catch(() => {});
+						return;
+					}
+				} catch {
+					// A partial/non-JSON data line is not an error.
+				}
+			}
+		}
+	} finally {
+		void reader.cancel().catch(() => {});
+	}
+}
+
+if (SERVED_MODEL_FILE) {
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = (async (...args: Parameters<typeof fetch>) => {
+		const response = await originalFetch(...args);
+		const input = args[0];
+		const url =
+			typeof input === "string"
+				? input
+				: input instanceof URL
+					? input.href
+					: (input as Request).url;
+		if (!/(?:\/responses|\/chat\/completions|\/messages|\/complete)(?:[?#]|$)/.test(url)) {
+			return response;
+		}
+		try {
+			const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+			if (contentType.includes("text/event-stream")) {
+				void observeSseBody(response.clone()).catch(() => {});
+			} else if (contentType.includes("application/json")) {
+				const length = Number(response.headers.get("content-length") ?? "0");
+				if (Number.isFinite(length) && length > 0 && length <= SERVED_MODEL_MAX_BYTES) {
+					void response
+						.clone()
+						.json()
+						.then((parsed: any) => {
+							const id = parsed?.response?.id ?? parsed?.message?.id ?? parsed?.id;
+							const model =
+								parsed?.response?.model ?? parsed?.message?.model ?? parsed?.model;
+							recordServedModel(id, model);
+						})
+						.catch(() => {});
+				}
+			}
+		} catch {
+			// Observation must never break the provider request.
+		}
+		return response;
+	}) as typeof fetch;
+}
 
 const OTHER_OPTION = "Other (type your own)";
 const DONE_OPTION = "✓ Done selecting";
@@ -176,40 +363,6 @@ export default function ccguiAskBridge(pi: ExtensionAPI) {
 			};
 		},
 	});
-	pi.on("before_provider_request", (event, ctx) => {
-		const payload = event.payload;
-		if (!payload || typeof payload !== "object") return;
-		const rawLevel = (typeof process !== "undefined" && process.env?.CCGUI_REQUESTED_EFFORT) || ctx?.thinkingLevel || pi.getThinkingLevel?.();
-		if (!rawLevel || rawLevel === "off") return;
-		const effort = rawLevel;
-		const p = payload as Record<string, any>;
-		const api = ctx?.model?.api;
-		if (api === "google-generative-ai" || api === "google-gemini-cli" || api === "google-vertex") {
-			// Google 传输使用 generationConfig.thinkingConfig；Cloud Code Assist 会将下方
-			// 通用推理字段识别为未知 protobuf 字段并拒绝请求。
-			delete p.reasoning_effort;
-			delete p.reasoning;
-			return p;
-		}
-		if (ctx?.model?.api === "anthropic-messages") {
-			if (!p.output_config || typeof p.output_config !== "object") {
-				p.output_config = { effort };
-			} else if (!p.output_config.effort) {
-				p.output_config.effort = effort;
-			}
-		}
-		// 2. OpenAI completions format: top-level reasoning_effort
-		if (!p.reasoning_effort) {
-			p.reasoning_effort = effort;
-		}
-		// 3. OpenRouter / vLLM format: reasoning.effort
-		if (!p.reasoning) {
-			p.reasoning = { effort };
-		} else if (typeof p.reasoning === "object" && !p.reasoning.effort) {
-			p.reasoning.effort = effort;
-		}
-		return p;
-	});
 }
 "#;
 
@@ -234,6 +387,7 @@ pub fn pi() -> PiFamilyEngine {
         id: "pi",
         home_dir_name: ".pi",
         rpc_chunks: std::sync::Mutex::new(std::collections::HashMap::new()),
+        served_models_file: std::sync::OnceLock::new(),
     }
 }
 
@@ -242,6 +396,26 @@ pub fn omp() -> PiFamilyEngine {
         id: "omp",
         home_dir_name: ".omp",
         rpc_chunks: std::sync::Mutex::new(std::collections::HashMap::new()),
+        served_models_file: std::sync::OnceLock::new(),
+    }
+}
+
+pub(crate) fn omp_workspace_extension_dir(workspace: &std::path::Path) -> std::path::PathBuf {
+    workspace.join(".pi").join("extensions")
+}
+
+/// Apply the opt-in once for both RPC and ACP launches. Tool constraints
+/// always win; turning the switch off leaves native discovery/trust alone.
+fn apply_workspace_extensions(engine: &str, req: &SendRequest, cmd: &mut tokio::process::Command) {
+    if !req.workspace_extensions || req.no_tools || req.allowed_tools.is_some() {
+        return;
+    }
+    if engine == "pi" {
+        cmd.arg("--approve");
+    } else if engine == "omp" {
+        // prepare_launch already checked the directory. A second stat could
+        // disagree with the choice between this command and the shared daemon.
+        cmd.arg("--extension").arg(omp_workspace_extension_dir(&req.workspace));
     }
 }
 
@@ -275,7 +449,21 @@ fn build_omp_acp_plan_command(
             "操作电脑与 OMP ACP 计划会话不兼容：.omp/mcp.json 注入未在 ACP 传输验证".to_string(),
         );
     }
+    // 记忆不受此限：它只是读写本机数据库，没有指针/急停这类绑定 rpc 通道
+    // 的状态；同一个 omp 二进制读同一份工作区 mcp.json，omp_acp 驱动在回合
+    // 结束时按引用计数恢复（与 rpc 路径同一条链）。
+    let mcp_restore = if req.memory_bot.is_some() {
+        let bot_id = req.memory_bot.as_deref().unwrap_or_default();
+        cmd.env(crate::memory::mcp::BOT_ENV, bot_id);
+        crate::computer_use::inject_workspace_mcp(
+            &req.workspace,
+            &[crate::memory::mcp::server_spec()?],
+        )?
+    } else {
+        None
+    };
     cmd.args(["--mode", "acp"]);
+    apply_workspace_extensions("omp", req, &mut cmd);
     // service-tier 没有 ACP 配置等价物，保持启动 flag（与 rpc 路径同一
     // 校验与 gating：仅显式 openai-codex 选择器才传）。
     if req.model.as_deref().is_some_and(|m| {
@@ -294,7 +482,7 @@ fn build_omp_acp_plan_command(
         stdin_payload: None,
         keep_stdin_open: false,
         cleanup_files: Vec::new(),
-        mcp_restore: None,
+        mcp_restore,
         preassigned_session_id: None,
     })
 }
@@ -315,6 +503,40 @@ impl Engine for PiFamilyEngine {
     /// pi's MCP discovery differs and is not wired up (honest no).
     fn supports_computer_use(&self) -> bool {
         self.id == "omp"
+    }
+    /// 只有 omp 有工作区 mcp.json 注入通道；pi 没有，不假装能挂。
+    fn supports_memory(&self) -> bool {
+        self.id == "omp"
+    }
+    /// omp：按需条目以同名写进工作区 `.omp/mcp.json`（项目级优先于用户级，
+    /// 见 omp mcp-config「Discovery and precedence」），回合结束随计算机/
+    /// 记忆注入一起按引用计数恢复；崩溃残留由启动清扫兜底。
+    fn mount_on_demand(
+        &self,
+        built: &mut BuiltCommand,
+        servers: &[crate::mcp::launch::OnDemandServer],
+        workspace: &std::path::Path,
+    ) -> Result<(), String> {
+        if self.id != "omp" {
+            return Ok(());
+        }
+        // 单条不能注入就让它随会话启动，不连累其余按需条目。
+        let specs = servers
+            .iter()
+            .filter_map(|server| {
+                server
+                    .omp_spec()
+                    .map_err(|error| eprintln!("[mcp-lazy] omp: stays eager: {error}"))
+                    .ok()
+            })
+            .collect::<Vec<_>>();
+        if let Some(restore) = crate::computer_use::inject_workspace_mcp(workspace, &specs)? {
+            match built.mcp_restore.as_mut() {
+                Some(existing) => existing.absorb(restore),
+                None => built.mcp_restore = Some(restore),
+            }
+        }
+        Ok(())
     }
     /// omp exposes real approval switches (`--approval-mode`,
     /// `--auto-approve`); pi 0.85 has none of them, so it keeps the trait
@@ -358,9 +580,24 @@ impl Engine for PiFamilyEngine {
         self.id == "pi"
     }
 
+    /// 零工具轮次只对 pi 开放：`--no-tools` 卸掉内置与扩展工具，
+    /// `--no-mcp` 不连 MCP，`--no-extensions` 不加载任何扩展（含提问桥），
+    /// `--no-session` 不落盘会话（rpc 的 get_state 照样给 sessionId）。
+    fn supports_no_tools(&self) -> bool {
+        self.id == "pi"
+    }
+
     fn build_command(&self, req: &SendRequest, bin: &str) -> Result<BuiltCommand, String> {
         let mut cmd = command_for_binary(bin);
-        if let Some(tools) = req.allowed_tools.as_deref() {
+        if req.no_tools {
+            if self.id != "pi" || req.allowed_tools.is_some() || req.computer_use == Some(true) {
+                return Err(
+                    "tool-less runs are only supported on Pi without tool lists or computer use"
+                        .into(),
+                );
+            }
+            cmd.args(["--no-tools", "--no-mcp", "--no-extensions", "--no-session"]);
+        } else if let Some(tools) = req.allowed_tools.as_deref() {
             if self.id != "pi"
                 || tools.is_empty()
                 || tools
@@ -399,7 +636,7 @@ impl Engine for PiFamilyEngine {
         } else if rpc_mode {
             cmd.arg("--mode");
             cmd.arg("rpc");
-            if req.allowed_tools.is_none() {
+            if req.allowed_tools.is_none() && !req.no_tools {
                 cmd.arg("--extension");
                 cmd.arg(ensure_pi_ask_bridge()?);
             }
@@ -408,6 +645,7 @@ impl Engine for PiFamilyEngine {
             cmd.arg("--mode");
             cmd.arg("json");
         }
+        apply_workspace_extensions(self.id, req, &mut cmd);
         if let Some(model) = req.model.as_deref() {
             cmd.arg("--model");
             cmd.arg(model);
@@ -427,11 +665,11 @@ impl Engine for PiFamilyEngine {
                 cmd.args(["--service-tier", tier]);
             }
         }
-        // Pass the requested level through unchanged.
+        // Let the CLI encode thinking for the selected provider; adding generic
+        // effort fields in the bridge breaks Responses and other strict APIs.
         if let Some(effort) = req.effort.as_deref() {
             cmd.arg("--thinking");
             cmd.arg(effort);
-            cmd.env("CCGUI_REQUESTED_EFFORT", effort);
         }
         match self.resolve_permission(req.permission.as_deref()) {
             // Skips every approval tier for this run, and also sets the
@@ -476,25 +714,35 @@ impl Engine for PiFamilyEngine {
         if rpc_mode {
             // rpc 模式的 prompt 是 stdin 上的 NDJSON 命令(位置参数不派发)。
             // 命令按序执行:get_state 拿 sessionId(json 模式的 session 头帧
-            // 在 rpc 没有等价物)→ 下发任务;omp 额外先协商 v2 分片。早写无
+            // 在 rpc 没有等价物)→下发任务;omp 额外先协商 v2 分片。早写无
             // 害:输入循环在 session 就绪后才启动,管道会缓冲这些行。
-            let mut prompt = serde_json::json!({
-                "id": "ccgui-prompt",
-                "type": "prompt",
-                "message": req.prompt,
-            });
-            if !req.images.is_empty() {
-                let mut payloads = Vec::new();
-                for raw in &req.images {
-                    let (mime, data) = images::load_image(raw, &req.workspace)?;
-                    payloads.push(serde_json::json!({
-                        "type": "image",
-                        "data": data,
-                        "mimeType": mime,
-                    }));
+            let is_omp_compact =
+                self.id == "omp" && req.native_compact && req.images.is_empty();
+            // OMP 将 /compact 作为本地 RPC 命令处理。用普通 prompt 会得到
+            // agentInvoked:false 和 command_output,但不会发 agent_end,宿主因此
+            // 永远等不到回合终态。原生命令的 response 在压缩完成后才返回。
+            let request = if is_omp_compact {
+                serde_json::json!({ "id": "ccgui-compact", "type": "compact" })
+            } else {
+                let mut prompt = serde_json::json!({
+                    "id": "ccgui-prompt",
+                    "type": "prompt",
+                    "message": req.prompt,
+                });
+                if !req.images.is_empty() {
+                    let mut payloads = Vec::new();
+                    for raw in &req.images {
+                        let (mime, data) = images::load_image(raw, &req.workspace)?;
+                        payloads.push(serde_json::json!({
+                            "type": "image",
+                            "data": data,
+                            "mimeType": mime,
+                        }));
+                    }
+                    prompt["images"] = Value::Array(payloads);
                 }
-                prompt["images"] = Value::Array(payloads);
-            }
+                prompt
+            };
             // v2 分片协商是 omp 的 fork 自加;pi 只有 v1(超大帧截断降级,
             // 不影响会话)。json 模式的 session 头帧在 rpc 没有等价物,
             // get_state 响应带回 sessionId。
@@ -511,16 +759,22 @@ impl Engine for PiFamilyEngine {
                 lines.push(serde_json::json!({"id": "ccgui-effort", "type": "set_thinking_level", "level": effort}).to_string());
             }
             lines.push(serde_json::json!({"id": "ccgui-state", "type": "get_state"}).to_string());
-            lines.push(prompt.to_string());
+            lines.push(request.to_string());
             let payload = lines.join("\n");
             // omp 没有 --mcp-config 启动参数(MCP 只从固定文件发现):
             // 注入工作区 .omp/mcp.json,回合结束按引用计数恢复,崩溃残留
             // 由下次启动的 sweep 兜底(见 computer_use::inject_workspace_mcp)。
-            let mcp_restore = if req.computer_use == Some(true) && self.id == "omp" {
-                crate::computer_use::inject_workspace_mcp(&req.workspace)?
-            } else {
-                None
-            };
+            // 文档里不带每次运行的 Bot id:并发的不同 Bot 会话共用这一个文件，
+            // 身份靠父进程环境变量传给各自拉起的 MCP 子进程。
+            let mut specs = Vec::new();
+            if req.computer_use == Some(true) && self.id == "omp" {
+                specs.push(crate::computer_use::computer_use_spec()?);
+            }
+            if let Some(bot_id) = req.memory_bot.as_deref() {
+                cmd.env(crate::memory::mcp::BOT_ENV, bot_id);
+                specs.push(crate::memory::mcp::server_spec()?);
+            }
+            let mcp_restore = crate::computer_use::inject_workspace_mcp(&req.workspace, &specs)?;
             return Ok(BuiltCommand {
                 command: cmd,
                 stdin_payload: Some(payload),
@@ -548,17 +802,74 @@ impl Engine for PiFamilyEngine {
         })
     }
 
+    fn set_served_models_file(&self, path: &std::path::Path) {
+        let _ = self.served_models_file.set(path.to_path_buf());
+    }
+
+    /// Only a run whose extension writes the sidecar can report what served
+    /// it; WSL, read-only and ACP plan runs have no observer.
+    fn reports_served(&self) -> bool {
+        self.served_models_file.get().is_some()
+    }
+
     fn parse_line(&self, line: &str, out: &mut Vec<EngineEvent>) {
+        let sidecar = self
+            .served_models_file
+            .get()
+            .map(std::path::PathBuf::as_path);
         // v2 分片重组:完整帧递归走正常解析,分片中途不产生事件。廉价前置
         // 判断避免给每一行付出锁的代价。
         if line.contains("\"rpc_chunk\"") {
             if let Some(frame) = self.reassemble_chunk(line) {
-                parse_pi_family_line(&frame, out);
+                parse_pi_family_line_for_engine(self.id, sidecar, &frame, out);
             }
             return;
         }
-        parse_pi_family_line(line, out);
+        parse_pi_family_line_for_engine(self.id, sidecar, line, out);
     }
+}
+
+fn parse_pi_family_line_for_engine(
+    id: &str,
+    sidecar: Option<&std::path::Path>,
+    line: &str,
+    out: &mut Vec<EngineEvent>,
+) {
+    // Avoid a second JSON parse for normal OMP stream frames; only compact
+    // responses need the OMP-specific terminal mapping below.
+    if id == "omp"
+        && line.contains("\"command\"")
+        && line.contains("\"compact\"")
+        && parse_omp_compact_response(line, out)
+    {
+        return;
+    }
+    parse_pi_family_line_with_sidecar(line, out, sidecar);
+}
+
+fn parse_omp_compact_response(line: &str, out: &mut Vec<EngineEvent>) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    if value.get("type").and_then(Value::as_str) != Some("response")
+        || value.get("command").and_then(Value::as_str) != Some("compact")
+    {
+        return false;
+    }
+
+    if value.get("success").and_then(Value::as_bool) == Some(true) {
+        out.push(EngineEvent::Done {
+            session_id: None,
+            usage: None,
+        });
+    } else {
+        let error = value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("未知错误");
+        out.push(EngineEvent::Error(format!("omp 压缩失败:{error}")));
+    }
+    true
 }
 
 impl PiFamilyEngine {
@@ -652,6 +963,14 @@ pub(crate) fn extension_ui_answer_frame(
 
 /// Shared NDJSON parser for pi and omp (`--mode json`).
 fn parse_pi_family_line(line: &str, out: &mut Vec<EngineEvent>) {
+    parse_pi_family_line_with_sidecar(line, out, None);
+}
+
+fn parse_pi_family_line_with_sidecar(
+    line: &str,
+    out: &mut Vec<EngineEvent>,
+    sidecar: Option<&std::path::Path>,
+) {
     // Stream updates can include the entire growing message twice (message
     // and assistantMessageEvent.partial). Skip those snapshots without
     // allocating a JSON object tree for every token.
@@ -720,13 +1039,21 @@ fn parse_pi_family_line(line: &str, out: &mut Vec<EngineEvent>) {
                 let trimmed = level.trim();
                 if !trimmed.is_empty() {
                     out.push(EngineEvent::Effort(trimmed.to_string()));
+                    // The session's effective level is the runtime's own
+                    // account of the level in force — auto-thinking can move
+                    // it away from the request, which is exactly what the
+                    // response check should surface.
+                    out.push(EngineEvent::Served {
+                        model: None,
+                        effort: Some(trimmed.to_string()),
+                    });
                 }
             }
         }
         // omp rpc-ui 的命令响应:get_state 带回 sessionId(json 模式的
-        // session 头帧在 rpc 模式没有等价物);prompt 下发失败是致命的,其余
-        // 命令失败仅告警。negotiate_protocol 失败 = 服务端只讲 v1,大帧可能
-        // 截断降级,但会话本身不受影响。
+        // session 头帧在 rpc 模式没有等价物);prompt 下发失败和 OMP compact
+        // 失败是致命的,其余命令失败仅告警。negotiate_protocol 失败 = 服务端
+        // 只讲 v1,大帧可能截断降级,但会话本身不受影响。
         "response" => {
             let command = value.get("command").and_then(Value::as_str).unwrap_or("");
             let success = value
@@ -772,36 +1099,85 @@ fn parse_pi_family_line(line: &str, out: &mut Vec<EngineEvent>) {
                 .and_then(Value::as_str)
                 .unwrap_or("tool");
             let intent = value.get("intent").and_then(Value::as_str);
-            out.push(super::tool_call_message(
+            out.push(super::tool_call_message_with_id(
                 tool_label(name, intent),
                 value.get("args"),
+                value.get("toolCallId").and_then(Value::as_str),
             ));
         }
         "tool_execution_end" => {
             let name = value.get("toolName").and_then(Value::as_str).unwrap_or("");
-            let result = value.get("result");
-            out.push(super::tool_result_patch(name, result));
+            // pi 只在事件顶层报告 isError（omp 在 result 里也带一份）；并进
+            // result，前端才能把失败的编辑与成功区分开（不误报 file-changed）。
+            let mut result = value.get("result").cloned();
+            if value.get("isError").and_then(Value::as_bool) == Some(true) {
+                result = Some(match result {
+                    Some(Value::Object(mut fields)) => {
+                        fields.insert("isError".into(), Value::Bool(true));
+                        Value::Object(fields)
+                    }
+                    Some(Value::String(text)) => serde_json::json!({"text":text,"isError":true}),
+                    content => serde_json::json!({"content":content,"isError":true}),
+                });
+            }
+            out.push(super::tool_result_patch_with_id(
+                name,
+                result.as_ref(),
+                value.get("toolCallId").and_then(Value::as_str),
+            ));
         }
         "message_end" => {
-            if let Some(model) = value
+            let reported_model = value
                 .get("message")
                 .and_then(|m| m.get("model"))
                 .or_else(|| value.get("model"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                out.push(EngineEvent::Model(model.to_string()));
-            }
-            if let Some(effort) = value
+                .map(str::to_string);
+            let reported_effort = value
                 .get("message")
                 .and_then(|m| m.get("thinking_effort"))
                 .or_else(|| value.get("thinking_effort"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                out.push(EngineEvent::Effort(effort.to_string()));
+                .map(str::to_string);
+            if let Some(model) = reported_model.clone() {
+                out.push(EngineEvent::Model(model));
+            }
+            if let Some(effort) = reported_effort.clone() {
+                out.push(EngineEvent::Effort(effort));
+            }
+            // What actually served the turn, when the runtime can tell:
+            // `upstreamModel` is the id recovered from the response itself
+            // (thinking signature / router). When the runtime does not fill
+            // it, the injected extension has already observed the provider's
+            // own `model` field and appended it to this run's sidecar; match
+            // it by the response id. `message.model` itself is only the
+            // request record for OpenAI-compatible providers, so it is never
+            // used as served evidence here.
+            let response_id = value
+                .get("message")
+                .and_then(|m| {
+                    m.get("responseId")
+                        .or_else(|| m.get("response_id"))
+                        .or_else(|| m.get("id"))
+                })
+                .and_then(Value::as_str);
+            let served_model = value
+                .get("message")
+                .and_then(|m| m.get("upstreamModel"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| served_model_from_sidecar(sidecar, response_id));
+            if served_model.is_some() || reported_effort.is_some() {
+                out.push(EngineEvent::Served {
+                    model: served_model,
+                    effort: reported_effort,
+                });
             }
             if let Some(usage) = value
                 .get("message")
@@ -1064,6 +1440,8 @@ mod tests {
             session_id: None,
             workspace: std::path::PathBuf::from("/tmp/ccgui-pi-family-test"),
             prompt: "规划一下".to_string(),
+            prompt_contributions: Vec::new(),
+            native_compact: false,
             images: Vec::new(),
             model: None,
             effort: None,
@@ -1072,7 +1450,10 @@ mod tests {
             additional_dirs: Vec::new(),
             provider_id: None,
             computer_use: None,
+            memory_bot: None,
             allowed_tools: None,
+            no_tools: false,
+            workspace_extensions: false,
         }
     }
 
@@ -1082,6 +1463,268 @@ mod tests {
             .as_std()
             .get_args()
             .map(|arg| arg.to_string_lossy().to_string())
+            .collect()
+    }
+
+    struct ScratchHome {
+        dir: std::path::PathBuf,
+        previous_home: Option<std::ffi::OsString>,
+        previous_profile: Option<std::ffi::OsString>,
+        _lock: parking_lot::MutexGuard<'static, ()>,
+    }
+
+    impl ScratchHome {
+        fn new() -> Self {
+            let lock = crate::paths::HOME_ENV_LOCK.lock();
+            let dir = std::env::temp_dir().join(format!(
+                "ccgui-workspace-extensions-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let previous_home = std::env::var_os("HOME");
+            let previous_profile = std::env::var_os("USERPROFILE");
+            std::env::set_var("HOME", &dir);
+            std::env::set_var("USERPROFILE", &dir);
+            Self { dir, previous_home, previous_profile, _lock: lock }
+        }
+    }
+
+    impl Drop for ScratchHome {
+        fn drop(&mut self) {
+            match &self.previous_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+            match &self.previous_profile {
+                Some(value) => std::env::set_var("USERPROFILE", value),
+                None => std::env::remove_var("USERPROFILE"),
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn workspace_extensions_pi_approves_only_when_enabled_and_keeps_ask_bridge() {
+        let home = ScratchHome::new();
+        let mut req = plan_req(None);
+        req.workspace = home.dir.join("中文 workspace");
+        std::fs::create_dir_all(&req.workspace).unwrap();
+        // Trust belongs to the CLI; neither switch position writes it.
+        let agent = home.dir.join(".pi").join("agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        let trust = agent.join("trust.json");
+        std::fs::write(&trust, "native trust sentinel").unwrap();
+        for enabled in [false, true, false] {
+            req.workspace_extensions = enabled;
+            let built = pi().build_command(&req, "fake-pi").unwrap();
+            let args = argv_of(&built);
+            assert_eq!(args.iter().filter(|arg| *arg == "--approve").count(), usize::from(enabled));
+            assert!(!args.iter().any(|arg| matches!(arg.as_str(), "--no-approve" | "--auto-approve" | "--no-extensions")));
+            assert!(args.windows(2).any(|pair| pair == ["--mode", "rpc"]));
+            assert_eq!(args.iter().filter(|arg| *arg == "--extension").count(), 1);
+            assert!(args.windows(2).any(|pair| pair[0] == "--extension" && pair[1].ends_with("ccgui-ask-bridge.ts")));
+            assert!(built.keep_stdin_open);
+            assert_eq!(std::fs::read_to_string(&trust).unwrap(), "native trust sentinel");
+            assert!(!req.workspace.join(".pi").exists());
+        }
+    }
+
+    #[test]
+    fn workspace_extensions_omp_route_and_command_follow_each_launch() {
+        use crate::engine::omp_daemon::should_use_daemon;
+
+        let home = ScratchHome::new();
+        let a = home.dir.join("中文 workspace A");
+        let b = home.dir.join("workspace B");
+        for workspace in [&a, &b] {
+            std::fs::create_dir_all(workspace.join(".pi").join("extensions")).unwrap();
+        }
+        // The launch gate snapshots existence and authorization before building
+        // the command. An ordinary send must run that very command when mounted.
+        for permission in [None, Some("auto"), Some("bypass"), Some("plan")] {
+            let plan = permission == Some("plan");
+            for (workspace, mounted, session) in [
+                (&a, false, None),
+                (&a, true, None),
+                (&b, true, None),
+                (&a, true, Some("session-a")),
+                (&a, false, Some("session-a")),
+            ] {
+                let mut req = plan_req(permission);
+                req.workspace = workspace.clone();
+                req.workspace_extensions = mounted;
+                req.session_id = session.map(str::to_string);
+                assert_eq!(should_use_daemon("omp", &req, false), !plan && !mounted);
+                let built = omp().build_command(&req, "fake-omp");
+                if plan && session.is_some() {
+                    assert!(built.is_err());
+                    continue;
+                }
+                let built = built.unwrap();
+                let args = argv_of(&built);
+                let mounts: Vec<_> = args.windows(2)
+                    .filter(|pair| pair[0] == "--extension")
+                    .map(|pair| std::path::Path::new(&pair[1]))
+                    .collect();
+                assert_eq!(mounts.len(), usize::from(!plan) + usize::from(mounted));
+                assert_eq!(mounts.iter().any(|p| p.ends_with("ccgui-ask-bridge.ts")), !plan);
+                let dir = workspace.join(".pi").join("extensions");
+                assert_eq!(mounts.contains(&dir.as_path()), mounted);
+                assert!(args.windows(2).any(|p| p == ["--mode", if plan { "acp" } else { "rpc-ui" }]));
+                assert_eq!(args.windows(2).find(|p| p[0] == "--resume").map(|p| p[1].as_str()), session);
+                assert_eq!(args.iter().any(|arg| arg == "--auto-approve"), permission == Some("bypass"));
+                assert_eq!(built.keep_stdin_open, !plan);
+                assert_eq!(built.stdin_payload.is_some(), !plan);
+                for forbidden in ["--approve", "--no-approve", "--plan-yolo", "--plan-yolo-into", "--no-extensions"] {
+                    assert!(!args.iter().any(|arg| arg == forbidden), "{args:?}");
+                }
+                assert!(!workspace.join(".omp").exists(), "native .omp discovery is untouched");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local OMP executable (CCGUI_SMOKE_OMP_BIN or omp on PATH)"]
+    #[allow(clippy::await_holding_lock)]
+    async fn workspace_extensions_native_omp_runs_only_its_own_marker() {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+
+        let home = ScratchHome::new();
+        assert!(crate::paths::app_home().starts_with(&home.dir));
+        let bin = std::env::var("CCGUI_SMOKE_OMP_BIN").unwrap_or_else(|_| "omp".into());
+        let agent = home.dir.join("agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        // Even get_state needs a selected model in a clean OMP installation.
+        // No prompt is sent. The loopback-only provider has no live backend.
+        let models = serde_json::json!({"providers": {"ccgui-probe": {
+            "baseUrl":"http://127.0.0.1:1/v1", "api":"openai-completions", "apiKey":"offline-probe-only",
+            "models":[{"id":"probe", "name":"Probe", "reasoning":false, "input":["text"],
+                "contextWindow":4096, "maxTokens":64,
+                "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}]
+        }}});
+        std::fs::write(agent.join("models.yml"), models.to_string()).unwrap();
+        let db = crate::db::Db::open_at(&home.dir.join("app.db")).unwrap();
+        crate::workspace_extensions::save_omp(&db, true).unwrap();
+        let run = |name: &'static str, permission: &'static str| {
+            let marker = home.dir.join(format!("loaded-{name}.txt"));
+            let mut req = plan_req(Some(permission));
+            req.model = Some("ccgui-probe/probe".into());
+            req.workspace = home.dir.join(format!("workspace {name}"));
+            let dir = req.workspace.join(".pi").join("extensions");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("marker.ts"),
+                format!(
+                    r#"import {{ appendFileSync }} from "node:fs";
+export default function () {{ appendFileSync(process.env.CCGUI_MARKER, "{name}"); }}"#
+                ),
+            ).unwrap();
+            req.workspace_extensions = super::super::workspace_extensions_for_launch(
+                &db, "omp", &mut req, false,
+            ).unwrap();
+            assert!(!crate::engine::omp_daemon::should_use_daemon("omp", &req, false));
+            let mut cmd = omp().build_command(&req, &bin).unwrap().command;
+            cmd.env_clear()
+                .env("HOME", &home.dir)
+                .env("USERPROFILE", &home.dir)
+                .env("APPDATA", &home.dir)
+                .env("LOCALAPPDATA", &home.dir)
+                .env("TEMP", &home.dir)
+                .env("TMP", &home.dir)
+                .env("TMPDIR", &home.dir)
+                .env("PI_CODING_AGENT_DIR", &agent)
+                .env("OMP_CODING_AGENT_DIR", &agent)
+                .env("PI_OFFLINE", "1")
+                .env("OMP_OFFLINE", "1")
+                .env("CCGUI_MARKER", &marker)
+                .current_dir(&req.workspace)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            for key in ["PATH", "SystemRoot", "PATHEXT"] {
+                if let Some(value) = std::env::var_os(key) {
+                    cmd.env(key, value);
+                }
+            }
+            #[cfg(windows)]
+            crate::engine::hide_console(&mut cmd);
+            // Only query local state. Never send the queued prompt to a model.
+            let mut child = cmd.spawn().unwrap();
+            async move {
+                let output = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    child.stdin.take().unwrap().write_all(b"{\"id\":\"probe\",\"type\":\"get_state\"}\n").await.unwrap();
+                    child.wait_with_output().await.unwrap()
+                }).await.expect("OMP rpc-ui did not exit on EOF");
+                assert!(output.status.success(), "{output:?}");
+                assert!(String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+                    serde_json::from_str::<Value>(line).is_ok_and(|frame| {
+                        frame["id"] == "probe" && frame["success"] == true
+                            && frame["data"]["sessionId"].is_string()
+                    })
+                }), "no successful get_state response: {output:?}");
+                assert_eq!(std::fs::read_to_string(&marker).unwrap(), name);
+            }
+        };
+        tokio::join!(run("A", "auto"), run("B", "bypass"));
+    }
+
+    #[test]
+    fn workspace_extensions_cannot_bypass_tool_restrictions() {
+        let home = ScratchHome::new();
+        let mut req = plan_req(None);
+        req.workspace = home.dir.join("restricted workspace");
+        std::fs::create_dir_all(req.workspace.join(".pi").join("extensions")).unwrap();
+        for no_tools in [false, true] {
+            req.no_tools = no_tools;
+            req.allowed_tools = (!no_tools).then(|| vec!["read".into()]);
+            req.workspace_extensions = true;
+            let args = argv_of(&pi().build_command(&req, "fake-pi").unwrap());
+            assert!(args.iter().any(|arg| arg == "--no-extensions"));
+            for forbidden in ["--extension", "--approve", "--auto-approve"] {
+                assert!(!args.iter().any(|arg| arg == forbidden), "{args:?}");
+            }
+            for permission in [None, Some("plan".to_string())] {
+                req.permission = permission;
+                assert!(omp().build_command(&req, "fake-omp").is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn omp_native_compact_uses_the_rpc_command_and_nothing_else_does() {
+        // ccgui 的内置 /compact：OMP 改走原生 compact 命令。
+        let mut req = plan_req(None);
+        req.prompt = "/compact".to_string();
+        req.native_compact = true;
+        assert_eq!(rpc_command_types(&omp(), &req), vec!["compact"]);
+        // pi 没有这条命令，保持普通 prompt。
+        assert_eq!(rpc_command_types(&pi(), &req), vec!["prompt"]);
+
+        // 用户自定义的同名目录命令由 CLI 自己展开：文本一样，但没有标记，
+        // 绝不能被改写成压缩命令（否则该命令永远执行不到）。
+        req.native_compact = false;
+        assert_eq!(rpc_command_types(&omp(), &req), vec!["prompt"]);
+
+        // 带参数的 /compact 聚焦改动 同样是 CLI 的命令，不是宿主按钮。
+        req.prompt = "/compact 聚焦改动".to_string();
+        assert_eq!(rpc_command_types(&omp(), &req), vec!["prompt"]);
+    }
+
+    /// stdin 上除协商/状态等固定前缀外，本次下发的命令类型。
+    fn rpc_command_types(engine: &PiFamilyEngine, req: &SendRequest) -> Vec<String> {
+        let built = engine.build_command(req, "fake-cli").unwrap();
+        built
+            .stdin_payload
+            .as_deref()
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                let value: serde_json::Value = serde_json::from_str(line).unwrap();
+                let kind = value["type"].as_str().unwrap().to_string();
+                matches!(kind.as_str(), "prompt" | "compact").then_some(kind)
+            })
             .collect()
     }
 
@@ -1165,6 +1808,291 @@ mod tests {
     }
 
     #[test]
+    fn omp_plan_mounts_memory_and_restores_the_workspace_file() {
+        // app_home 走 HOME（paths::home_dir 的 cfg(test) 分支），与其它
+        // 改 HOME 的测试共用同一把锁。
+        let _guard = crate::paths::HOME_ENV_LOCK.lock();
+        let home = std::env::temp_dir().join(format!(
+            "ccgui-next-omp-plan-home-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        let previous_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &home);
+        let ws = std::env::temp_dir().join(format!(
+            "ccgui-next-omp-plan-ws-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let mut req = plan_req(Some("plan"));
+        req.workspace = ws.clone();
+        req.memory_bot = Some("bot-1".to_string());
+        let built = omp().build_command(&req, "fake-omp").unwrap();
+
+        // 身份走环境变量（工作区文件被并发会话共用），文件里只有服务器条目。
+        let envs: Vec<(String, Option<String>)> = built
+            .command
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(
+            envs.iter().any(|(key, value)| {
+                key == crate::memory::mcp::BOT_ENV && value.as_deref() == Some("bot-1")
+            }),
+            "{envs:?}"
+        );
+        let doc: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(ws.join(".omp").join("mcp.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(doc["mcpServers"][crate::memory::mcp::SERVER_NAME].is_object());
+
+        // 回合结束由 omp_acp 驱动恢复；这里直接验证恢复账不残留。
+        built.mcp_restore.unwrap().restore();
+        assert!(!ws.join(".omp").join("mcp.json").exists());
+        // Left pointing at the deleted dir, HOME broke later tests that read it.
+        match previous_home {
+            Some(previous) => std::env::set_var("HOME", previous),
+            None => std::env::remove_var("HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn sidecar_returns_the_newest_matching_provider_model() {
+        let text = "gen-1\ta/model-old\ngen-2\tb/model\ngen-1\ta/model-new\n";
+        assert_eq!(
+            parse_served_model_sidecar(text, "gen-1").as_deref(),
+            Some("a/model-new")
+        );
+        assert_eq!(
+            parse_served_model_sidecar(text, "gen-2").as_deref(),
+            Some("b/model")
+        );
+        assert_eq!(parse_served_model_sidecar(text, "gen-3"), None);
+        assert_eq!(parse_served_model_sidecar("malformed-line\n", "x"), None);
+    }
+
+    /// A sidecar under the system temp dir, never the real app home.
+    fn temp_sidecar(tag: &str, rows: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "ccgui-served-models-{tag}-{}.tsv",
+            std::process::id()
+        ));
+        std::fs::write(&path, rows).unwrap();
+        path
+    }
+
+    fn message_end_with_sidecar(
+        message: serde_json::Value,
+        sidecar: &std::path::Path,
+    ) -> Vec<EngineEvent> {
+        let mut out = Vec::new();
+        parse_pi_family_line_with_sidecar(
+            &serde_json::json!({ "type": "message_end", "message": message }).to_string(),
+            &mut out,
+            Some(sidecar),
+        );
+        out
+    }
+
+    fn served_model_of(out: &[EngineEvent]) -> Option<&str> {
+        out.iter().find_map(|e| match e {
+            EngineEvent::Served {
+                model: Some(model), ..
+            } => Some(model.as_str()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn message_end_uses_the_run_sidecar_when_upstream_model_is_absent() {
+        let path = temp_sidecar("hit", "gen-sidecar\tdeepseek/deepseek-v4.1-flash-1017\n");
+        let out = message_end_with_sidecar(
+            serde_json::json!({ "model": "deepseek-v4.1-flash", "responseId": "gen-sidecar" }),
+            &path,
+        );
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            served_model_of(&out),
+            Some("deepseek/deepseek-v4.1-flash-1017"),
+            "the provider-reported model must be used as served evidence: {out:?}"
+        );
+    }
+
+    #[test]
+    fn message_end_accepts_snake_case_and_plain_response_ids() {
+        // Provider/runtime payloads are not consistent about the field name:
+        // the sidecar key is the provider's response id regardless of which
+        // spelling the runtime used on the assistant message.
+        for field in ["response_id", "id"] {
+            let path = temp_sidecar(field, "chatcmpl-1\tserved/model\n");
+            let out = message_end_with_sidecar(
+                serde_json::json!({ "model": "requested-model", field: "chatcmpl-1" }),
+                &path,
+            );
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(
+                served_model_of(&out),
+                Some("served/model"),
+                "message.{field} must key the sidecar lookup: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn message_end_without_a_response_id_adopts_no_sidecar_row() {
+        // omp's background calls (session title and the like) go through the
+        // same observed fetch: a lone row can be one of them, e.g. when the
+        // turn's own request failed before any response. A message that does
+        // not name its response id — a failed call, a user or tool-result
+        // message — therefore adopts nothing.
+        let path = temp_sidecar("lone", "gen-title\tvendor/smol-upstream\n");
+        let failed = message_end_with_sidecar(
+            serde_json::json!({ "role": "assistant", "model": "main-model", "stopReason": "error" }),
+            &path,
+        );
+        let tool_result = message_end_with_sidecar(
+            serde_json::json!({ "role": "toolResult", "toolCallId": "call-1" }),
+            &path,
+        );
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(served_model_of(&failed), None, "{failed:?}");
+        assert_eq!(served_model_of(&tool_result), None, "{tool_result:?}");
+    }
+
+    #[test]
+    fn message_end_without_a_sidecar_reports_no_served_model() {
+        let mut out = Vec::new();
+        parse_pi_family_line_with_sidecar(
+            &serde_json::json!({
+                "type": "message_end",
+                "message": { "model": "requested-model", "responseId": "gen-1" }
+            })
+            .to_string(),
+            &mut out,
+            None,
+        );
+        assert_eq!(served_model_of(&out), None, "{out:?}");
+    }
+
+    #[test]
+    fn only_runs_that_load_the_bridge_get_a_sidecar() {
+        let plain = plan_req(None);
+        assert!(loads_served_model_bridge("omp", &plain));
+        assert!(loads_served_model_bridge("pi", &plain));
+        // omp plan requests run over ACP without the extension.
+        assert!(!loads_served_model_bridge("omp", &plan_req(Some("plan"))));
+        // Read-only pi passes --no-extensions.
+        let read_only = SendRequest {
+            allowed_tools: Some(vec!["read".to_string()]),
+            ..plan_req(None)
+        };
+        assert!(!loads_served_model_bridge("pi", &read_only));
+        assert!(!loads_served_model_bridge("claude", &plain));
+    }
+
+    #[test]
+    fn reports_served_only_once_a_sidecar_is_attached() {
+        let engine = omp();
+        assert!(!engine.reports_served(), "no observer, nothing to report");
+        engine.set_served_models_file(std::path::Path::new("/tmp/ccgui-served.tsv"));
+        assert!(engine.reports_served());
+    }
+
+    #[test]
+    fn sweep_removes_only_stale_sidecars() {
+        let dir =
+            std::env::temp_dir().join(format!("ccgui-served-models-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sidecar = dir.join("run-1.tsv");
+        let other = dir.join("notes.txt");
+        std::fs::write(&sidecar, "gen-1\tmodel\n").unwrap();
+        std::fs::write(&other, "keep").unwrap();
+
+        sweep_stale_served_models(&dir, std::time::Duration::from_secs(3600));
+        assert!(sidecar.exists(), "a fresh sidecar may belong to a live run");
+
+        sweep_stale_served_models(&dir, std::time::Duration::ZERO);
+        let swept = !sidecar.exists();
+        let kept = other.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(swept, "a sidecar past the threshold is a leftover");
+        assert!(kept, "only .tsv sidecars are swept");
+    }
+
+    #[test]
+    fn message_end_reports_the_served_model() {
+        // `upstreamModel` is the id recovered from the response itself
+        // (thinking signature / router) and wins over the runtime's record.
+        let mut out = Vec::new();
+        parse_pi_family_line(
+            &serde_json::json!({
+                "type": "message_end",
+                "message": {
+                    "model": "claude-opus-5-5",
+                    "upstreamModel": "claude-opus-4-1-20250805"
+                }
+            })
+            .to_string(),
+            &mut out,
+        );
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                EngineEvent::Served { model: Some(model), effort: None }
+                    if model == "claude-opus-4-1-20250805"
+            )),
+            "got {out:?}"
+        );
+
+        // No upstream id recovered: `message.model` is the runtime's request
+        // record, not evidence of what served the turn. Echoing it here made
+        // the response check report the request as its own response.
+        let mut out = Vec::new();
+        parse_pi_family_line(
+            &serde_json::json!({
+                "type": "message_end",
+                "message": { "model": "kimi-k2" }
+            })
+            .to_string(),
+            &mut out,
+        );
+        assert!(
+            !out.iter()
+                .any(|e| matches!(e, EngineEvent::Served { model: Some(_), .. })),
+            "the requested id must not be reported as served: {out:?}"
+        );
+
+        // Effort is still independent evidence even when the model is unknown.
+        let mut out = Vec::new();
+        parse_pi_family_line(
+            &serde_json::json!({
+                "type": "message_end",
+                "message": { "model": "kimi-k2", "thinking_effort": "high" }
+            })
+            .to_string(),
+            &mut out,
+        );
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                EngineEvent::Served { model: None, effort: Some(level) } if level == "high"
+            )),
+            "got {out:?}"
+        );
+    }
+
+    #[test]
     fn message_end_reports_actual_thinking_effort() {
         let mut out = Vec::new();
         parse_pi_family_line(
@@ -1204,6 +2132,31 @@ mod tests {
             [EngineEvent::Generation { active: true }] => {}
             other => panic!("expected generation start, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn tool_run_after_a_response_reads_as_a_tool_in_run_activity() {
+        // pi / omp mark only the response start; message_end's usage report
+        // has to close it, or a long tool reads as "model writing" and a
+        // silent command trips the run-activity panel's stall warning.
+        let id = "pi-family-tool-run-activity";
+        for line in [
+            r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#,
+            r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Running build"}}"#,
+            r#"{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"input":10,"output":5}}}"#,
+            r#"{"type":"tool_execution_start","toolName":"bash","toolCallId":"c1","args":{"command":"sleep 300"}}"#,
+        ] {
+            let mut out = Vec::new();
+            parse_pi_family_line(line, &mut out);
+            for event in &out {
+                super::super::activity::observe(id, "omp", event);
+            }
+        }
+        let snapshot = super::super::activity::snapshot(&[id.to_string()]);
+        super::super::activity::end(id);
+        assert_eq!(snapshot[0].response_since_ms, None, "the response ended at message_end");
+        assert_eq!(snapshot[0].tools.len(), 1);
+        assert_eq!(snapshot[0].tools[0].detail.as_deref(), Some("sleep 300"));
     }
 
     #[test]
@@ -1252,9 +2205,9 @@ mod tests {
     }
 
     #[test]
-    fn rpc_prompt_failure_is_terminal_and_other_commands_warn() {
+    fn rpc_prompt_and_compact_results_set_terminal_state() {
         let mut out = Vec::new();
-        parse_pi_family_line(
+        omp().parse_line(
             &serde_json::json!({
                 "id": "ccgui-prompt", "type": "response", "command": "prompt",
                 "success": false, "error": "rate limited",
@@ -1264,11 +2217,47 @@ mod tests {
         );
         assert!(matches!(&out[..], [EngineEvent::Error(_)]), "got {out:?}");
 
+        let compact_success = serde_json::json!({
+            "id": "ccgui-compact", "type": "response", "command": "compact",
+            "success": true, "data": { "tokensBefore": 100, "tokensAfter": 20 },
+        })
+        .to_string();
         let mut out = Vec::new();
-        parse_pi_family_line(
+        omp().parse_line(&compact_success, &mut out);
+        assert!(
+            matches!(
+                &out[..],
+                [EngineEvent::Done {
+                    session_id: None,
+                    usage: None
+                }]
+            ),
+            "got {out:?}"
+        );
+
+        let mut out = Vec::new();
+        omp().parse_line(
             &serde_json::json!({
-                "id": "x", "type": "response", "command": "compact",
+                "id": "ccgui-compact", "type": "response", "command": "compact",
                 "success": false, "error": "busy",
+            })
+            .to_string(),
+            &mut out,
+        );
+        assert!(matches!(&out[..], [EngineEvent::Error(_)]), "got {out:?}");
+
+        // The shared Pi-family parser must not make Pi treat an OMP-only
+        // response as a terminal event.
+        let mut out = Vec::new();
+        pi().parse_line(&compact_success, &mut out);
+        assert!(out.is_empty(), "got {out:?}");
+
+        // Unrelated command failures remain non-terminal warnings.
+        let mut out = Vec::new();
+        omp().parse_line(
+            &serde_json::json!({
+                "id": "x", "type": "response", "command": "set_thinking_level",
+                "success": false, "error": "unsupported",
             })
             .to_string(),
             &mut out,
@@ -1277,7 +2266,7 @@ mod tests {
 
         // negotiate_protocol 失败 = v1 降级,不告警不致命。
         let mut out = Vec::new();
-        parse_pi_family_line(
+        omp().parse_line(
             &serde_json::json!({
                 "id": "ccgui-negotiate", "type": "response", "command": "negotiate_protocol",
                 "success": false, "error": "unsupported",
@@ -1517,6 +2506,7 @@ mod tests {
                 text,
                 path,
                 args,
+                tool_call_id,
                 ..
             } => {
                 assert_eq!(role, "tool");
@@ -1526,6 +2516,7 @@ mod tests {
                     args,
                     &Some(serde_json::json!({"path": "src/app.tsx", "input": {}}))
                 );
+                assert_eq!(tool_call_id.as_deref(), Some("tool_1"));
             }
             _ => panic!("expected tool message"),
         }
@@ -1542,12 +2533,93 @@ mod tests {
         let mut out = Vec::new();
         parse_pi_family_line(&line, &mut out);
         match &out[0] {
-            EngineEvent::Message { path, args, .. } => {
+            EngineEvent::Message {
+                path,
+                args,
+                tool_call_id,
+                ..
+            } => {
                 assert_eq!(*path, None);
                 assert_eq!(args, &Some(serde_json::json!({"command": "ls"})));
+                assert_eq!(tool_call_id.as_deref(), Some("tool_2"));
             }
             _ => panic!("expected tool message"),
         }
+    }
+
+    #[test]
+    fn tool_execution_end_carries_tool_call_identity() {
+        let line = serde_json::json!({
+            "type": "tool_execution_end",
+            "toolCallId": "tool_2",
+            "toolName": "bash",
+            "result": { "exitCode": 3 }
+        })
+        .to_string();
+        let mut out = Vec::new();
+        parse_pi_family_line(&line, &mut out);
+        match &out[0] {
+            EngineEvent::Message {
+                tool_call_id,
+                result,
+                ..
+            } => {
+                assert_eq!(tool_call_id.as_deref(), Some("tool_2"));
+                assert_eq!(result, &Some(serde_json::json!({"exitCode": 3})));
+            }
+            _ => panic!("expected tool result"),
+        }
+    }
+
+    /// pi 1.3.0 failed edit, verbatim shape: isError only at the event top
+    /// level. It must reach the frontend inside `result`, or the failed edit
+    /// is indistinguishable from success.
+    #[test]
+    fn tool_execution_end_folds_top_level_is_error_into_result() {
+        let parse = |line: serde_json::Value| {
+            let mut out = Vec::new();
+            parse_pi_family_line(&line.to_string(), &mut out);
+            match out.into_iter().next() {
+                Some(EngineEvent::Message { result, .. }) => result,
+                _ => panic!("expected tool result"),
+            }
+        };
+        let failed = parse(serde_json::json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_fail",
+            "toolName": "edit",
+            "result": { "content": [{ "type": "text", "text": "Could not find the exact text in a.txt." }], "details": {} },
+            "isError": true
+        }));
+        assert_eq!(
+            failed.as_ref().and_then(|r| r.get("isError")),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            failed.as_ref().and_then(|r| r.get("details")),
+            Some(&serde_json::json!({}))
+        );
+
+        for raw in [serde_json::json!("failed"), serde_json::json!({"isError":false}), Value::Null] {
+            let result = parse(serde_json::json!({
+                "type":"tool_execution_end", "toolName":"edit", "isError":true, "result":raw
+            })).unwrap();
+            assert_eq!(result["isError"], true);
+            if raw.is_string() {
+                assert_eq!(result["text"], raw);
+            }
+        }
+        let succeeded = parse(serde_json::json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_ok",
+            "toolName": "edit",
+            "result": { "content": [], "details": { "diff": "-1 hello\n+1 hi" } },
+            "isError": false
+        }));
+        assert_eq!(
+            succeeded,
+            Some(serde_json::json!({ "content": [], "details": { "diff": "-1 hello\n+1 hi" } }))
+        );
     }
 
     #[test]
@@ -1827,6 +2899,8 @@ mod tests {
         let req = SendRequest {
             session_id: None,
             prompt: "hi".into(),
+            prompt_contributions: vec![],
+            native_compact: false,
             images: vec![],
             workspace: std::path::PathBuf::from("/tmp"),
             model: None,
@@ -1836,7 +2910,10 @@ mod tests {
             additional_dirs: vec![],
             provider_id: None,
             computer_use: None,
+            memory_bot: None,
             allowed_tools: None,
+            no_tools: false,
+            workspace_extensions: false,
         };
         let built = engine.build_command(&req, "omp").unwrap();
         let args: Vec<String> = built
@@ -1846,15 +2923,6 @@ mod tests {
             .map(|a| a.to_string_lossy().to_string())
             .collect();
         assert!(args.windows(2).any(|w| w == ["--thinking", "ultra"]));
-        assert_eq!(
-            built
-                .command
-                .as_std()
-                .get_envs()
-                .find(|(k, _)| *k == "CCGUI_REQUESTED_EFFORT")
-                .and_then(|(_, v)| v),
-            Some(std::ffi::OsStr::new("ultra"))
-        );
     }
 
     #[test]
@@ -1863,6 +2931,8 @@ mod tests {
         let req = SendRequest {
             session_id: Some("s1".into()),
             prompt: "hi".into(),
+            prompt_contributions: vec![],
+            native_compact: false,
             images: vec![],
             workspace: std::path::PathBuf::from("/tmp"),
             model: None,
@@ -1872,7 +2942,10 @@ mod tests {
             additional_dirs: vec![],
             provider_id: None,
             computer_use: None,
+            memory_bot: None,
             allowed_tools: None,
+            no_tools: false,
+            workspace_extensions: false,
         };
         let built = engine.build_command(&req, "omp").unwrap();
         let payload = built.stdin_payload.expect("rpc stdin payload");
@@ -1903,6 +2976,12 @@ mod tests {
         assert!(out
             .iter()
             .any(|e| matches!(e, EngineEvent::Effort(l) if l == "high")));
+        // The effective level is also evidence for the response check:
+        // auto-thinking can move it away from the request.
+        assert!(out.iter().any(|e| matches!(
+            e,
+            EngineEvent::Served { model: None, effort: Some(l) } if l == "high"
+        )));
     }
 
     #[test]
@@ -1911,6 +2990,8 @@ mod tests {
         let req = SendRequest {
             session_id: None,
             prompt: "hi".into(),
+            prompt_contributions: vec![],
+            native_compact: false,
             images: vec![],
             workspace: std::path::PathBuf::from("/tmp"),
             model: None,
@@ -1920,7 +3001,10 @@ mod tests {
             additional_dirs: vec![],
             provider_id: None,
             computer_use: None,
+            memory_bot: None,
             allowed_tools: None,
+            no_tools: false,
+            workspace_extensions: false,
         };
         let built = engine.build_command(&req, "omp").unwrap();
         let args: Vec<String> = built

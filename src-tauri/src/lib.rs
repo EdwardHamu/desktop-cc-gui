@@ -1,12 +1,14 @@
 pub mod agent_catalog;
-pub mod agents;
+pub mod app_info;
+pub mod app_menu;
+pub mod bots;
 pub mod baidu_tongji;
 pub mod browser;
 pub mod cc_switch;
 pub mod cli_lifecycle;
+pub mod clipboard;
 mod completion_notifications;
 pub mod computer_use;
-pub mod computer_use_ax;
 pub mod config;
 pub mod creator_skill;
 pub mod cu_overlay;
@@ -18,9 +20,12 @@ pub mod event_sink;
 pub mod files;
 pub mod fonts;
 pub mod git;
+pub mod git_ignore;
 pub mod git_worktree;
 pub mod history;
 pub mod mcp;
+pub mod mcp_server;
+pub mod memory;
 pub mod metrics;
 pub mod mission;
 pub mod open_app;
@@ -28,7 +33,10 @@ pub mod paths;
 pub mod pet_overlay;
 pub mod pets;
 pub mod plugin_caps;
+pub mod plugin_host;
+pub mod plugin_usage;
 pub mod plugins;
+pub mod preview_protocol;
 pub mod prompts;
 pub mod provider_files;
 pub mod provider_models;
@@ -36,12 +44,18 @@ pub mod proxy;
 pub mod quit_guard;
 pub mod relay;
 pub mod settings;
+pub mod single_instance;
+pub mod scoped_asset;
 pub mod skills_hub;
 pub mod slash_commands;
 pub mod terminal;
+pub mod translate;
 pub mod updater;
-pub mod usage;
+pub mod usage_limits;
+pub mod usage_stats;
 pub mod web;
+pub mod window_state;
+mod workspace_extensions;
 
 use std::sync::Arc;
 use tauri::Emitter;
@@ -64,6 +78,7 @@ pub struct AppState {
     pub relay: relay::RelayState,
     pub dsh_host: std::sync::Arc<dsh_host::DshHostState>,
     pub opencode_server: std::sync::Arc<engine::opencode_server::OpencodeServerState>,
+    pub omp_daemon: std::sync::Arc<engine::omp_daemon::OmpDaemonState>,
     /// In-flight worktree creations (git_worktree_create) by creationId —
     /// the cancel command signals through this registry.
     pub worktree_creations: git_worktree::CreationRegistry,
@@ -72,21 +87,32 @@ pub struct AppState {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     paths::ensure_dirs().expect("failed to create app home");
-    // MCP server mode: engine CLIs spawn this binary as a computer-use MCP
-    // child process (`--mcp-config`). stdout is the protocol channel, so no
-    // Tauri runtime — and nothing that prints to stdout — may start here.
-    if std::env::args().any(|arg| arg == "--computer-use-mcp") {
-        if let Err(error) = computer_use::mcp::serve_stdio() {
-            eprintln!("[computer-use] MCP server exited: {error}");
+    // MCP proxy mode: `--mcp-lazy -- <server command…>` starts the real
+    // server on first use (mcp/lazy.rs). Checked first and only at argv[1]:
+    // the wrapped command may itself carry `--memory-mcp` and friends.
+    if std::env::args().nth(1).as_deref() == Some(mcp::lazy::FLAG) {
+        if let Err(error) = mcp::lazy::serve(std::env::args().skip(2).collect()) {
+            eprintln!("[mcp-lazy] {error}");
             std::process::exit(1);
         }
         return;
     }
-    engine::images::sweep_pasted_images();
-    // Restore workspace .omp/mcp.json files left injected by a crash
-    // (computer use writes them per send and restores on run exit).
-    computer_use::sweep_mcp_injections();
-    config::import_legacy_config_once();
+    // Legacy computer-use MCP mode: the driver is the separate
+    // `ccgui-computer-use` binary now; an engine config written before the
+    // split is forwarded to it. stdout is the protocol channel, so no Tauri
+    // runtime — and nothing that prints to stdout — may start here.
+    if std::env::args().any(|arg| arg == computer_use::LEGACY_MCP_FLAG) {
+        std::process::exit(computer_use::forward_to_helper());
+    }
+    // MCP server mode: engine CLIs spawn this binary as the per-bot memory
+    // tool (`--memory-mcp --bot-id <id>`, see engine/*). Same stdout rule.
+    if std::env::args().any(|arg| arg == "--memory-mcp") {
+        if let Err(error) = memory::mcp::serve_stdio() {
+            eprintln!("[memory] MCP server exited: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // A .app launched from Finder/Launchpad gets the launchd PATH
     // (/usr/bin:/bin:…), so `which::which` can't see CLIs installed via
     // homebrew/npm/nvm and every engine greys out. Adopt the login shell's
@@ -101,10 +127,19 @@ pub fn run() {
         settings::apply_codex_home(&settings);
     }
 
-    tauri::Builder::default()
+    // 单实例必须注册为第一个插件（官方要求）：插件按注册顺序执行，第二个进程
+    // 要在其它插件的 setup 与建窗之前就被识别并退出，否则它会照常开一个窗口。
+    // 它对本实例的开销只是建一个隐藏的消息窗口与命名互斥量。
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(single_instance::activate_main_window));
+
+    plugins::asset_protocol::register(preview_protocol::register(scoped_asset::register(
+        builder,
+    )))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_process::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -121,6 +156,12 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
+            // Only the primary process can treat shared files as crash leftovers.
+            // A secondary launch must not discard pending uploads or live MCP entries.
+            engine::images::sweep_pasted_images();
+            computer_use::sweep_mcp_injections();
+            config::import_legacy_config_once();
+            history::codex_image_budget::recover_interrupted_writes();
             let db = Arc::new(db::Db::open().expect("failed to open app db"));
             // Sweep per-send credential staging left behind by a crash.
             engine::sweep_staging_dirs();
@@ -136,9 +177,16 @@ pub fn run() {
                 eprintln!("[settings] legacy group import failed: {error}");
             }
 
-            if let Err(error) = agents::import_legacy_agents_once(&db) {
+            if let Err(error) = bots::import_legacy_app_agents_once(&db) {
                 // Same non-fatal rule: the `#` picker simply starts empty.
-                eprintln!("[agents] legacy agent import failed: {error}");
+                eprintln!("[bots] legacy agent import failed: {error}");
+            }
+            // v1 agents.json → bots/<id>/ (idempotent, keeps a .bak). Runs
+            // after the legacy-app import so both sources land in one pass.
+            match bots::migrate_agents_once(&db) {
+                Ok(0) => {}
+                Ok(count) => eprintln!("[bots] migrated {count} agent(s) to bots"),
+                Err(error) => eprintln!("[bots] agent→bot migration failed: {error}"),
             }
             if let Err(error) = prompts::import_legacy_prompts_once(&db) {
                 // Same non-fatal rule: the `!` picker simply starts empty.
@@ -175,6 +223,9 @@ pub fn run() {
                 opencode_server: std::sync::Arc::new(
                     engine::opencode_server::OpencodeServerState::default(),
                 ),
+                omp_daemon: std::sync::Arc::new(
+                    engine::omp_daemon::OmpDaemonState::default(),
+                ),
                 worktree_creations: git_worktree::CreationRegistry::default(),
             };
             // Clone what the initial scan needs before state moves into manage.
@@ -186,14 +237,20 @@ pub fn run() {
             // otherwise every provider mutation panics with "state() called
             // before manage()".
             app.manage(config::ConfigStore::default());
+            // 设置 → MCP 服务: managed before the window exists, which reads its
+            // status on the settings page; comes back on when left on.
+            app.manage(mcp_server::McpServerState::default());
+            mcp_server::spawn_autostart(app.handle());
             // Virtual cursor overlay + its loopback control channel: the
-            // --computer-use-mcp child posts action targets here so the
+            // ccgui-computer-use helper posts action targets here so the
             // blue pointer can follow the agent.
             if let Err(error) = cu_overlay::init(app.handle()) {
                 eprintln!("[cu-overlay] init failed (overlay disabled): {error}");
             }
+            // One Baidu Tongji page view per launch, built and sent by the
+            // backend; no remote script ever runs in a webview.
+            baidu_tongji::spawn_startup_pageview(app.handle());
             app.manage(metrics::MetricsState::load().map_err(std::io::Error::other)?);
-            app.manage(baidu_tongji::BaiduTongjiState::load());
             // Keep the pairing key from lingering: while the switch is on, a
             // fresh code is minted every ten minutes and broadcast.
             {
@@ -207,30 +264,36 @@ pub fn run() {
                 });
             }
             // Initial history scan, non-blocking.
+            app.manage(history::codex_titles::watch(scan_db.clone(), scan_sink.clone()));
             history::scanner::spawn_scan(scan_db, scan_sink);
-            // 内置「插件开发」skill：同步进已存在引擎的 skills 根（幂等，失败
-            // 只记日志）——skill 只有落在 CLI 自己的根里才会被引擎加载，
-            // 见 creator_skill.rs 模块注释。
-            creator_skill::install_at_startup(app.handle());
-            // DSH host autostart: adopt-or-spawn in the background when
-            // enabled; failures are logged, never fatal to startup.
+            // DSH host autostart: adopt-or-spawn in the background only when
+            // the switch is on, the engine is enabled and `dsh` is installed
+            // (dsh_host::autostart_allowed) — otherwise port 3080 is not even
+            // probed. Failures are logged, never fatal to startup.
             {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let settings = settings::read_settings().unwrap_or_default();
-                    if settings.dsh_auto_start == Some(false) {
+                    if !dsh_host::autostart_allowed(&settings) {
                         return;
                     }
                     let state = handle.state::<AppState>();
-                    if let Err(error) = dsh_host::ensure_host(&state.dsh_host, &settings).await {
-                        eprintln!("[dsh] autostart failed: {error}");
+                    match dsh_host::ensure_host(&state.dsh_host, &settings).await {
+                        Ok(()) => {
+                            engine::models::invalidate_local_catalog("dsh");
+                            let _ = handle.emit(dsh_host::HOST_CHANGED_EVENT, true);
+                        }
+                        Err(error) => {
+                            eprintln!("[dsh] autostart failed: {error}");
+                        }
                     }
                 });
             }
-            // Relay autostart: the outbound tunnel is what keeps the machine
-            // reachable with nobody at the desk, so it comes back on launch
-            // when the switch was left on. Failures are logged, never fatal;
-            // the running task retries the dial by itself from there.
+            // Relay 无人值守 autostart: the tunnel comes back on launch only
+            // when the user asked for it — the relay switch itself is
+            // session-only, so a plain relaunch starts with it off. Failures
+            // are logged, never fatal; the running task retries the dial by
+            // itself from there.
             {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
@@ -239,7 +302,20 @@ pub fn run() {
                         return;
                     };
                     if let Err(error) = relay::web_relay_start(handle, url, key).await {
-                        eprintln!("[relay] autostart failed: {error}");
+                        eprintln!("[relay] unattended autostart failed: {error}");
+                    }
+                });
+            }
+            // Web access autostart (设置 → 远程访问 → 内网访问: 随应用自动开启)
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let settings = settings::read_settings().unwrap_or_default();
+                    if settings.web_access_auto_start == Some(true) {
+                        match web::web_access_start(handle).await {
+                            Ok(info) => println!("[web] autostart: {}", info.url),
+                            Err(error) => eprintln!("[web] autostart failed: {error}"),
+                        }
                     }
                 });
             }
@@ -264,6 +340,9 @@ pub fn run() {
             let settings = settings::read_settings().unwrap_or_default();
             let internal_titlebar = settings.titlebar != "native"
                 && (!cfg!(target_os = "windows") || settings.titlebar != "mac");
+            // 窗口大小/位置/最大化/全屏跨启动记忆（issue #1381）。窗口以隐藏
+            // 状态建出来，几何与状态先应用再 show，避免先闪默认尺寸。
+            let (window_restore, saved_window) = window_state::restore_plan(app.handle());
             let mut window_builder = tauri::WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -272,7 +351,10 @@ pub fn run() {
             .title("CC GUI")
             .inner_size(1400.0, 900.0)
             .min_inner_size(900.0, 600.0)
-            .decorations(!internal_titlebar);
+            .decorations(!internal_titlebar)
+            // 隐藏建窗，摆好几何再 show：最大化必须发生在几何之后，否则系统
+            // 记录的「还原矩形」是建窗默认值，取消最大化会跳回错误尺寸。
+            .visible(false);
             #[cfg(target_os = "macos")]
             {
                 // 原 tauri.conf.json: titleBarStyle "Overlay" + hiddenTitle true。
@@ -291,9 +373,21 @@ pub fn run() {
                     window_builder = window_builder.shadow(true);
                 }
             }
-            window_builder
+            let main_window = window_builder
                 .build()
                 .expect("failed to create main window");
+            if let Err(error) =
+                window_state::apply_and_track(&main_window, &window_restore, saved_window)
+            {
+                eprintln!("[window] restore failed, showing default window: {error}");
+                let _ = main_window.show();
+            }
+            // Replace the automatic macOS menu with the same one minus its
+            // Close Window (⌘W) item; the frontend shortcut runtime owns that
+            // key and closes the tab in view (see app_menu.rs).
+            if let Err(error) = app_menu::install(app.handle()) {
+                eprintln!("[menu] install failed: {error}");
+            }
             // Cmd+Q / AppleScript `quit` bypass both the window X's
             // CloseRequested and Tauri's ExitRequested on macOS; without
             // this hook one stray quit kills every live engine run with no
@@ -319,6 +413,7 @@ pub fn run() {
                     state.processes.kill_all();
                     state.dsh_host.kill_spawned();
                     state.opencode_server.kill_spawned();
+                    state.omp_daemon.kill_spawned();
                     plugin_caps::kill_all_tracked_children();
                     tauri::async_runtime::block_on(terminal::kill_all(&state.terminals));
                     computer_use::disarm_esc(&window.app_handle());
@@ -328,6 +423,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             devtools::open_devtools,
+            app_info::host_app_version,
             // 窗口
             settings::restart_app,
             // config
@@ -359,6 +455,12 @@ pub fn run() {
             // settings
             settings::get_app_settings,
             settings::update_app_settings,
+            settings::set_workspace_default_engine,
+            workspace_extensions::prepare_pi_workspace_trust,
+            workspace_extensions::get_pi_workspace_trust,
+            workspace_extensions::set_pi_workspace_trust,
+            workspace_extensions::get_omp_workspace_extensions,
+            workspace_extensions::set_omp_workspace_extensions,
             settings::set_window_theme,
             // uploaded font files (设置 → 外观 字体行)
             fonts::read_font_file,
@@ -384,17 +486,56 @@ pub fn run() {
             plugins::plugin_storage_get,
             plugins::plugin_storage_set,
             plugins::plugin_storage_delete,
+            plugins::storage::plugin_document_storage_get_location,
+            plugins::storage::plugin_document_storage_select_location,
+            plugins::storage::plugin_document_storage_read_text,
+            plugins::storage::plugin_document_storage_write_text_atomic,
+            plugins::storage::plugin_document_storage_remove,
+            plugins::storage::plugin_document_storage_list,
+            plugins::assets::plugin_asset_grant_directory,
+            plugins::assets::plugin_asset_grant_file,
+            plugins::assets::plugin_asset_list_directories,
+            plugins::assets::plugin_asset_revoke_directory,
+            plugins::assets::plugin_reveal_path,
+            db::workspace_metadata,
+            history::reader::record_accepted_internal_frame,
+            history::reader::record_accepted_internal_frames,
+            // narrow host capabilities exposed through PluginContext
+            plugin_host::plugin_window_state,
+            plugin_host::plugin_window_set_normal_bounds,
+            plugin_host::plugin_window_sample_wechat,
+            plugin_host::plugin_list_engines,
+            plugin_host::plugin_list_engine_models,
+            plugin_host::plugin_model_catalog,
+            // Usage statistics & subscription limits (plugin usage.read / limits.read)
+            plugin_usage::plugin_usage_query,
+            plugin_usage::plugin_usage_sources,
+            plugin_usage::plugin_usage_refresh,
+            plugin_usage::plugin_usage_rescan,
+            plugin_usage::plugin_usage_prices,
+            plugin_usage::plugin_usage_update_prices,
+            plugin_usage::plugin_limits_get,
+            usage_limits::consent::cli_credential_consent_get,
+            usage_limits::consent::cli_credential_consent_set,
+            usage_limits::consent::cli_credential_sources,
             // plugin marketplace (Phase 3, plan §6)
             plugins::market::plugin_fetch_index,
+            plugins::market::plugin_fetch_featured,
             plugins::market::plugin_fetch_market_readme,
             plugins::market::plugin_install_from_marketplace,
             plugins::market::plugin_check_updates,
             // engine
             engine::send_message,
             engine::interrupt_session,
+            engine::prewarm_omp_session,
+            engine::close_omp_session,
+            engine::run_activity,
+            engine::close_idle_codebuddy,
+            engine::live_runs,
             engine::answer_question,
             engine::respond_plan_review,
             engine::list_plan_reviews,
+            engine::list_pending_plan_reviews,
             engine::list_engines,
             engine::models::list_engine_models,
             engine::pi_family_auth::pi_family_auth_list,
@@ -404,6 +545,11 @@ pub fn run() {
             engine::pi_family_auth::pi_family_models_config_write,
             engine::images::save_pasted_image,
             engine::images::import_attachments,
+            // clipboard file lists (paste of Finder/Explorer copies, and the
+            // file tree's Copy/Paste round trip)
+            clipboard::clipboard_file_snapshot,
+            clipboard::clipboard_change_count,
+            clipboard::clipboard_set_file_paths,
             // computer use
             computer_use::computer_use_permission_status,
             computer_use::computer_use_open_permission_settings,
@@ -412,7 +558,13 @@ pub fn run() {
             // web bridge intentionally does not dispatch these.
             mcp::mcp_inventory,
             mcp::mcp_set_enabled,
+            mcp::mcp_set_launch_mode,
+            mcp::mcp_get_raw_entry,
+            mcp::mcp_create_entry,
+            mcp::mcp_update_entry,
+            mcp::mcp_delete_entry,
             mcp::probe::mcp_probe,
+            mcp::probe::mcp_probe_plan,
             // skills hub (设置 → 能力扩展 → Skills)
             skills_hub::skills_hub_query,
             skills_hub::skills_hub_mutate,
@@ -421,16 +573,19 @@ pub fn run() {
             history::reader::list_archived_sessions,
             history::reader::archive_session,
             history::reader::restore_session,
-            usage::usage_record,
-            usage::usage_summary,
-            usage::usage_clear,
             history::reader::load_session_page,
+            history::reader::load_session_image,
             history::reader::load_remote_session_page,
+            history::edit::read_session_file,
+            history::edit::write_session_file,
+            history::edit::open_session_file_in_default_editor,
             history::search::search_messages,
             history::reader::delete_session,
             history::reader::delete_remote_session,
             history::reader::pin_session,
             history::reader::rename_session,
+            // 会话分叉：解析分叉点、分配新 id，并**当场**写出继承过来的前缀转录本、登记 `sessions` 行（点击即落盘，不分两次做）
+            engine::fork::fork_session,
             history::reader::remember_session_model,
             history::reader::remember_session_effort,
             history::reader::remember_session_provider,
@@ -438,17 +593,21 @@ pub fn run() {
             history::reader::list_workspaces,
             history::reader::add_workspace,
             history::reader::reorder_workspaces,
+            history::reader::set_workspace_pinned,
             history::reader::remove_workspace,
             history::reader::set_workspace_group,
             // files
             files::list_dir,
             files::read_file,
+            // HTML preview roots (desktop only; same boundary as read_file)
+            preview_protocol::preview_open,
             files::write_file,
             files::create_dir,
             files::rename_item,
             files::trash_item,
             files::duplicate_item,
             files::paste_item,
+            files::paste_clipboard_items,
             files::create_file,
             files::search_text,
             files::list_file_index,
@@ -458,10 +617,20 @@ pub fn run() {
             // 创建插件 entry; idempotent per-engine install)
             creator_skill::creator_skill_install,
             // agents & prompts (composer `#`/`!` pickers)
-            agents::agent_list,
-            agents::agent_add,
-            agents::agent_update,
-            agents::agent_delete,
+            bots::bot_list,
+            bots::bot_create,
+            bots::bot_update,
+            bots::bot_delete,
+            bots::bot_duplicate,
+            // 记忆（设置 → 智能体 → 记忆页签）
+            memory::commands::memory_list,
+            memory::commands::memory_add,
+            memory::commands::memory_update,
+            memory::commands::memory_remove,
+            memory::commands::memory_clear,
+            memory::commands::memory_pending_approve,
+            memory::commands::memory_pending_reject,
+            memory::commands::memory_review,
             // built-in agent catalog (agency-agents pack)
             agent_catalog::list_built_in_agents,
             agent_catalog::set_built_in_agent_enabled,
@@ -482,9 +651,11 @@ pub fn run() {
             // git
             git::git_status,
             git::git_repository_summaries,
+            git::git_workspace_owners,
             git::git_file_colors,
             git::git_tree_status,
             git::git_diff,
+            git::git_diff_images,
             git::git_stage,
             git::git_unstage,
             git::git_discard,
@@ -494,9 +665,11 @@ pub fn run() {
             git::git_branches,
             git::git_checkout,
             git::git_create_branch,
+            git::git_init,
             git_worktree::git_worktree_list,
             git_worktree::git_worktree_create,
             git_worktree::git_worktree_create_cancel,
+            git_worktree::removal::git_worktree_removal_status,
             git_worktree::git_worktree_remove,
             git_worktree::git_branch_merged,
             git_worktree::git_resolve_pr,
@@ -504,8 +677,12 @@ pub fn run() {
             open_app::open_workspace_in,
             open_app::open_custom_program,
             open_app::get_program_icon,
+            baidu_tongji::analytics_enabled_get,
+            baidu_tongji::analytics_enabled_set,
             open_app::reveal_in_file_manager,
+            open_app::browser::open_in_browser,
             // terminal
+            terminal::terminal_host_info,
             terminal::terminal_open,
             terminal::terminal_write,
             terminal::terminal_resize,
@@ -525,10 +702,14 @@ pub fn run() {
             plugin_caps::plugin_agent_interrupt,
             mission::mission_agent_start,
             mission::mission_agent_interrupt,
+            translate::translate_text_start,
+            translate::translate_text_interrupt,
             // web access
             web::web_access_start,
             web::web_access_stop,
             web::web_access_status,
+            web::web_access_available_ips,
+            web::web_access_rotate_token,
             // Device rows: the bridge already dispatched these for phones,
             // but the desktop page invokes them over IPC too — without this
             // registration its list silently stayed empty.
@@ -540,8 +721,15 @@ pub fn run() {
             // every other device out.
             web::rotate_web_pair_key,
             web::remote_control_active,
+            // MCP server: desktop only, never in web/dispatch.rs.
+            mcp_server::mcp_server_status,
+            mcp_server::mcp_server_set_enabled,
+            mcp_server::mcp_server_rotate_token,
+            mcp_server::mcp_server_reply,
+            mcp_server::mcp_server_set_plugin_tools,
             relay::web_relay_start,
             relay::web_relay_stop,
+            relay::web_relay_unattended_set,
             relay::web_relay_status,
             relay::relay_deploy_pack,
             relay::relay_deploy,
@@ -553,15 +741,21 @@ pub fn run() {
             cli_lifecycle::cli_update_plan,
             cli_lifecycle::cli_update,
             // baidu tongji (Linux-native transport; rejected elsewhere)
-            baidu_tongji::load_baidu_tongji_script,
-            baidu_tongji::send_baidu_tongji_beacon,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                // macOS 空闲时的 ⌘Q / 程序坞退出不经过窗口的 CloseRequested /
+                // Destroyed（见 quit_guard.rs），只走到这里：兜底落盘最后一次窗口
+                // 变化。其余平台窗口关闭时已 flush，这里重复写同一份快照，无害。
+                window_state::flush();
+                slash_commands::snapshot::flush();
                 if let Some(metrics) = app.try_state::<metrics::MetricsState>() {
                     metrics.stop();
+                }
+                if let Some(watcher) = app.try_state::<history::codex_titles::TitleWatcher>() {
+                    watcher.stop();
                 }
             }
         });

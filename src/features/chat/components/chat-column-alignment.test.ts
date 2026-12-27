@@ -3,8 +3,8 @@ import { describe, expect, it } from "vitest";
 const source = (name: string) => readFileSync(new URL(name, import.meta.url), "utf8");
 describe("chat column alignment", () => {
   it("uses the composer maximum width for the virtual message surface", () => {
-    expect(source("./MessageTimeline.tsx")).toContain("chat-glass-surface mx-auto w-full max-w-3xl rounded-2xl");
-    expect(source("./ConversationFooter.tsx")).toContain('className="mx-auto max-w-3xl"');
+    expect(source("./MessageTimeline.tsx")).toContain('cx("chat-glass-surface rounded-2xl", centerColumnClass(wideLayout))');
+    expect(source("./ConversationFooter.tsx")).toMatch(/<Composer\s+className=\{centerColumnClass\(wide\)\}/);
   });
   it("balances navigation and scrollbar space rather than shifting the center", () => {
     expect(source("./MessageAnchorRail.tsx")).toContain('MESSAGE_ANCHOR_RAIL_BAND_CLASS = "px-[72px]"');
@@ -17,6 +17,8 @@ describe("chat column alignment", () => {
   it("retains the drop hint alongside the fork's queue typography", () => {
     const footer = source("./ConversationFooter.tsx");
     expect(footer).toContain('t("chat.dropFilesHint")');
-    expect(footer).toMatch(/<MessageQueue[^>]+className="conversation-footer-text mx-auto w-full max-w-3xl text-text-primary"/);
+    expect(footer).toContain("conversation-footer-text ${centerColumnClass(wide)} text-text-primary");
+    expect(footer).toMatch(/<MessageQueue[^>]+className=\{footerTextClass\(wideLayout\)\}/);
+    expect(footer.match(/className=\{footerTextClass\(wide\)\}/g)).toHaveLength(3);
   });
 });

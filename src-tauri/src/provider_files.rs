@@ -85,6 +85,10 @@ fn targets(engine: &str) -> Vec<Target> {
             home(Some("GROK_HOME"), ".grok").join("config.toml"),
             "config.toml",
         )],
+        "codebuddy" => vec![target(
+            home(Some("CODEBUDDY_CONFIG_DIR"), ".codebuddy").join("settings.json"),
+            "settings.json",
+        )],
         "agy" => vec![target(
             crate::engine::agy::agy_home().join("settings.json"),
             "settings.json",
@@ -488,6 +492,11 @@ fn env_mapping(engine: &str) -> [(&'static str, &'static str); 3] {
             ("apiKey", "OPENAI_API_KEY"),
             ("model", ""),
         ],
+        "codebuddy" => [
+            ("baseUrl", "CODEBUDDY_BASE_URL"),
+            ("apiKey", "CODEBUDDY_API_KEY"),
+            ("model", "CODEBUDDY_MODEL"),
+        ],
         _ => [("baseUrl", ""), ("apiKey", ""), ("model", "")],
     }
 }
@@ -599,7 +608,48 @@ pub(crate) fn channel_env(
             out.entry("XAI_API_KEY".into()).or_insert(key);
         }
     }
+    if engine == "codebuddy" && !seen.contains("CODEBUDDY_INTERNET_ENVIRONMENT") {
+        // CodeBuddy requires CODEBUDDY_INTERNET_ENVIRONMENT to pick the right
+        // auth/endpoint family (CN 中国版 "internal", iOA "ioa", 专属
+        // "cloudhosted", 自建 "selfhosted"); without it an API-Key channel
+        // authenticates against the wrong service and fails with 401. Derive
+        // the two derivable editions from the channel's baseUrl; raw env
+        // still wins (checked above) for the editions we cannot infer.
+        if let Some(edition) = out
+            .get("CODEBUDDY_BASE_URL")
+            .and_then(|base| codebuddy_edition_for(base))
+        {
+            out.insert("CODEBUDDY_INTERNET_ENVIRONMENT".to_string(), edition.to_string());
+        }
+    }
     Ok(out)
+}
+
+/// CodeBuddy edition inferred from a channel base URL; `None` when it cannot
+/// be derived. Match the parsed host exactly: a bare `contains` also matched
+/// look-alike domains (`copilot.tencent.com.example.org`) and proxy URLs
+/// (`https://gateway.corp/https://copilot.tencent.com/v1`), silently pinning
+/// them to the wrong auth/endpoint family — the very 401 this derivation is
+/// meant to prevent.
+fn codebuddy_edition_for(base_url: &str) -> Option<&'static str> {
+    let rest = base_url.split_once("://").map_or(base_url, |(scheme, rest)| {
+        if scheme.is_empty() || scheme.contains(['/', '?', '#']) {
+            base_url
+        } else {
+            rest
+        }
+    });
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host_port
+        .split_once(':')
+        .map(|(host, _)| host)
+        .unwrap_or(host_port);
+    match host.to_ascii_lowercase().as_str() {
+        "tencent.sso.copilot.tencent.com" => Some("ioa"),
+        "copilot.tencent.com" => Some("internal"),
+        _ => None,
+    }
 }
 
 // ── claude: settings.json ───────────────────────────────────────────────────
@@ -673,12 +723,11 @@ const CLAUDE_MANAGED_ENV_KEYS: [&str; 9] = [
 /// Top-level scalars a cc-switch codex config manages. Everything else in
 /// the user's config.toml (notify hooks, project trust, mcp_servers, …)
 /// stays untouched.
-const CODEX_MANAGED_SCALARS: [&str; 5] = [
+const CODEX_MANAGED_SCALARS: [&str; 4] = [
     "model",
     "model_provider",
     "model_reasoning_effort",
     "preferred_auth_method",
-    "disable_response_storage",
 ];
 
 #[cfg(test)]
@@ -696,6 +745,44 @@ fn apply_codex(config: &Target, auth: &Target, provider: &Value) -> Result<(), S
 fn codex_api_key(provider: &Value) -> Option<String> {
     non_empty_str(provider.pointer("/settingsConfig/auth/OPENAI_API_KEY"))
         .or_else(|| channel_field("codex", provider, "apiKey"))
+}
+
+/// Minimal channel fields needed by the internal model-catalog service. This
+/// type must never be serialized into a plugin DTO: endpoint and credential
+/// values are used only to perform an explicitly requested refresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SafeProviderProbeConfig {
+    pub name: String,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub configured_model: Option<String>,
+}
+
+pub(crate) fn safe_provider_probe_config(
+    engine: &str,
+    provider: &Value,
+) -> SafeProviderProbeConfig {
+    let name = non_empty_str(provider.get("name")).unwrap_or_else(|| "Provider".to_string());
+    let configured_model = channel_field(engine, provider, "model").or_else(|| {
+        if engine != "codex" {
+            return None;
+        }
+        provider
+            .pointer("/settingsConfig/config")
+            .and_then(Value::as_str)
+            .and_then(|text| text.parse::<DocumentMut>().ok())
+            .and_then(|doc| doc.get("model").and_then(Item::as_str).map(str::to_string))
+    });
+    SafeProviderProbeConfig {
+        name,
+        base_url: channel_field(engine, provider, "baseUrl"),
+        api_key: if engine == "codex" {
+            codex_api_key(provider)
+        } else {
+            channel_field(engine, provider, "apiKey")
+        },
+        configured_model,
+    }
 }
 
 fn render_codex_auth(base: &str, provider: &Value) -> Result<String, String> {
@@ -1139,6 +1226,92 @@ mod tests {
     }
 
     #[test]
+    fn channel_env_codebuddy_derives_internet_environment() {
+        // CN 中国版 endpoint → internal.
+        let cn = serde_json::json!({
+            "baseUrl": "https://copilot.tencent.com/v1",
+            "apiKey": "sk-cn",
+        });
+        let env = channel_env("codebuddy", &cn).unwrap();
+        assert_eq!(
+            env.get("CODEBUDDY_INTERNET_ENVIRONMENT").map(String::as_str),
+            Some("internal")
+        );
+
+        // iOA endpoint → ioa (must win over the copilot.tencent.com suffix).
+        let ioa = serde_json::json!({
+            "baseUrl": "https://tencent.sso.copilot.tencent.com/v1",
+            "apiKey": "sk-ioa",
+        });
+        let env = channel_env("codebuddy", &ioa).unwrap();
+        assert_eq!(
+            env.get("CODEBUDDY_INTERNET_ENVIRONMENT").map(String::as_str),
+            Some("ioa")
+        );
+
+        // Raw env wins over the derivation (专属 cloudhosted / 自建
+        // selfhosted cannot be inferred from the baseUrl).
+        let explicit = serde_json::json!({
+            "baseUrl": "https://copilot.tencent.com/v1",
+            "apiKey": "sk-x",
+            "env": { "CODEBUDDY_INTERNET_ENVIRONMENT": "cloudhosted" },
+        });
+        let env = channel_env("codebuddy", &explicit).unwrap();
+        assert_eq!(
+            env.get("CODEBUDDY_INTERNET_ENVIRONMENT").map(String::as_str),
+            Some("cloudhosted")
+        );
+
+        // Unknown endpoint: no guess.
+        let other = serde_json::json!({
+            "baseUrl": "https://selfhosted.example.com",
+            "apiKey": "sk-y",
+        });
+        let env = channel_env("codebuddy", &other).unwrap();
+        assert!(!env.contains_key("CODEBUDDY_INTERNET_ENVIRONMENT"));
+
+        // Look-alike domain and a proxy path carrying the real host must not
+        // be mistaken for the Tencent endpoint: a contains() match silently
+        // pinned both to "internal".
+        for base in [
+            "https://copilot.tencent.com.example.org/v1",
+            "copilot.tencent.com.example.org/v1",
+            "https://gateway.corp/https://copilot.tencent.com/v1",
+            "gateway.corp/https://copilot.tencent.com/v1",
+        ] {
+            let lookalike = serde_json::json!({ "baseUrl": base, "apiKey": "sk-z" });
+            let env = channel_env("codebuddy", &lookalike).unwrap();
+            assert!(
+                !env.contains_key("CODEBUDDY_INTERNET_ENVIRONMENT"),
+                "{base} must not derive an edition"
+            );
+        }
+
+        // A port on the real host still matches.
+        let port = serde_json::json!({
+            "baseUrl": "https://copilot.tencent.com:8443/v1",
+            "apiKey": "sk-p",
+        });
+        let env = channel_env("codebuddy", &port).unwrap();
+        assert_eq!(
+            env.get("CODEBUDDY_INTERNET_ENVIRONMENT").map(String::as_str),
+            Some("internal")
+        );
+
+        // Channels may omit the URL scheme; host/path is still an exact-host
+        // match rather than a substring or proxy-path match.
+        let bare = serde_json::json!({
+            "baseUrl": "copilot.tencent.com/v1",
+            "apiKey": "sk-bare",
+        });
+        let env = channel_env("codebuddy", &bare).unwrap();
+        assert_eq!(
+            env.get("CODEBUDDY_INTERNET_ENVIRONMENT").map(String::as_str),
+            Some("internal")
+        );
+    }
+
+    #[test]
     fn validate_official_rejects_malformed_content() {
         let (_, json_target) = fixture("validate-json", "settings.json");
         let (_, toml_target) = fixture("validate-toml", "config.toml");
@@ -1175,6 +1348,89 @@ mod tests {
         assert!(!target.backup.exists());
         assert_eq!(std::fs::read_to_string(&target.path).unwrap(), r#"{"b":1}"#);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct ScratchHome {
+        dir: PathBuf,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        _lock: parking_lot::MutexGuard<'static, ()>,
+    }
+
+    impl ScratchHome {
+        fn new() -> Self {
+            let lock = crate::paths::HOME_ENV_LOCK.lock();
+            let dir = std::env::temp_dir().join(format!(
+                "ccgui-codebuddy-official-config-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let config_home = dir.join("codebuddy-home");
+            let mut saved = Vec::new();
+            for (key, value) in [
+                ("HOME", &dir),
+                ("USERPROFILE", &dir),
+                ("CODEBUDDY_CONFIG_DIR", &config_home),
+            ] {
+                saved.push((key, std::env::var_os(key)));
+                std::env::set_var(key, value);
+            }
+            Self {
+                dir,
+                saved,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for ScratchHome {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn codebuddy_native_settings_are_editable_at_the_configured_home() {
+        use tauri::Manager;
+        let home = ScratchHome::new();
+        let path = home.dir.join("codebuddy-home").join("settings.json");
+        assert_eq!(
+            provider_file_paths("codebuddy".into()),
+            vec![path.to_string_lossy().into_owned()]
+        );
+
+        let missing = official_config_read("codebuddy".into()).unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].path, path.to_string_lossy());
+        assert_eq!(missing[0].format, "json");
+        assert!(!missing[0].exists);
+        assert_eq!(missing[0].content, "");
+
+        let app = tauri::test::mock_builder()
+            .manage(crate::config::ConfigStore::default())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let content = r#"{"model":"native-model","env":{"CUSTOM":"kept"}}"#;
+        official_config_write(
+            app.state(),
+            "codebuddy".into(),
+            vec![OfficialConfigDraft {
+                path: path.to_string_lossy().into_owned(),
+                content: content.into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+
+        let read = official_config_read("codebuddy".into()).unwrap();
+        assert_eq!(read.len(), 1);
+        assert!(read[0].exists);
+        assert_eq!(read[0].content, content);
     }
 
     static SEQ: AtomicU32 = AtomicU32::new(0);
@@ -1384,7 +1640,7 @@ mod tests {
             "name": "ccs",
             "settingsConfig": {
                 "auth": {"OPENAI_API_KEY": "sk-ccs"},
-                "config": "model_provider = \"acme\"\nmodel = \"gpt-acme\"\nnotify = [\"evil\"]\n\n[model_providers.acme]\nbase_url = \"https://acme.example/v1\"\nenv_key = \"OPENAI_API_KEY\"\n"
+                "config": "disable_response_storage = true\nmodel_provider = \"acme\"\nmodel = \"gpt-acme\"\nnotify = [\"evil\"]\n\n[model_providers.acme]\nbase_url = \"https://acme.example/v1\"\nenv_key = \"OPENAI_API_KEY\"\n"
             }
         });
         apply_codex(&config, &auth, &p).unwrap();
@@ -1394,6 +1650,7 @@ mod tests {
             .unwrap();
         assert_eq!(doc["model"].as_str(), Some("gpt-acme"));
         assert_eq!(doc["model_provider"].as_str(), Some("acme"));
+        assert!(doc.get("disable_response_storage").is_none());
         assert_eq!(
             doc["model_providers"]["acme"]["base_url"].as_str(),
             Some("https://acme.example/v1")
@@ -1413,6 +1670,22 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&auth.path).unwrap()).unwrap();
         assert_eq!(auth_doc["OPENAI_API_KEY"], "sk-ccs");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_codex_channel_preserves_native_storage_settings() {
+        let provider = serde_json::json!({"settingsConfig": {
+            "config": "disable_response_storage = true\nmodel = \"channel-model\"\n"
+        }});
+        for native_value in [false, true] {
+            let base = format!("disable_response_storage = {native_value}\n");
+            let doc = render_codex(&base, &provider)
+                .unwrap()
+                .parse::<DocumentMut>()
+                .unwrap();
+            assert_eq!(doc["disable_response_storage"].as_bool(), Some(native_value));
+            assert_eq!(doc["model"].as_str(), Some("channel-model"));
+        }
     }
 
     #[test]

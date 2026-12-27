@@ -1,11 +1,15 @@
-//! 启停写入：只对在本机真实 CLI 上验证过语义的来源开放（grok / opencode）。
+//! 启停写入：只对在本机真实 CLI 上验证过语义的来源开放（grok / opencode / omp）。
 //!
 //! 三个不变量：写入前比对文件哈希（外部改动即拒绝）、只改目标条目那一个
 //! 字段、原子替换后回读文件作为返回状态。
 
 use super::read::{is_jsonc, read_dsh_profile, read_json_source, read_toml_source, string_array};
-use super::{candidate_paths, first_existing, source_spec, Source, Toggle, SOURCES};
+use super::{
+    candidate_paths, first_existing, omp_server_lists, source_spec, Source, Toggle,
+    REASON_OMP_SERVER_LIST, SOURCES,
+};
 use crate::mcp::config::{file_hash, read_text};
+use crate::mcp::write_target::{opencode_file, project_toggle_file};
 use crate::mcp::{parse_json, McpConfigEntry, McpError, WRITE_LOCK};
 use serde_json::Value;
 use std::path::Path;
@@ -31,13 +35,36 @@ pub(crate) fn write_enabled(
         .iter()
         .find(|source| source.id == source_id)
         .ok_or_else(|| McpError::invalid("unknown MCP source"))?;
-    let path = first_existing(candidate_paths(source_id, workspace)).ok_or_else(|| {
-        McpError::not_found("配置文件不存在，未做修改".to_string())
-    })?;
     let _guard = WRITE_LOCK.lock();
+    let path = if source.engine == "opencode" {
+        opencode_file(source_id, workspace).map_err(|reason| McpError::new("readonly", reason))?
+    } else if source_id == "omp_project" {
+        let workspace = workspace.ok_or_else(|| McpError::invalid("Workspace required"))?;
+        project_toggle_file(source_id, Path::new(workspace))?
+    } else {
+        first_existing(candidate_paths(source_id, workspace))
+            .ok_or_else(|| McpError::not_found("配置文件不存在，未做修改"))?
+    };
+    // 与清单同一规则（apply_omp_server_lists）：名单里的名字只改 `enabled` 改不动。
+    if source.engine == "omp" {
+        if let Some(user_path) = first_existing(candidate_paths("omp_user", workspace)) {
+            let (disabled, enabled_list) = omp_server_lists(&user_path);
+            if disabled.iter().chain(&enabled_list).any(|listed| listed == name) {
+                return Err(McpError::new(
+                    "readonly",
+                    format!(
+                        "{REASON_OMP_SERVER_LIST}: \"{name}\" is on OMP's disabledServers/enabledServers list; use /mcp enable or /mcp disable in OMP"
+                    ),
+                ));
+            }
+        }
+    }
     match source_id {
         "grok_user" => set_grok_user_enabled(&path, name, enabled, expected_version)?,
         "opencode_user" | "opencode_project" => {
+            set_opencode_enabled(source, &path, name, enabled, expected_version, workspace)?;
+        }
+        "omp_user" | "omp_project" => {
             set_json_enabled(source, &path, name, enabled, expected_version)?
         }
         _ => {
@@ -62,7 +89,7 @@ fn reread_entry(source: &Source, path: &Path, name: &str) -> Result<McpConfigEnt
         .ok_or_else(|| McpError::not_found(format!("写入后未找到 MCP 服务「{name}」")))
 }
 
-pub(super) fn verify_version(raw: &str, expected_version: &str) -> Result<(), McpError> {
+pub(crate) fn verify_version(raw: &str, expected_version: &str) -> Result<(), McpError> {
     let current = file_hash(raw.as_bytes());
     if !expected_version.is_empty() && current != expected_version {
         return Err(McpError::conflict("配置文件已被外部修改，请刷新后重试"));
@@ -78,15 +105,55 @@ pub(super) fn set_json_enabled(
     enabled: bool,
     expected_version: &str,
 ) -> Result<(), McpError> {
+    let raw = read_text(path)?;
+    let text = json_with_enabled(source, path, &raw, name, enabled, expected_version)?;
+    let write = if source.scope == "project" {
+        crate::settings::atomic_replace
+    } else {
+        crate::settings::atomic_write
+    };
+    write(path, &text).map_err(McpError::internal)
+}
+
+fn set_opencode_enabled(
+    source: &Source,
+    path: &Path,
+    name: &str,
+    enabled: bool,
+    expected_version: &str,
+    workspace: Option<&str>,
+) -> Result<(), McpError> {
+    let raw = read_text(path)?;
+    let text = json_with_enabled(source, path, &raw, name, enabled, expected_version)?;
+    let current = opencode_file(source.id, workspace)
+        .map_err(|reason| McpError::new("readonly", reason))?;
+    if current != path || read_text(path)? != raw {
+        return Err(McpError::conflict("配置文件已被外部修改，请刷新后重试"));
+    }
+    let write = if source.scope == "project" {
+        crate::settings::atomic_replace
+    } else {
+        crate::settings::atomic_write
+    };
+    write(path, &text).map_err(McpError::internal)
+}
+
+fn json_with_enabled(
+    source: &Source,
+    path: &Path,
+    raw: &str,
+    name: &str,
+    enabled: bool,
+    expected_version: &str,
+) -> Result<String, McpError> {
     if is_jsonc(path) {
         return Err(McpError::new(
             "readonly",
             "JSONC 文件带注释，写入会丢注释，未做修改",
         ));
     }
-    let raw = read_text(path)?;
-    verify_version(&raw, expected_version)?;
-    let mut root = parse_json(&raw, &path.to_string_lossy())?;
+    verify_version(raw, expected_version)?;
+    let mut root = parse_json(raw, &path.to_string_lossy())?;
     let servers = root
         .get_mut(source.servers_key)
         .and_then(Value::as_object_mut)
@@ -107,7 +174,7 @@ pub(super) fn set_json_enabled(
     let mut text = serde_json::to_string_pretty(&root)
         .map_err(|error| McpError::internal(error.to_string()))?;
     text.push('\n');
-    crate::settings::atomic_write(path, &text).map_err(McpError::internal)
+    Ok(text)
 }
 
 /// Grok 用户级：`[mcp_servers.<name>] enabled` + `disabled_mcp_servers` 列表
@@ -134,19 +201,31 @@ fn set_grok_user_enabled(
             .ok_or_else(|| McpError::not_found(format!("配置文件中不存在 MCP 服务「{name}」")))?;
         server.insert("enabled", toml_value(enabled));
     }
-    let mut disabled = string_array(&document, "disabled_mcp_servers")?;
-    disabled.retain(|item| item != name);
-    if !enabled {
-        disabled.push(name.to_string());
-    }
-    if disabled.is_empty() {
-        document.remove("disabled_mcp_servers");
-    } else {
-        let mut array = Array::new();
-        for item in disabled {
-            array.push(item);
-        }
-        document.insert("disabled_mcp_servers", toml_value(array));
-    }
+    set_grok_disabled(&mut document, name, !enabled)?;
     crate::settings::atomic_write(path, &document.to_string()).map_err(McpError::internal)
+}
+
+fn set_grok_disabled(document: &mut DocumentMut, name: &str, disable: bool) -> Result<(), McpError> {
+    let disabled = string_array(document, "disabled_mcp_servers")?;
+    let key = "disabled_mcp_servers";
+    if disabled.iter().any(|item| item == name) == disable {
+        return Ok(());
+    }
+    if disable {
+        let array = document.as_table_mut().entry(key).or_insert_with(|| toml_value(Array::new()));
+        array.as_array_mut().ok_or_else(|| McpError::format("Invalid disabled_mcp_servers array"))?.push(name);
+    } else {
+        let array = document.get_mut(key).and_then(|item| item.as_array_mut())
+            .ok_or_else(|| McpError::format("Invalid disabled_mcp_servers array"))?;
+        let matching: Vec<_> = array.iter().enumerate().filter_map(|(index, item)| {
+            (item.as_str() == Some(name)).then_some(index)
+        }).collect();
+        for index in matching.into_iter().rev() {
+            array.remove(index);
+        }
+        if array.is_empty() {
+            document.remove(key);
+        }
+    }
+    Ok(())
 }

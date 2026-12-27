@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Composer,
@@ -18,10 +18,19 @@ import { QuestionDock, usePendingQuestion } from "./QuestionDock";
 import { PlanReviewDock, usePendingPlanReview } from "./PlanReviewDock";
 import { ErrorBanner } from "./ErrorBanner";
 import { sessionKey } from "../store";
+import { centerColumnClass } from "../chat-column";
 import { ComposerSlotExtras } from "@/features/plugins/boundary/composer-slot-extras";
 import { COMPOSER_DRAFT_TOPIC, pluginBus } from "@/features/plugins/runtime/events";
 import { USAGE_PART_LABEL_KEYS, usageBreakdown } from "./usage-breakdown";
 import { useComposerFileDrop } from "./use-composer-file-drop";
+import {
+  hasPendingUserInput,
+  setAutoCompactEnabled,
+  setAutoCompactThreshold,
+  shouldAutoCompact,
+  shouldResumeAfterAutoCompact,
+  useAutoCompactSettings,
+} from "../auto-compact-context";
 
 /** Path → trailing name (folder or file) for status-bar and chip labels.
  *  Both separators: workspace/attachment paths are native — backslashes on
@@ -89,6 +98,10 @@ function AttachmentChip({
   );
 }
 
+function footerTextClass(wide: boolean) {
+  return `conversation-footer-text ${centerColumnClass(wide)} text-text-primary`;
+}
+
 /** Attachment chip row above the composer; hidden with no attachments. */
 function AttachmentChips({
   images,
@@ -101,9 +114,10 @@ function AttachmentChips({
   onRemoveImage: (path: string) => void;
   onZoomImage: (zoom: NonNullable<ZoomImage>) => void;
 }) {
+  const wide = useChatStore((s) => s.wideLayout);
   if (images.length === 0) return null;
   return (
-    <div className="conversation-footer-text mx-auto w-full max-w-3xl text-text-primary">
+    <div className={footerTextClass(wide)}>
       <div className="flex flex-wrap gap-1.5">
         {images.map((path) => (
           <AttachmentChip
@@ -121,8 +135,9 @@ function AttachmentChips({
 
 /** Active session's run status; renders idle placeholders with no session. */
 function ActiveRunStatus({ active }: { active: ActiveSession | null }) {
+  const wide = useChatStore((s) => s.wideLayout);
   return (
-    <div className="conversation-footer-text mx-auto w-full max-w-3xl text-text-primary">
+    <div className={footerTextClass(wide)}>
       <RunStatusStrip
         sessionKey={active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : ""}
         engine={active?.engine ?? ""}
@@ -149,6 +164,7 @@ function FooterComposer({
   permissionMenu,
   supportsImages,
   onPasteImages,
+  onPastePaths,
 }: {
   active: ActiveSession | null;
   draft: string;
@@ -165,10 +181,24 @@ function FooterComposer({
   permissionMenu: ReactNode;
   supportsImages: boolean;
   onPasteImages: (files: File[]) => void;
+  onPastePaths?: (paths: string[]) => void;
 }) {
+  const wide = useChatStore((s) => s.wideLayout);
+  const { t } = useTranslation();
+  // 「前置条件未满足」的原因：发送键用它做 tooltip，输入框用它顶掉那句会
+  // 骗人的「Enter 发送」——那种状态下 Enter 会被 onKeyDown 的守卫直接丢弃。
+  // 别复用 chat.noEngineEnabled：那句带「点击前往设置」，是给旁边那颗真会跳
+  // 设置页的按钮用的；这里点击被守卫拦住，用它就成了空头承诺。
+  const blockedReason = !active
+    ? t("chat.sendBlockedNoSession")
+    : noEnabledEngines
+      ? t("chat.sendBlockedNoEngine")
+      : undefined;
+  // 占位提示用输入框口吻的那句「再在这里输入」；其余情形沿用发送键的原因。
+  const blockedPlaceholder = !active ? t("chat.inputBlockedNoSession") : blockedReason;
   return (
     <Composer
-      className="mx-auto max-w-3xl"
+      className={centerColumnClass(wide)}
       value={draft}
       onValueChange={onDraftChange}
       onSubmit={onSubmit}
@@ -176,12 +206,16 @@ function FooterComposer({
       onStop={onStop}
       streaming={streaming}
       disabled={!active || noEnabledEngines || (!draft.trim() && images.length === 0)}
+      disabledReason={blockedReason}
+      placeholder={blockedPlaceholder}
       inputRef={composerInputRef}
       addMenu={<>{addMenu}<ComposerSlotExtras slot="addMenu" /></>}
       cliMenu={<>{cliMenu}<ComposerSlotExtras slot="cliMenu" /></>}
       permissionMenu={<>{permissionMenu}<ComposerSlotExtras slot="permissionMenu" /></>}
       onPasteImages={supportsImages ? onPasteImages : undefined}
+      onPastePaths={onPastePaths}
       workspacePath={active?.workspacePath}
+      engine={active?.engine}
     />
   );
 }
@@ -228,25 +262,140 @@ function FooterStatusBar({
     [usage, t],
   );
   const archivedWorkspaces = useChatStore((s) => s.archivedWorkspaces);
+  const workspaceAliases = useChatStore((s) => s.workspaceAliases);
   const compactContext = useChatStore((s) => s.compactContext);
   const refreshSessionUsage = useChatStore((s) => s.refreshSessionUsage);
-  const [compacting, setCompacting] = useState(false);
+  const wide = useChatStore((s) => s.wideLayout);
   const [refreshing, setRefreshing] = useState(false);
 
   // 压缩/刷新按本格子的会话 key 发出：分屏时不能再落到全局 active 上。
   const sessionKeyValue = active
     ? sessionKey(active.engine, active.sessionId, active.workspacePath)
     : "";
+  // 进行中的压缩按会话 key 记账：同一格子里切换会话时 footer 不会重挂载，
+  // 单个布尔值会把 A 的压缩带到 B 上，B 的手动与自动压缩都会被挡住直到 A 结束。
+  const [compactingKeys, setCompactingKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const compacting = sessionKeyValue !== "" && compactingKeys.has(sessionKeyValue);
+  const autoCompact = useAutoCompactSettings(sessionKeyValue);
+  const autoCompactLatch = useRef<{
+    sessionKey: string;
+    attemptedAtPct: number | null;
+  }>({ sessionKey: "", attemptedAtPct: null });
 
-  const handleCompact = useCallback(async () => {
-    if (!active || streaming || compacting) return;
-    setCompacting(true);
-    try {
-      await compactContext(sessionKeyValue);
-    } finally {
-      setCompacting(false);
+  /** Hand the task back after a threshold compaction: the point of
+   *  auto-compact is not having to type 「继续」 by hand. Manual clicks stay
+   *  the user's own move, and a failed compaction / pressed stop / queued
+   *  message / parked dialog all mean someone else owns what happens next
+   *  (see shouldResumeAfterAutoCompact). */
+  const resumeAfterAutoCompact = useCallback(
+    (key: string) => {
+      const state = useChatStore.getState();
+      const session = state.bySession[key];
+      // No active fallback: a closed tab means there is nothing to resume
+      // into, and the fallback would send the nudge to a different session.
+      const tab = state.openTabs.find(
+        (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
+      );
+      const shouldResume = shouldResumeAfterAutoCompact({
+        trigger: "threshold",
+        // A send clears the error up front, so anything set here came from
+        // this very compaction attempt.
+        errorAfter: session?.error ?? null,
+        interrupted: session?.interrupted === true,
+        streaming: session?.streaming === true,
+        queued: session?.queue.length ?? 0,
+        parked: hasPendingUserInput(session?.messages ?? []),
+        sessionId: tab?.sessionId ?? null,
+      });
+      if (!shouldResume || !tab) return;
+      void state
+        .send(
+          t("chat.autoCompactResume"),
+          [],
+          {},
+          {
+            engine: tab.engine,
+            sessionId: tab.sessionId,
+            workspacePath: tab.workspacePath,
+          },
+        )
+        .catch(() => {});
+    },
+    [t],
+  );
+
+  const compactSession = useCallback(
+    async (trigger: "manual" | "threshold") => {
+      const key = sessionKeyValue;
+      if (!key || streaming || compacting) return;
+      setCompactingKeys((prev) => new Set(prev).add(key));
+      try {
+        await compactContext(key, { trigger });
+        if (trigger === "threshold") {
+          resumeAfterAutoCompact(key);
+        }
+      } finally {
+        setCompactingKeys((prev) => {
+          if (!prev.has(key)) return prev;
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      }
+    },
+    [compactContext, compacting, resumeAfterAutoCompact, sessionKeyValue, streaming],
+  );
+
+  const handleCompact = useCallback(() => {
+    if (usage?.pct !== undefined && usage.pct >= autoCompact.threshold) {
+      autoCompactLatch.current = {
+        sessionKey: sessionKeyValue,
+        attemptedAtPct: usage.pct,
+      };
     }
-  }, [active, streaming, compacting, compactContext, sessionKeyValue]);
+    void compactSession("manual").catch(() => {});
+  }, [autoCompact.threshold, compactSession, sessionKeyValue, usage?.pct]);
+
+  useEffect(() => {
+    if (autoCompactLatch.current.sessionKey !== sessionKeyValue) {
+      autoCompactLatch.current = { sessionKey: sessionKeyValue, attemptedAtPct: null };
+    }
+
+    const usagePct = usage?.pct;
+    if (usagePct !== undefined && usagePct < autoCompact.threshold) {
+      // Back under the threshold: the next upward crossing is a new event.
+      autoCompactLatch.current.attemptedAtPct = null;
+    }
+    if (
+      !sessionKeyValue ||
+      !shouldAutoCompact({
+        enabled: autoCompact.enabled,
+        threshold: autoCompact.threshold,
+        usagePct,
+        streaming,
+        compacting,
+        attemptedAtPct: autoCompactLatch.current.attemptedAtPct,
+      })
+    ) {
+      return;
+    }
+
+    // Arm at the level just tried: a retry needs the context to grow past it,
+    // so a failed compaction (or one that left usage above the threshold)
+    // neither spins nor disarms the session for good.
+    autoCompactLatch.current.attemptedAtPct = usagePct ?? null;
+    void compactSession("threshold").catch(() => {});
+  }, [
+    autoCompact.enabled,
+    autoCompact.threshold,
+    compactSession,
+    compacting,
+    sessionKeyValue,
+    streaming,
+    usage?.pct,
+  ]);
 
   const handleRefresh = useCallback(async () => {
     if (!active || refreshing) return;
@@ -267,24 +416,42 @@ function FooterStatusBar({
     },
     [workspaces, archivedWorkspaces],
   );
-  const statusFolders = useMemo(() => visibleWorkspaces.map((w) => baseName(w.path)), [visibleWorkspaces]);
+  const statusFolders = useMemo(
+    () =>
+      visibleWorkspaces.map((w) => {
+        const alias = workspaceAliases[w.id]?.trim();
+        return alias || baseName(w.path);
+      }),
+    [visibleWorkspaces, workspaceAliases],
+  );
   const handleFolderSelect = useCallback(
-    (name: string) => {
-      const target = visibleWorkspaces.find((w) => baseName(w.path) === name);
+    (index: number) => {
+      // Positional, not name-based: statusFolders is aligned with
+      // visibleWorkspaces, and duplicate aliases/basenames would all match
+      // the first entry under string equality.
+      const target = visibleWorkspaces[index];
       if (target) startNewChat(target.path);
     },
     [visibleWorkspaces, startNewChat],
   );
 
   return (
-    <div className="conversation-footer-text mx-auto w-full max-w-3xl text-text-primary">
+    <div className={footerTextClass(wide)}>
       <StatusBar
         branch={branch}
         branches={branches}
         branchRepoName={branchRepoName}
         onBranchSelect={onBranchSelect}
         folders={statusFolders}
-        selectedFolder={active ? baseName(active.workspacePath) : undefined}
+        selectedFolder={
+          active
+            ? (() => {
+                const workspace = workspaces.find((w) => w.path === active.workspacePath);
+                const alias = workspace ? workspaceAliases[workspace.id]?.trim() : "";
+                return alias || baseName(active.workspacePath);
+              })()
+            : undefined
+        }
         onFolderSelect={handleFolderSelect}
         usagePct={usage?.pct}
         contextMax={contextMax}
@@ -294,6 +461,10 @@ function FooterStatusBar({
         compacting={compacting}
         refreshing={refreshing}
         canCompact={Boolean(active) && !streaming && !compacting}
+        autoCompact={autoCompact}
+        autoCompactDisabled={!sessionKeyValue}
+        onAutoCompactEnabledChange={(enabled) => setAutoCompactEnabled(sessionKeyValue, enabled)}
+        onAutoCompactThresholdChange={(threshold) => setAutoCompactThreshold(sessionKeyValue, threshold)}
       />
     </div>
   );
@@ -341,6 +512,7 @@ export function ConversationFooter({
   permissionMenu,
   supportsImages,
   onPasteImages,
+  onPastePaths,
   onDropPaths,
   onDropFiles,
   sessionUsage,
@@ -378,6 +550,9 @@ export function ConversationFooter({
   permissionMenu: ReactNode;
   supportsImages: boolean;
   onPasteImages: (files: File[]) => void;
+  /** Files pasted from the OS clipboard, resolved to absolute paths by the
+   *  native clipboard read; absent = no active session, pasted files ignored. */
+  onPastePaths?: (paths: string[]) => void;
   /** OS files dropped on the composer (desktop: absolute paths). Absent =
    *  no active session: drops stay ignored. */
   onDropPaths?: (paths: string[]) => void;
@@ -393,6 +568,8 @@ export function ConversationFooter({
 }) {
   /** Composer attachment chip lightbox: preview URL + display name. */
   const [zoomImage, setZoomImage] = useState<ZoomImage>(null);
+  // 宽幕布: the queue follows the same track as the composer below it.
+  const wideLayout = useChatStore((s) => s.wideLayout);
   // While the CLI waits on an AskUserQuestion the panel takes the composer's
   // place — it covers the input box instead of floating beside it.
   const pendingQuestion = usePendingQuestion();
@@ -429,7 +606,7 @@ export function ConversationFooter({
             </span>
           </div>
         )}
-        <MessageQueue queue={queue} onRemove={onRemoveQueued} onMove={onMoveQueued} onSendNow={onSendQueuedNow} onClear={onClearQueued} className="conversation-footer-text mx-auto w-full max-w-3xl text-text-primary" />
+        <MessageQueue queue={queue} onRemove={onRemoveQueued} onMove={onMoveQueued} onSendNow={onSendQueuedNow} onClear={onClearQueued} className={footerTextClass(wideLayout)} />
         <ErrorBanner message={imageError} onDismiss={onDismissImageError} />
         <ErrorBanner message={branchError} onDismiss={onDismissBranchError} />
         <AttachmentChips
@@ -442,7 +619,7 @@ export function ConversationFooter({
         {pendingPlan ? (
           <PlanReviewDock />
         ) : pendingQuestion ? (
-          <QuestionDock />
+          <QuestionDock onStop={onStop} />
         ) : (
           <FooterComposer
             active={active}
@@ -460,6 +637,7 @@ export function ConversationFooter({
             permissionMenu={permissionMenu}
             supportsImages={supportsImages}
             onPasteImages={onPasteImages}
+            onPastePaths={onPastePaths}
           />
         )}
         <FooterStatusBar

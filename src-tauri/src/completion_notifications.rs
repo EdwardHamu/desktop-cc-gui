@@ -14,12 +14,18 @@ struct CompletedRuns(VecDeque<String>);
 impl CompletedRuns {
     fn accept(&mut self, event: &Value) -> bool {
         let kind = event["kind"].as_str().unwrap_or_default();
-        if kind != "done" && kind != "error" {
+        if !matches!(kind, "done" | "error" | "turn_resumed") {
             return false;
         }
         let Some(id) = event["runId"].as_str().filter(|id| !id.is_empty()) else {
             return false;
         };
+        // A background follow-up reuses the run id. Only this explicit
+        // boundary permits another completion for the same run.
+        if kind == "turn_resumed" {
+            self.0.retain(|seen| seen != id);
+            return false;
+        }
         if self.0.iter().any(|seen| seen == id) {
             return false;
         }
@@ -35,7 +41,10 @@ pub fn observer<R: Runtime>(app: tauri::AppHandle<R>) -> Arc<dyn Fn(&Value) + Se
     let recent = Mutex::new(CompletedRuns::default());
     Arc::new(move |event| {
         // Delta/tool/usage events never take a lock or read settings.
-        if !matches!(event["kind"].as_str(), Some("done" | "error")) {
+        if !matches!(
+            event["kind"].as_str(),
+            Some("done" | "error" | "turn_resumed")
+        ) {
             return;
         }
         if !recent
@@ -73,7 +82,12 @@ pub fn observer<R: Runtime>(app: tauri::AppHandle<R>) -> Arc<dyn Fn(&Value) + Se
 }
 
 fn show_toast<R: Runtime>(app: &tauri::AppHandle<R>, language: &str) -> Result<(), String> {
-    let (title, body) = if language == "en" {
+    let (title, body) = if language == "ko" {
+        (
+            "CC GUI · 대화 완료",
+            "응답이 완료되었습니다. 대화를 확인하세요.",
+        )
+    } else if language == "en" {
         (
             "CC GUI · Session finished",
             "The current response has finished. You can return to the conversation.",
@@ -143,6 +157,18 @@ mod tests {
         assert!(recent.accept(&done));
         assert!(!recent.accept(&done));
         assert!(recent.accept(&json!({"kind":"done", "runId":"b", "sessionId":"same"})));
+    }
+
+    #[test]
+    fn resumed_turn_can_finish_once_with_the_same_run_id() {
+        let mut recent = CompletedRuns::default();
+        let done = json!({"kind":"done", "runId":"a"});
+        assert!(recent.accept(&done));
+        assert!(!recent.accept(&json!({"kind":"turn_resumed", "runId":"b"})));
+        assert!(!recent.accept(&done));
+        assert!(!recent.accept(&json!({"kind":"turn_resumed", "runId":"a"})));
+        assert!(recent.accept(&done));
+        assert!(!recent.accept(&done));
     }
 
     #[test]

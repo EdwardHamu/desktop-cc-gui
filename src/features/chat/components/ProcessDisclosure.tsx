@@ -7,11 +7,11 @@ import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
 import { cx } from "@/utils/cx";
 import { StepRow, type TaskListChip } from "@/components/application/task-list/task-list";
 import { getFileTreeIconSvg } from "@/features/files/fileIcons";
+import { useChatFileOpener, type ChatFileOpener } from "@/features/chat/open-chat-file";
 import { markToolKeys, toolEntranceKey, type ProcessItem } from "./timeline-rows";
 import { ToolPayloadViewer } from "./ToolPayloadViewer";
 import { useLiveReveal } from "./use-live-reveal";
-import { useRevealed } from "./reveal-text";
-import { createVisibleTextReader } from "./stream-reveal";
+import { useRevealedText } from "./reveal-text";
 
 /** Classify a tool-call label (tool name or shell command) into a type chip. */
 function toolTypeKey(text: string): string {
@@ -29,11 +29,29 @@ function toolTypeKey(text: string): string {
   return "toolTypeTool";
 }
 
+/** Tools whose path argument always names a file, or always a folder. The
+ * rest (grep's path can be either) fall back to the extension heuristic. */
+const FILE_TARGET_TOOLS = new Set(["read", "write", "edit", "multiedit", "notebookedit", "read_file", "write_file", "edit_file"]);
+const FOLDER_TARGET_TOOLS = new Set(["ls", "glob", "list_directory"]);
+
+function targetIsDir(tool: string, name: string): boolean {
+  const key = tool.trim().toLowerCase();
+  if (FILE_TARGET_TOOLS.has(key)) return false; // `Makefile`, `Dockerfile`
+  if (FOLDER_TARGET_TOOLS.has(key)) return true; // `release/v1.2`
+  // Same heuristic as the composer file tags: extension-less = folder.
+  return !name.includes(".");
+}
+
 /** File chip for a tool call's target path. Glob patterns, URLs, and
  * path-less calls get no chip — a pattern is not a file you can open, and a
  * URL's last segment (search targets like `artifact://0` → "0") would render
  * as a meaningless folder chip. */
-function fileChipFor(path: string | null | undefined): TaskListChip | null {
+function fileChipFor(
+  path: string | null | undefined,
+  tool: string,
+  opener: ChatFileOpener | null | undefined,
+  t: TFunction,
+): TaskListChip | null {
   if (!path || /[*?{}[\]]/.test(path) || path.includes("://")) return null;
   // Read selectors (`file.ts:301-591:raw`, `img.svg:img`) are read modifiers,
   // not part of the file name — strip trailing `:` segments that are line
@@ -46,10 +64,10 @@ function fileChipFor(path: string | null | undefined): TaskListChip | null {
       segments.pop();
     } else break;
   }
-  const name = segments.join(":").split(/[\\/]/).pop() ?? "";
+  const target = segments.join(":");
+  const name = target.split(/[\\/]/).pop() ?? "";
   if (!name || name === "." || name === "..") return null;
-  // Same heuristic as the composer file tags: extension-less = folder.
-  const isDir = !name.includes(".");
+  const isDir = targetIsDir(tool, name);
   return {
     label: name,
     icon: (
@@ -59,6 +77,17 @@ function fileChipFor(path: string | null | undefined): TaskListChip | null {
         dangerouslySetInnerHTML={{ __html: getFileTreeIconSvg(name, isDir) }}
       />
     ),
+    // Folders have no file to open, and `~/` / `../` targets never resolve;
+    // every other target opens in the center editor, which is also where
+    // image targets land (ImageFileView + lightbox), so clicking a
+    // screenshot's chip previews it.
+    ...(opener && !isDir && opener.canOpen(target)
+      ? {
+          title: target,
+          selectLabel: t("chat.toolFileOpen", { name }),
+          onSelect: () => opener.open(target),
+        }
+      : {}),
   };
 }
 
@@ -78,7 +107,7 @@ type ProcessSection =
 
 const PROCESS_PAGE_SIZE = 40;
 
-export type ProcessSearchTarget = { itemIndex: number; requestKey: string };
+export type ProcessSearchTarget = { itemIndex: number; lastItemIndex?: number; requestKey: string };
 
 function groupProcessSections(items: ProcessItem[], offset: number): ProcessSection[] {
   const sections: ProcessSection[] = [];
@@ -113,6 +142,7 @@ const FrozenStepRow = memo(function FrozenStepRow({
   first,
   last,
   index,
+  fileOpener,
 }: {
   play: boolean;
   text: string;
@@ -122,12 +152,14 @@ const FrozenStepRow = memo(function FrozenStepRow({
   first: boolean;
   last: boolean;
   index: number;
+  /** Opens a tool call's target file; null disables the chip affordance. */
+  fileOpener?: ChatFileOpener | null;
 }) {
   const reduceRef = useRef(!play);
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const hasPayload = args != null || result != null;
-  const fileChip = fileChipFor(path);
+  const fileChip = fileChipFor(path, text, fileOpener, t);
   const step = {
     label: text,
     chips: [
@@ -142,8 +174,8 @@ const FrozenStepRow = memo(function FrozenStepRow({
       first={first}
       last={last}
       reduce={reduceRef.current}
+      processItemIndex={index}
     >
-      <span data-process-item-index={index} />
       {hasPayload ? (
         <div className="-mt-0.5 mb-1">
           <button
@@ -193,11 +225,10 @@ export function ThinkingSurface({
   itemIndex?: number;
 }) {
   const controller = useLiveReveal(text, Boolean(live));
-  const revealed = useRevealed(controller, 0, text.length);
-  const reader = useMemo(() => createVisibleTextReader(text), [text]);
-  const body = live ? reader.prefix(revealed) : text;
+  const revealed = useRevealedText(controller, 0, text);
+  const body = live ? revealed : text;
   return (
-    <div className="flex flex-col gap-1" data-process-item-index={itemIndex}>
+    <div className="flex flex-col gap-1">
       {title && (
         <div className="flex items-center gap-1.5 text-body-regular text-text-tertiary">
           <Brain className="size-3.5" aria-hidden />
@@ -205,6 +236,7 @@ export function ThinkingSurface({
         </div>
       )}
       <div
+        data-process-text={itemIndex}
         className="ml-2 whitespace-pre-wrap break-words border-l border-foreground-icon-quaternary pl-4 text-[12px] leading-[1.65] text-text-tertiary"
       >
         {body}
@@ -213,17 +245,17 @@ export function ThinkingSurface({
   );
 }
 
-type ExpansionProps = { auto: boolean; live: boolean; thinking: boolean };
+type ExpansionProps = { auto: boolean; live: boolean; thinking: boolean; answered: boolean };
 
 
 /** Pure transition table for the expanded-state machine: given the previous
  *  and current prop snapshot plus the user's override flag, decide the next
- *  expanded/overridden pair. Automation opens a row while its thinking is
- *  streaming and folds it the moment that thinking settles — unless
- *  `thinkingAutoCollapse` is off (设置 → 通用 → 行为), in which case the row
- *  stays open so the timeline does not jump shut. A superseded or
- *  turn-settled row folds either way, until the user's own click takes
- *  over. */
+ *  expanded/overridden pair. Automation opens a run while it is the latest
+ *  one and keeps it open through thinking pauses/resumes; it folds only once
+ *  the run is actually over — assistant text appeared after it, or the turn
+ *  settled. Thinking settles at every tool boundary, so folding there made a
+ *  still-running process disappear mid-turn. A superseded or turn-settled
+ *  row folds too, until the user's own click takes over. */
 function expansionTransition(
   prev: ExpansionProps,
   next: ExpansionProps,
@@ -235,16 +267,23 @@ function expansionTransition(
     // Became the latest row: open it and hand control back to automation.
     return { expanded: true, overridden: false };
   }
-  if (next.thinking && !prev.thinking && !overridden) {
-    // Thinking resumed inside this row (extended thinking between tool
-    // calls): show it again unless the user folded the row on purpose.
+  if (next.thinking && !prev.thinking && !overridden && !next.answered) {
+    // Thinking resumed inside a still-running run (extended reasoning
+    // between tool calls): show it again, unless answer text after this run
+    // already marked the run as finished.
     return { expanded: true, overridden };
   }
-  if (thinkingAutoCollapse && !next.thinking && prev.thinking && !overridden) {
-    // The thinking settled: fold immediately — expanded-on-demand shows
-    // the full text afterwards. A deliberate user click wins: it keeps
-    // its chosen state and stays sticky across thinking resume cycles.
-    return { expanded: false, overridden };
+  if (thinkingAutoCollapse && !overridden) {
+    if (!next.auto && prev.auto) {
+      // A newer process run took over: this one is no longer the live tail.
+      return { expanded: false, overridden };
+    }
+    // Fold only when the run is actually over: the assistant started writing
+    // text after it, or the turn settled. The thinking-settled edge alone is
+    // not a boundary — it fires at every tool call.
+    if (next.answered || (prev.live && !next.live)) {
+      return { expanded: false, overridden };
+    }
   }
   if (!next.auto && !next.live) {
     const superseded = prev.auto;
@@ -263,19 +302,32 @@ function useProcessExpansion(
   autoExpand: boolean,
   turnLive: boolean,
   hasLiveThinking: boolean,
+  answered: boolean,
   thinkingAutoCollapse: boolean,
   searchRequest?: string,
 ) {
-  const [expanded, setExpanded] = useState(autoExpand || searchRequest !== undefined);
+  // Mount in the state the transitions below would have reached: a row that
+  // remounts (virtualized scroll, keep-alive eviction, revealed after its turn
+  // settled in the background) must not reopen a run that already folded.
+  const [expanded, setExpanded] = useState(
+    searchRequest !== undefined
+      || (autoExpand && !(thinkingAutoCollapse && (answered || !turnLive))),
+  );
   // Once the user clicks the header, their choice wins over the auto
   // expand/collapse driven by streaming state.
   const [overridden, setOverridden] = useState(searchRequest !== undefined);
   // React-blessed adjust-during-render: previous prop values live in state,
   // so a prop change settles in the same commit that observed it — no
   // one-frame paint of the stale expanded value.
-  const [prev, setPrev] = useState({ auto: autoExpand, live: turnLive, thinking: hasLiveThinking, searchRequest });
-  const next = { auto: autoExpand, live: turnLive, thinking: hasLiveThinking, searchRequest };
-  if (prev.auto !== next.auto || prev.live !== next.live || prev.thinking !== next.thinking || prev.searchRequest !== next.searchRequest) {
+  const [prev, setPrev] = useState({ auto: autoExpand, live: turnLive, thinking: hasLiveThinking, answered, searchRequest });
+  const next = { auto: autoExpand, live: turnLive, thinking: hasLiveThinking, answered, searchRequest };
+  if (
+    prev.auto !== next.auto
+    || prev.live !== next.live
+    || prev.thinking !== next.thinking
+    || prev.answered !== next.answered
+    || prev.searchRequest !== next.searchRequest
+  ) {
     setPrev(next);
     const settled = searchRequest !== undefined && searchRequest !== prev.searchRequest
       ? { expanded: true, overridden: true }
@@ -285,11 +337,11 @@ function useProcessExpansion(
     setOverridden(settled.overridden);
     setExpanded(settled.expanded);
   }
-  const toggleExpanded = () => {
+  const setManualExpanded = (value: boolean) => {
     setOverridden(true);
-    setExpanded((v) => !v);
+    setExpanded(value);
   };
-  return { expanded, toggleExpanded };
+  return { expanded, setManualExpanded };
 }
 
 /** Count the first `limit` tool calls the entrance animation has not played for
@@ -336,6 +388,10 @@ function ProcessDisclosureBody({
   processId,
   seenTools,
   searchTarget,
+  fileOpener,
+  thinkingDefaultCollapsed,
+  thinkingOverrides,
+  onThinkingToggle,
 }: {
   items: ProcessItem[];
   expanded: boolean;
@@ -344,6 +400,10 @@ function ProcessDisclosureBody({
   processId: number;
   seenTools: Set<string>;
   searchTarget?: ProcessSearchTarget;
+  fileOpener?: ChatFileOpener | null;
+  thinkingDefaultCollapsed: boolean;
+  thinkingOverrides: Record<number, boolean>;
+  onThinkingToggle: (index: number, expanded: boolean) => void;
 }) {
   const { t } = useTranslation();
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -393,7 +453,29 @@ function ProcessDisclosureBody({
       )}
       {sections.map((section) =>
         section.type === "thinking" ? (
-          <ThinkingSurface key={section.firstIndex} text={section.text} title={singleThinking ? undefined : t("chat.thinkingProcess")} live={section.live} itemIndex={section.firstIndex} />
+          <div key={section.firstIndex} data-process-item-index={section.firstIndex}>
+            {thinkingDefaultCollapsed && !singleThinking && (
+              <button
+                type="button"
+                aria-expanded={thinkingOverrides[section.firstIndex] ?? false}
+                className="flex cursor-pointer items-center gap-1.5 rounded text-body-regular text-text-tertiary hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+                onClick={() => onThinkingToggle(section.firstIndex, !(thinkingOverrides[section.firstIndex] ?? false))}
+              >
+                <Brain className="size-3.5" aria-hidden />
+                {t("chat.thinkingProcess")}
+                <ChevronRight className={cx("size-3.5 transition-transform duration-200", thinkingOverrides[section.firstIndex] && "rotate-90")} aria-hidden />
+              </button>
+            )}
+            {/* The first tool adds a heading without replacing the selected text node. */}
+            {(singleThinking || !thinkingDefaultCollapsed || thinkingOverrides[section.firstIndex]) && (
+              <ThinkingSurface
+                text={section.text}
+                title={singleThinking || thinkingDefaultCollapsed ? undefined : t("chat.thinkingProcess")}
+                live={section.live}
+                itemIndex={section.firstIndex}
+              />
+            )}
+          </div>
         ) : (
           <ul key={section.firstIndex} className="ml-2 flex flex-col">
             {section.calls.map((call, j) => {
@@ -412,6 +494,7 @@ function ProcessDisclosureBody({
                   result={call.result}
                   first={j === 0}
                   last={j === section.calls.length - 1}
+                  fileOpener={fileOpener}
                 />
               );
             })}
@@ -423,6 +506,21 @@ function ProcessDisclosureBody({
 }
 
 const PROCESS_COLLAPSE_MS = 300;
+
+function revealThinking(
+  previous: Record<number, boolean>,
+  items: ProcessItem[],
+  target: ProcessSearchTarget,
+) {
+  let next = previous;
+  const end = target.lastItemIndex ?? target.itemIndex;
+  for (let i = target.itemIndex; i <= end && i < items.length; i++) {
+    if (items[i].type !== "thinking" || previous[i]) continue;
+    if (next === previous) next = { ...previous };
+    next[i] = true;
+  }
+  return next;
+}
 
 function prefersReducedMotion(): boolean {
   return typeof window !== "undefined"
@@ -441,28 +539,46 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
   items,
   autoExpand = false,
   turnLive = false,
+  answered = false,
   thinkingAutoCollapse = true,
+  thinkingDefaultCollapsed = false,
   processId,
   seenTools,
   searchTarget,
+  workspacePath = "",
 }: {
   items: ProcessItem[];
   autoExpand?: boolean;
-  /** True while the turn is still streaming. The row folds when its own
-   *  thinking settles even mid-turn; this only keeps pre-thinking content
-   *  (early tool rows) mounted until the turn ends. */
+  /** True while the turn is still streaming. A run folds when assistant text
+   *  starts after it or, with no answer text, when this goes false. */
   turnLive?: boolean;
-  /** True (default): fold the row when its thinking settles. False (设置 →
-   *  通用 → 行为): keep the settled thinking expanded so the timeline does
-   *  not jump shut; the user can still fold it by hand. */
+  /** True once assistant text exists after this process run in the same turn.
+   *  That — not a thinking-settled edge at a tool boundary — is when the run
+   *  may fold. */
+  answered?: boolean;
+  /** True (default): fold a process run, including tools only, once answer
+   *  text follows it or the turn settles. False (设置 → 通用 → 行为): keep the
+   *  run expanded; the user can still fold it by hand. */
   thinkingAutoCollapse?: boolean;
+  thinkingDefaultCollapsed?: boolean;
   processId: number;
   seenTools: Set<string>;
   searchTarget?: ProcessSearchTarget;
+  /** Session workspace root, anchoring relative tool paths for the
+   *  click-to-open chips. Empty keeps the chips inert. */
+  workspacePath?: string;
 }) {
   const { t } = useTranslation();
+  const fileOpener = useChatFileOpener(workspacePath);
   const hasLiveThinking = items.some((item) => item.type === "thinking" && item.live);
-  const { expanded, toggleExpanded } = useProcessExpansion(autoExpand, turnLive, hasLiveThinking, thinkingAutoCollapse, searchTarget?.requestKey);
+  const { expanded: groupExpanded, setManualExpanded } = useProcessExpansion(
+    autoExpand,
+    turnLive,
+    hasLiveThinking,
+    answered,
+    thinkingAutoCollapse,
+    searchTarget?.requestKey,
+  );
   const reduceMotion = useReducedMotion() ?? false;
   const largeProcess = items.length > PROCESS_PAGE_SIZE;
   const unseenToolCount = largeProcess
@@ -480,8 +596,36 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
   // A lone thinking block skips the "思考 1 次" summary: the header is the
   // "思考过程" title itself, and the expanded body drops the inner repeat.
   const singleThinking = items.length === 1 && items[0].type === "thinking";
+  // Keep individual choices at the run level: adding a tool changes a
+  // standalone thinking header into a nested disclosure without losing its
+  // choice, and a newly appended thinking section still starts folded.
+  const [thinkingOverrides, setThinkingOverrides] = useState<Record<number, boolean>>(() =>
+    searchTarget ? revealThinking({}, items, searchTarget) : {},
+  );
+  const [lastSearch, setLastSearch] = useState(searchTarget?.requestKey);
+  if (lastSearch !== searchTarget?.requestKey) {
+    setLastSearch(searchTarget?.requestKey);
+    if (searchTarget) {
+      setThinkingOverrides((prev) => revealThinking(prev, items, searchTarget));
+    }
+  }
+  const setThinkingExpanded = (index: number, value: boolean) => {
+    setThinkingOverrides((prev) => ({ ...prev, [index]: value }));
+  };
+  // Opening a lone thought (including in history) must not pin the future
+  // group open. When tools arrive only the group's own override applies.
+  const expanded = singleThinking
+    ? thinkingOverrides[0] ?? (!thinkingDefaultCollapsed && groupExpanded)
+    : groupExpanded;
+  const toggleExpanded = () => {
+    if (singleThinking) setThinkingExpanded(0, !expanded);
+    if (!singleThinking || !thinkingDefaultCollapsed) setManualExpanded(!expanded);
+  };
   const label = processSummaryLabel(t, singleThinking, thinkingCount, toolCount);
-  const showBody = expanded || hasLiveThinking;
+  // A folded row does not keep live thinking mounted (or revealing) behind
+  // the clipped grid: expanding is the user's explicit request, and a fresh
+  // mount publishes everything already received.
+  const showBody = expanded;
   const [bodyMounted, setBodyMounted] = useState(showBody);
   useLayoutEffect(() => {
     if (showBody) {
@@ -496,7 +640,7 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
     return () => window.clearTimeout(timeout);
   }, [showBody, skipProcessAnimation]);
   return (
-    <div className="mb-1.5 flex flex-col">
+    <div className="mb-1.5 flex flex-col" data-process-row="">
       <button
         type="button"
         aria-expanded={expanded}
@@ -534,6 +678,10 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
               processId={processId}
               seenTools={seenTools}
               searchTarget={searchTarget}
+              fileOpener={fileOpener}
+              thinkingDefaultCollapsed={thinkingDefaultCollapsed}
+              thinkingOverrides={thinkingOverrides}
+              onThinkingToggle={setThinkingExpanded}
             />
           ) : null}
         </div>

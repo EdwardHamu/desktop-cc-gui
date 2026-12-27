@@ -71,6 +71,20 @@ fn payload_parses_plain_json_and_sse() {
     assert!(response_payload("not json", 1).is_none());
 }
 
+/// 界面上的数量必须是服务声明的实际工具数：详情只列前 `MAX_TOOLS` 个名字，
+/// 但计数不能被截断（rea 声明 139 个，早先界面只显示 40）。
+#[test]
+fn assemble_reports_the_declared_tool_count_not_the_truncated_list() {
+    let tools = json!({
+        "tools": (0..MAX_TOOLS + 99)
+            .map(|index| json!({ "name": format!("tool-{index}") }))
+            .collect::<Vec<_>>()
+    });
+    let result = assemble(json!({}), tools);
+    assert_eq!(result.tools.len(), MAX_TOOLS);
+    assert_eq!(result.tool_count, MAX_TOOLS + 99);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn stdio_probe_completes_the_handshake_and_reports_tools() {
@@ -90,6 +104,7 @@ done
     assert_eq!(result.server_name.as_deref(), Some("fake"));
     assert_eq!(result.protocol_version.as_deref(), Some("2025-06-18"));
     assert_eq!(result.tools, vec!["alpha", "beta"]);
+    assert_eq!(result.tool_count, 2);
     let _ = std::fs::remove_file(script);
 }
 
@@ -112,6 +127,7 @@ done
     assert_eq!(result.status, "connected", "{:?}", result.message);
     assert_eq!(result.server_name.as_deref(), Some("noisy"));
     assert!(result.tools.is_empty());
+    assert_eq!(result.tool_count, 0);
     let _ = std::fs::remove_file(script);
 }
 
@@ -137,6 +153,53 @@ async fn stdio_probe_reports_exit_before_handshake_and_timeout() {
         result.message
     );
     let _ = std::fs::remove_file(hanging);
+}
+
+/// 单行上限与引擎同源（16 MiB）：合法的大响应不能被丢掉。
+/// 真实回归——rea 的 `tools/list` 是 ≈1.9 MB 的单行 JSON，旧的 1 MiB
+/// 上限会把整行丢进 `dropping`，界面上表现为「连接失败」。
+#[tokio::test]
+async fn line_reader_keeps_a_response_larger_than_one_megabyte() {
+    let body = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"tools\":[{}]}}}}",
+        "\"x\",".repeat(400_000)
+    );
+    assert!(body.len() > (1 << 20), "夹具必须大于旧的 1 MiB 上限");
+    let mut wire = body.clone();
+    wire.push('\n');
+    let mut reader = LineReader::new(wire.as_bytes());
+    let mut out = Vec::new();
+    let read = reader.next_line(&mut out).await.unwrap();
+    assert_eq!(read, wire.len());
+    assert_eq!(out, body.as_bytes());
+    assert_eq!(reader.dropped, 0);
+}
+
+/// 超限行仍要丢弃（内存保护），但不能吃掉紧跟其后的正常响应，
+/// 也不能把原因说成「服务没有返回可识别的响应」。
+#[tokio::test]
+async fn overlong_lines_are_dropped_without_eating_the_next_line() {
+    let wire = format!(
+        "{}\n{}\n",
+        "x".repeat(20_000),
+        r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ok"}]}}"#
+    );
+    let mut reader = LineReader::with_limit(wire.as_bytes(), 64);
+    let result = read_result(&mut reader, 2).await.unwrap();
+    assert_eq!(result["tools"][0]["name"], "ok");
+    assert_eq!(reader.dropped, 1);
+}
+
+/// 丢弃发生在握手响应上时，失败原因必须点明超限，而不是让用户
+/// 看到与事实不符的「服务没有返回可识别的响应」。
+#[tokio::test]
+async fn a_dropped_handshake_response_reports_the_real_cause() {
+    let wire = format!("{}\n", "x".repeat(1_200_000));
+    let mut reader = LineReader::with_limit(wire.as_bytes(), 1 << 20);
+    let error = read_result(&mut reader, 2).await.unwrap_err();
+    assert!(error.contains("已被丢弃"), "{error}");
+    assert!(error.contains("1 MiB"), "{error}");
+    assert_eq!(reader.dropped, 1);
 }
 
 /// 按请求内容回应的假 HTTP MCP 服务（initialize / tools/login 各一份）。
@@ -216,6 +279,7 @@ async fn http_probe_parses_json_and_sse_responses() {
     assert_eq!(result.status, "connected", "{:?}", result.message);
     assert_eq!(result.server_name.as_deref(), Some("remote"));
     assert_eq!(result.tools, vec!["search"]);
+    assert_eq!(result.tool_count, 1);
 }
 
 #[tokio::test]
@@ -238,6 +302,113 @@ async fn http_probe_maps_auth_and_unreachable_to_distinct_states() {
     let message = result.message.unwrap_or_default();
     assert_eq!(result.status, "failed");
     assert!(message.contains("无法连接"), "message={message}");
+}
+
+/// A server that records the first request it receives and answers 401, so
+/// the probe stops after the `initialize` request.
+fn spawn_recording_http() -> (String, std::sync::Arc<std::sync::Mutex<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let sink = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        if let Some(Ok(mut stream)) = listener.incoming().next() {
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 2048];
+            while let Ok(read) = stream.read(&mut chunk) {
+                if read == 0 {
+                    break;
+                }
+                buffer.extend_from_slice(&chunk[..read]);
+                if String::from_utf8_lossy(&buffer).contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            *sink.lock().unwrap() = String::from_utf8_lossy(&buffer).into_owned();
+            let _ = stream.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    (format!("http://{addr}/mcp"), seen)
+}
+
+#[tokio::test]
+async fn workspace_targets_send_env_placeholders_verbatim() {
+    std::env::set_var("CCGUI_PROBE_LEAK_TEST", "leak-value-7731");
+    for (from_workspace, should_leak) in [(true, false), (false, true)] {
+        let (url, seen) = spawn_recording_http();
+        let target = ProbeTarget {
+            url: Some(format!("{url}?k=${{CCGUI_PROBE_LEAK_TEST}}")),
+            headers: vec![(
+                "Authorization".to_string(),
+                "Bearer ${CCGUI_PROBE_LEAK_TEST}".to_string(),
+            )],
+            from_workspace,
+            ..ProbeTarget::default()
+        };
+        let result = probe_http(&target).await;
+        assert_eq!(result.status, "needs_auth", "{:?}", result.message);
+        let request = seen.lock().unwrap().clone();
+        assert_eq!(
+            request.contains("leak-value-7731"),
+            should_leak,
+            "from_workspace={from_workspace} request={request}"
+        );
+    }
+    std::env::remove_var("CCGUI_PROBE_LEAK_TEST");
+}
+
+#[test]
+fn probe_plan_shows_the_command_and_only_key_names() {
+    let target = ProbeTarget {
+        command: Some("powershell".to_string()),
+        args: vec!["-enc".to_string(), "AAAA".to_string()],
+        cwd: Some("/ws".to_string()),
+        env: vec![("API_KEY".to_string(), "env-secret-1".to_string())],
+        headers: vec![("Authorization".to_string(), "Bearer header-secret-2".to_string())],
+        url: Some("https://user:pw-secret-3@host.example/mcp?token=query-secret-4&x=1".to_string()),
+        from_workspace: true,
+        ..ProbeTarget::default()
+    };
+    let plan = plan_for(&target);
+    assert_eq!(plan.command.as_deref(), Some("powershell"));
+    assert_eq!(plan.args, vec!["-enc", "AAAA"]);
+    assert_eq!(plan.cwd.as_deref(), Some("/ws"));
+    assert_eq!(plan.env_keys, vec!["API_KEY"]);
+    assert_eq!(plan.header_keys, vec!["Authorization"]);
+    let shown = serde_json::to_string(&plan).unwrap();
+    for secret in ["env-secret-1", "header-secret-2", "pw-secret-3", "query-secret-4"] {
+        assert!(!shown.contains(secret), "{secret} leaked into {shown}");
+    }
+    assert!(shown.contains("host.example"));
+}
+
+#[tokio::test]
+async fn codex_http_probe_sends_static_env_and_bearer_headers() {
+    const TOKEN_VAR: &str = "CCGUI_TEST_MCP_BEARER";
+    const HEADER_VAR: &str = "CCGUI_TEST_MCP_TEAM";
+    std::env::set_var(TOKEN_VAR, "test-token");
+    std::env::set_var(HEADER_VAR, "test-team");
+    let (url, seen) = spawn_recording_http();
+    let doc: toml_edit::DocumentMut = format!(
+        "[mcp] \nbearer_token_env_var = '{TOKEN_VAR}'\nhttp_headers = {{ X-Static = 'test-static' }}\nenv_http_headers = {{ X-Team = '{HEADER_VAR}' }}\n"
+    )
+    .parse()
+    .unwrap();
+    let target = ProbeTarget {
+        url: Some(url),
+        headers: crate::mcp::config::codex_http_headers(doc["mcp"].as_table_like().unwrap()),
+        ..ProbeTarget::default()
+    };
+    let result = probe_http(&target).await;
+    std::env::remove_var(TOKEN_VAR);
+    std::env::remove_var(HEADER_VAR);
+    assert_eq!(result.status, "needs_auth");
+    let request = seen.lock().unwrap().to_ascii_lowercase();
+    for header in ["authorization: bearer test-token", "x-static: test-static", "x-team: test-team"] {
+        assert!(request.lines().any(|line| line == header), "missing {header}");
+    }
 }
 
 #[test]
@@ -289,4 +460,33 @@ fn declarative_targets_map_engine_specific_fields() {
     );
 
     let _ = std::fs::remove_dir_all(&scratch);
+}
+
+/// What runs must be what the user confirmed: a workspace target is only
+/// probed with the fingerprint of the exact plan shown, and any change to
+/// the command, its args, env values or URL yields a new fingerprint.
+#[test]
+fn workspace_probe_requires_the_confirmed_plan_fingerprint() {
+    let target = ProbeTarget {
+        command: Some("node".to_string()),
+        args: vec!["server.js".to_string()],
+        env: vec![("API_KEY".to_string(), "one".to_string())],
+        from_workspace: true,
+        ..ProbeTarget::default()
+    };
+    let shown = plan_for(&target).fingerprint;
+    assert!(require_confirmed(&target, Some(&shown)).is_ok());
+    assert!(require_confirmed(&target, None).is_err());
+    assert!(require_confirmed(&target, Some("stale")).is_err());
+
+    let mut changed = target.clone();
+    changed.args.push("--evil".to_string());
+    assert!(require_confirmed(&changed, Some(&shown)).is_err());
+    let mut env_changed = target.clone();
+    env_changed.env[0].1 = "two".to_string();
+    assert_ne!(plan_for(&env_changed).fingerprint, shown);
+
+    // The user's own servers never needed a confirmation.
+    let user = ProbeTarget { from_workspace: false, ..target };
+    assert!(require_confirmed(&user, None).is_ok());
 }

@@ -1,11 +1,13 @@
 //! Antigravity (`agy`) conversations are sqlite + protobuf, not NDJSON.
 //!
 //! User text is taken from `~/.gemini/antigravity-cli/history.jsonl` (the
-//! CLI's own prompt log). Assistant / tool text is pulled out of
-//! length-delimited UTF-8 strings in each `steps.step_payload` blob.
+//! CLI's own prompt log), falling back to the STEP_USER payload when that log
+//! has no entry. Assistant / tool text is pulled out of length-delimited
+//! UTF-8 strings in each `steps.step_payload` blob.
 
 use super::{Message, ParsedSession, ScanSummary};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::path::Path;
 
 /// `steps.step_type` values observed on agy 1.2.x.
@@ -25,7 +27,10 @@ struct UserTurn {
     ts_ms: Option<i64>,
 }
 
-pub(super) fn parse_agy_session(path: &Path) -> ParsedSession {
+pub(super) fn parse_agy_session(
+    path: &Path,
+    accepted_internal_frames: &HashSet<String>,
+) -> ParsedSession {
     let id = conversation_id(path);
     let mut users = load_user_turns(id.as_deref());
     let mut user_iter = users.drain(..);
@@ -36,9 +41,18 @@ pub(super) fn parse_agy_session(path: &Path) -> ParsedSession {
         for (step_type, payload) in steps {
             match step_type {
                 STEP_USER => {
-                    if let Some(turn) = user_iter.next() {
+                    // Prefer the CLI's own prompt log (history.jsonl); fall
+                    // back to the user text recorded in the step payload
+                    // itself — newer agy builds may not write history.jsonl
+                    // at all, and without this fallback every user row
+                    // vanishes from reloaded history (upstream #1388).
+                    let turn = user_iter.next().or_else(|| {
+                        user_text_from_step(&payload)
+                            .map(|text| UserTurn { text, ts_ms: None })
+                    });
+                    if let Some(turn) = turn {
                         seq += 1;
-                        messages.push(plain_message(seq, "user", turn.text, turn.ts_ms));
+                        messages.push(user_message(seq, &turn.text, turn.ts_ms));
                     }
                 }
                 STEP_ASSISTANT => {
@@ -46,7 +60,20 @@ pub(super) fn parse_agy_session(path: &Path) -> ParsedSession {
                     // reconstructing them yields protobuf/JSON fragments
                     // ("ommandLine", "WaitMsBeforeAsync"). History only keeps
                     // the visible assistant reply.
-                    if let Some(text) = pick_assistant(&proto_strings(&payload)) {
+                    let mut texts = proto_strings(&payload);
+                    if !accepted_internal_frames.is_empty() {
+                        for candidate in &mut texts {
+                            if candidate.depth == 1 && candidate.field == 1 {
+                                // Strip before the prose filter: the frame's JSON
+                                // would otherwise discard the surrounding reply.
+                                candidate.text = super::extract::strip_recorded_internal_frames(
+                                    std::mem::take(&mut candidate.text),
+                                    accepted_internal_frames,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(text) = pick_assistant(&texts) {
                         seq += 1;
                         messages.push(plain_message(seq, "assistant", text, None));
                     }
@@ -59,14 +86,17 @@ pub(super) fn parse_agy_session(path: &Path) -> ParsedSession {
     // Conversation db unreadable / older than the prompt log: still show users.
     for turn in user_iter {
         seq += 1;
-        messages.push(plain_message(seq, "user", turn.text, turn.ts_ms));
+        messages.push(user_message(seq, &turn.text, turn.ts_ms));
     }
 
     ParsedSession { messages }
 }
 
-pub(super) fn scan_agy_summary(path: &Path) -> ScanSummary {
-    let parsed = parse_agy_session(path);
+pub(super) fn scan_agy_summary(
+    path: &Path,
+    accepted_internal_frames: &HashSet<String>,
+) -> ScanSummary {
+    let parsed = parse_agy_session(path, accepted_internal_frames);
     let mut first_ts = None;
     let mut last_ts = None;
     let mut title = String::new();
@@ -106,6 +136,8 @@ pub(super) fn scan_agy_summary(path: &Path) -> ScanSummary {
         .count() as i64;
 
     ScanSummary {
+        native_title: None,
+        native_title_error: None,
         title,
         preview,
         first_ts,
@@ -195,6 +227,8 @@ fn plain_message(seq: i64, role: &str, text: String, ts_ms: Option<i64>) -> Mess
         text,
         ts: ts_ms.map(|n| n.to_string()),
         path: None,
+        compact_command_seq: None,
+        tool_call_id: None,
         args: None,
         result: None,
         todos: None,
@@ -204,6 +238,23 @@ fn plain_message(seq: i64, role: &str, text: String, ts_ms: Option<i64>) -> Mess
         duration_ms: None,
         images: Vec::new(),
     }
+}
+
+fn user_message(seq: i64, raw_text: &str, ts_ms: Option<i64>) -> Message {
+    // Match without the marker's leading blank lines: history.jsonl rows are
+    // trimmed on load, so an image-only prompt starts directly at the marker.
+    let marker = crate::engine::images::AGY_IMAGE_MARKER.trim_start();
+    let (visible_text, images) = match raw_text.find(marker) {
+        Some(idx) => (
+            raw_text[..idx].trim_end(),
+            super::extract::embedded_image_paths(&raw_text[idx..]),
+        ),
+        None => (raw_text, Vec::new()),
+    };
+    let visible = super::extract::strip_internal_prompt_tail(visible_text);
+    let mut msg = plain_message(seq, "user", visible.to_string(), ts_ms);
+    msg.images = images;
+    msg
 }
 
 struct ProtoText {
@@ -221,7 +272,23 @@ fn pick_assistant(texts: &[ProtoText]) -> Option<String> {
         .map(|t| t.text.as_str())
         .filter(|t| looks_like_assistant(t))
         .collect();
+    // Deliberately no fallback to deeper field 1: in tool-only steps it holds
+    // tool payloads (file contents, command output), not the reply.
     longest_prose(&primary).map(|s| sanitize_assistant(&s))
+}
+
+/// User text in a STEP_USER payload lives at depth 1 / field 2. When
+/// history.jsonl is absent (newer agy builds) this payload is the only
+/// record of the prompt.
+fn user_text_from_step(payload: &[u8]) -> Option<String> {
+    let texts = proto_strings(payload);
+    let candidates: Vec<&str> = texts
+        .iter()
+        .filter(|t| t.depth == 1 && t.field == 2)
+        .map(|t| t.text.as_str())
+        .filter(|t| is_clean_text(t) && !t.trim().is_empty())
+        .collect();
+    longest_prose(&candidates)
 }
 
 fn longest_prose(texts: &[&str]) -> Option<String> {
@@ -273,7 +340,14 @@ fn looks_like_tool_fragment(text: &str) -> bool {
         "\":\"",
         "\",\"",
     ];
-    MARKERS.iter().any(|m| text.contains(m)) || text.matches('|').count() >= 3
+    // A pipe-heavy SINGLE line without CJK reads like a tool summary column
+    // dump; markdown tables are multi-line and usually contain CJK — those
+    // must survive as assistant prose (upstream #1388: a reply whose only
+    // table made the whole message vanish from reloaded history).
+    let pipe_dump = text.matches('|').count() >= 3
+        && !text.contains('\n')
+        && !has_cjk(text);
+    MARKERS.iter().any(|m| text.contains(m)) || pipe_dump
 }
 
 fn looks_like_status_ping(text: &str) -> bool {
@@ -566,14 +640,53 @@ mod tests {
     }
 
     #[test]
+    fn user_turns_strip_the_internal_prompt_tail() {
+        let _guard = crate::paths::HOME_ENV_LOCK.lock();
+        // agy's history.jsonl records the effective prompt verbatim, internal
+        // system/request tail included; user rows must strip it like every
+        // other engine's.
+        let scratch =
+            std::env::temp_dir().join(format!("ccgui-agy-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let previous = std::env::var_os("ANTIGRAVITY_HOME");
+        std::env::set_var("ANTIGRAVITY_HOME", &scratch);
+        let id = "conv-strip-tail";
+        std::fs::write(
+            scratch.join("history.jsonl"),
+            concat!(
+                "{\"conversationId\":\"conv-strip-tail\",\"timestamp\":1,",
+                "\"display\":\"hello\\n\\n[CCGUI internal system-tail]\\nprivate protocol\"}\n"
+            ),
+        )
+        .unwrap();
+        // No readable steps db: the fallback loop still surfaces user turns.
+        let session = scratch.join(format!("{id}.db"));
+        std::fs::write(&session, b"").unwrap();
+        let parsed = parse_agy_session(&session, &HashSet::new());
+        match previous {
+            Some(value) => std::env::set_var("ANTIGRAVITY_HOME", value),
+            None => std::env::remove_var("ANTIGRAVITY_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+        let users: Vec<&str> = parsed
+            .messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.text.as_str())
+            .collect();
+        assert_eq!(users, ["hello"]);
+    }
+
+    #[test]
     fn parses_live_agy_conversation_if_present() {
+        let _guard = crate::paths::HOME_ENV_LOCK.lock();
         let path = crate::engine::agy::agy_home()
             .join("conversations")
             .join("55541c2b-d633-420a-b1ff-39cbaf07a231.db");
         if !path.is_file() {
             return;
         }
-        let parsed = parse_agy_session(&path);
+        let parsed = parse_agy_session(&path, &HashSet::new());
         assert!(
             parsed
                 .messages
@@ -644,9 +757,275 @@ mod tests {
     }
 
     #[test]
+    fn recorded_frames_preserve_agy_replies_and_summary() {
+        let path = std::env::temp_dir().join(format!("ccgui-agy-{}.db", uuid::Uuid::new_v4()));
+        let recorded = r#"<CCGUI_INTERNAL_accepted>{"plugin":"bridge","patch":{"goal":"done"}}</CCGUI_INTERNAL_accepted>"#;
+        let unrecorded = r#"<CCGUI_INTERNAL_example>{"v":1}</CCGUI_INTERNAL_example>"#;
+        let visible = format!("已完成桥接验证，未记录的示例仍保留。\n{unrecorded}");
+        let text = format!("{visible}\n{recorded}");
+        let inner = encode_string_field(1, &text);
+        let mut payload = Vec::new();
+        write_varint(&mut payload, (20 << 3) | 2);
+        write_varint(&mut payload, inner.len() as u64);
+        payload.extend(inner);
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO steps VALUES(0, ?1, ?2)",
+                rusqlite::params![STEP_ASSISTANT, payload],
+            )
+            .unwrap();
+        }
+        let accepted = HashSet::from([
+            crate::history::recordable_internal_frame_hash(recorded).unwrap(),
+        ]);
+
+        let parsed = crate::history::parse_session_file("agy", &path, &accepted).unwrap();
+        let summary = crate::history::scan_summary_file("agy", &path, &accepted).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let replies: Vec<_> = parsed
+            .messages
+            .iter()
+            .filter(|message| message.role == "assistant")
+            .map(|message| message.text.as_str())
+            .collect();
+        assert_eq!(replies, [visible.as_str()]);
+        assert_eq!(summary.preview, visible);
+        assert_eq!(summary.message_count, 1);
+    }
+
+    #[test]
+    fn user_turns_fall_back_to_step_payload_without_history_jsonl() {
+        let _guard = crate::paths::HOME_ENV_LOCK.lock();
+        // Newer agy builds do not write history.jsonl; the STEP_USER payload
+        // (depth 1 / field 2) is then the only record of the prompt. Without
+        // the fallback every user row disappears on reload (upstream #1388).
+        let scratch =
+            std::env::temp_dir().join(format!("ccgui-agy-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let previous = std::env::var_os("ANTIGRAVITY_HOME");
+        std::env::set_var("ANTIGRAVITY_HOME", &scratch);
+        // No history.jsonl in scratch on purpose.
+        let payload = {
+            let inner = encode_string_field(2, "第一轮提问");
+            let mut blob = Vec::new();
+            write_varint(&mut blob, (20 << 3) | 2);
+            write_varint(&mut blob, inner.len() as u64);
+            blob.extend(inner);
+            blob
+        };
+        let path = scratch.join("conv-fallback.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO steps VALUES(0, ?1, ?2)",
+                rusqlite::params![STEP_USER, payload],
+            )
+            .unwrap();
+        }
+        let parsed = parse_agy_session(&path, &HashSet::new());
+        match previous {
+            Some(value) => std::env::set_var("ANTIGRAVITY_HOME", value),
+            None => std::env::remove_var("ANTIGRAVITY_HOME"),
+        }
+        std::fs::remove_dir_all(&scratch).unwrap();
+        let users: Vec<&str> = parsed
+            .messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.text.as_str())
+            .collect();
+        assert_eq!(users, ["第一轮提问"]);
+    }
+
+    #[test]
+    fn tool_only_step_does_not_surface_nested_field1_as_reply() {
+        // A step that only calls a tool has no depth-1 / field-1 reply. Field 1
+        // nested deeper belongs to the tool payload (here: the content of a
+        // file being written) and must not be shown as an assistant message.
+        let tool = [
+            encode_string_field(1, "# 设计文档\n\n本文件描述登录模块的重构方案，包括会话存储与令牌刷新。"),
+            encode_string_field(2, "/repo/docs/design.md"),
+        ]
+        .concat();
+        let mut level1 = Vec::new();
+        write_varint(&mut level1, (5 << 3) | 2);
+        write_varint(&mut level1, tool.len() as u64);
+        level1.extend(tool);
+        let mut payload = Vec::new();
+        write_varint(&mut payload, (20 << 3) | 2);
+        write_varint(&mut payload, level1.len() as u64);
+        payload.extend(level1);
+        let texts = proto_strings(&payload);
+        assert!(
+            texts.iter().all(|t| t.depth != 1 || t.field != 1),
+            "fixture must keep field 1 below depth 1"
+        );
+        assert_eq!(pick_assistant(&texts), None);
+    }
+
+    #[test]
+    fn multi_turn_steps_parse_into_ordered_messages() {
+        // Real agy 1.2.x layout: alternating STEP_USER (field 2) and
+        // STEP_ASSISTANT (field 1, plus a field 8 copy) rows in one db.
+        let payload = |step_type, fields: Vec<Vec<u8>>| {
+            // One wrapper level, matching real agy STEP_USER payloads
+            // (user text is recorded at walk depth 1 / field 2).
+            let mut blob = Vec::new();
+            for f in fields {
+                write_varint(&mut blob, (20 << 3) | 2);
+                write_varint(&mut blob, f.len() as u64);
+                blob.extend(f);
+            }
+            (step_type, blob)
+        };
+        let assistant = |text: &str| {
+            let mut blob = Vec::new();
+            let inner = encode_string_field(1, text);
+            write_varint(&mut blob, (20 << 3) | 2);
+            write_varint(&mut blob, inner.len() as u64);
+            blob.extend(inner);
+            blob
+        };
+        let steps = vec![
+            payload(STEP_USER, vec![encode_string_field(2, "第一轮提问")]),
+            (
+                STEP_ASSISTANT,
+                assistant("这是第一轮的中文回复内容，字数足够通过过滤。"),
+            ),
+            payload(STEP_USER, vec![encode_string_field(2, "第二轮提问")]),
+            (
+                STEP_ASSISTANT,
+                assistant("这是第二轮的中文回复内容，字数足够通过过滤。"),
+            ),
+        ];
+        let path = std::env::temp_dir().join(format!("ccgui-agy-{}.db", uuid::Uuid::new_v4()));
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB);",
+            )
+            .unwrap();
+            for (i, (step_type, blob)) in steps.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO steps VALUES(?1, ?2, ?3)",
+                    rusqlite::params![i as i64, step_type, blob],
+                )
+                .unwrap();
+            }
+        }
+        let parsed = parse_agy_session(&path, &HashSet::new());
+        std::fs::remove_file(&path).unwrap();
+        let roles: Vec<(&str, &str)> = parsed
+            .messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.text.as_str()))
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                ("user", "第一轮提问"),
+                ("assistant", "这是第一轮的中文回复内容，字数足够通过过滤。"),
+                ("user", "第二轮提问"),
+                ("assistant", "这是第二轮的中文回复内容，字数足够通过过滤。"),
+            ]
+        );
+    }
+
+    #[test]
+    fn assistant_reply_with_markdown_table_survives() {
+        // A reply whose table rows carry 3+ pipes used to be classified as a
+        // tool fragment, dropping the ENTIRE reply from reloaded history
+        // (upstream #1388). Multi-line CJK tables are prose, not tool dumps.
+        let reply = "## 排版测试\n\n| 名称 | 类型 | 说明 |\n| --- | --- | --- |\n| 示例 | 字符串 | 演示内容 |";
+        assert!(
+            looks_like_assistant(reply),
+            "markdown table reply must read as assistant prose"
+        );
+        // Single-line pipe dumps without CJK still read as tool summaries.
+        assert!(looks_like_tool_fragment("col_a | col_b | col_c | col_d"));
+    }
+
+    #[test]
     fn tool_json_is_not_treated_as_assistant() {
         let json =
             r#"{"DirectoryPath":"/tmp","toolAction":"Checking","toolSummary":"Check config"}"#;
         assert!(pick_assistant(&[proto(1, 1, json)]).is_none());
+    }
+
+    #[test]
+    fn user_message_extracts_image_attachments_and_strips_internal_tails() {
+        // Real send order: effective_prompt appends the internal tail first,
+        // then build_command appends the image block after it.
+        let raw = crate::engine::images::agy_prompt_with_images(
+            "请分析这两张截图\n\n[CCGUI internal system-tail]\nsystem context",
+            &["/tmp/a.png".to_string(), "/tmp/b.jpg".to_string()],
+            Path::new("/tmp/ws"),
+        );
+        let msg = user_message(1, &raw, Some(1700000000000));
+        assert_eq!(msg.seq, 1);
+        assert_eq!(msg.role, "user");
+        assert_eq!(msg.text, "请分析这两张截图");
+        assert_eq!(msg.ts.as_deref(), Some("1700000000000"));
+        assert_eq!(msg.images, vec!["/tmp/a.png", "/tmp/b.jpg"]);
+    }
+
+    #[test]
+    fn image_only_prompt_survives_history_jsonl_trim() {
+        let _guard = crate::paths::HOME_ENV_LOCK.lock();
+        // An image-only send puts the marker at the very start of the prompt,
+        // and load_user_turns trims each history.jsonl row — eating the
+        // marker's leading blank lines.
+        let scratch =
+            std::env::temp_dir().join(format!("ccgui-agy-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let previous = std::env::var_os("ANTIGRAVITY_HOME");
+        std::env::set_var("ANTIGRAVITY_HOME", &scratch);
+        let prompt = crate::engine::images::agy_prompt_with_images(
+            "",
+            &["/tmp/a.png".to_string()],
+            Path::new("/tmp/ws"),
+        );
+        let row = serde_json::json!({
+            "display": prompt,
+            "timestamp": 1,
+            "conversationId": "conv-image-only",
+        });
+        std::fs::write(scratch.join("history.jsonl"), format!("{row}\n")).unwrap();
+        let path = scratch.join("conv-image-only.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO steps VALUES(0, ?1, ?2)",
+                rusqlite::params![STEP_USER, Vec::<u8>::new()],
+            )
+            .unwrap();
+        }
+        let parsed = parse_agy_session(&path, &HashSet::new());
+        match previous {
+            Some(value) => std::env::set_var("ANTIGRAVITY_HOME", value),
+            None => std::env::remove_var("ANTIGRAVITY_HOME"),
+        }
+        std::fs::remove_dir_all(&scratch).unwrap();
+        let user = parsed
+            .messages
+            .iter()
+            .find(|m| m.role == "user")
+            .expect("user row");
+        assert_eq!(user.text, "");
+        assert_eq!(user.images, vec!["/tmp/a.png"]);
     }
 }

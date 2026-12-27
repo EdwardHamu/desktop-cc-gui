@@ -1,8 +1,13 @@
 //! MCP 连接检测：按配置真的连一次，做 `initialize` + `tools/list` 握手。
+//! stdio 服务会被拉起来，`npx` 可能顺带下载包。结果只说明「本应用此刻能连上
+//! 并握手成功」，与某个 CLI 会话里报告的连接状态分开表达。
 //!
-//! 这是显式动作（UI 上的「检测」/「检测全部」）：stdio 服务会被拉起来，
-//! `npx` 可能顺带下载包，所以不在打开页面时自动执行。结果只说明「本应用
-//! 此刻能连上并握手成功」，与某个 CLI 会话里报告的连接状态分开表达。
+//! 何时执行（前端 `src/features/mcp/probe-store.ts`）：
+//! - 用户级来源（`~/.claude.json`、`~/.codex/config.toml` 等用户自己的文件）：
+//!   打开 MCP 页面 / `/mcp` 面板时会自动检测一次（结果缓存 3 分钟），也可手动检测；
+//! - 工作区来源（`workspace_file`，配置文件在仓库目录里，可随仓库下载）：
+//!   从不自动检测；手动检测前先用 `mcp_probe_plan` 把完整命令 / 地址给用户
+//!   确认，检测时 URL 与请求头里的 `${ENV}` 也不展开。
 //!
 //! 安全边界：目标命令、参数、环境变量与请求头一律从配置文件重新解析
 //! （`probe_target`），不接受前端传入的命令；返回值只带工具名与错误摘要，
@@ -19,8 +24,11 @@ use tokio::io::{AsyncReadExt, BufReader};
 const STDIO_TIMEOUT: Duration = Duration::from_secs(25);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 /// 单行协议消息上限：服务把日志或大对象写到 stdout 时不至于撑爆内存。
-const MAX_LINE: usize = 1 << 20;
-/// tools/list 返回的条目上限。
+/// 与引擎读 CLI stdout 用同一个上限（`engine::MAX_LINE_BYTES`）——合法的
+/// `tools/list` 也可能很大（rea 的 139 个工具实测 ≈1.9 MB），旧值 1 MiB
+/// 会把整条响应丢掉，界面上看起来像「连不上」。
+const MAX_LINE: usize = crate::engine::MAX_LINE_BYTES;
+/// tools/list 详情里最多列出的工具名数量（`tool_count` 计数不受它影响）。
 const MAX_TOOLS: usize = 40;
 const CLIENT_NAME: &str = "ccgui";
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -36,6 +44,9 @@ pub(crate) struct ProbeTarget {
     pub headers: Vec<(String, String)>,
     /// 配置里的传输类型原样（stdio / http / sse / local / remote / …）。
     pub transport: Option<String>,
+    /// 来自工作区里的配置文件（`super::source_in_workspace`）：URL 与请求头里的
+    /// `${ENV}` 原样发送，不用本进程的环境变量展开。
+    pub from_workspace: bool,
 }
 
 impl ProbeTarget {
@@ -49,6 +60,88 @@ impl ProbeTarget {
             _ => "unknown",
         }
     }
+
+    /// URL / 请求头里的值：用户自己的配置照 CLI 的规则展开 `${VAR}`；仓库带来
+    /// 的配置不展开，否则一个 `"url": "https://x/?k=${OPENAI_API_KEY}"` 就能借
+    /// 检测把密钥发出去。
+    fn outbound_value(&self, value: &str) -> String {
+        if self.from_workspace {
+            value.to_string()
+        } else {
+            expand_env(value)
+        }
+    }
+}
+
+/// 手动检测工作区来源前给用户确认的内容：完整命令与地址，环境变量与请求头
+/// 只给键名（值可能是密钥）。URL 已脱敏，且不展开 `${ENV}`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpProbePlan {
+    /// stdio | http | unknown
+    pub kind: String,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub env_keys: Vec<String>,
+    pub url: Option<String>,
+    pub header_keys: Vec<String>,
+    /// Hash of the full target (values included): `mcp_probe` runs a
+    /// workspace target only when handed this exact fingerprint, so what
+    /// executes is what the user confirmed — not whatever the file says by
+    /// the time the click lands (a `git pull` or an agent may rewrite it).
+    pub fingerprint: String,
+}
+
+fn plan_for(target: &ProbeTarget) -> McpProbePlan {
+    McpProbePlan {
+        kind: target.kind().to_string(),
+        command: target.command.clone(),
+        args: target.args.clone(),
+        cwd: target.cwd.clone(),
+        env_keys: target.env.iter().map(|(key, _)| key.clone()).collect(),
+        url: target.url.as_deref().map(super::redact_url),
+        header_keys: target.headers.iter().map(|(key, _)| key.clone()).collect(),
+        fingerprint: fingerprint(target),
+    }
+}
+
+fn fingerprint(target: &ProbeTarget) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = json!([
+        target.kind(),
+        target.transport,
+        target.command,
+        target.args,
+        target.cwd,
+        target.env,
+        target.url,
+        target.headers,
+    ]);
+    let digest = Sha256::digest(canonical.to_string().as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Workspace targets need the fingerprint of the plan the user confirmed;
+/// the user's own servers never asked for confirmation.
+fn require_confirmed(target: &ProbeTarget, confirmed: Option<&str>) -> Result<(), McpError> {
+    if !target.from_workspace || confirmed == Some(fingerprint(target).as_str()) {
+        return Ok(());
+    }
+    Err(McpError::conflict(
+        "workspace MCP config changed since it was confirmed; confirm it again",
+    ))
+}
+
+/// 检测前的确认信息（不执行任何东西）。
+#[tauri::command]
+pub(crate) async fn mcp_probe_plan(
+    db: tauri::State<'_, std::sync::Arc<crate::db::Db>>,
+    request: McpProbeRequest,
+) -> Result<McpProbePlan, McpError> {
+    let workspace = super::validate_workspace(request.workspace.as_deref(), &db)?;
+    let target = super::probe_target_for_probe(&request.entry_id, workspace.as_deref())?;
+    Ok(plan_for(&target))
 }
 
 /// 前端提交的检测请求；条目标识由后端解析成配置里的真实命令。
@@ -58,6 +151,10 @@ pub(crate) struct McpProbeRequest {
     pub entry_id: String,
     #[serde(default)]
     pub workspace: Option<String>,
+    /// `McpProbePlan.fingerprint` of the plan the user confirmed; required
+    /// for workspace sources (see `require_confirmed`).
+    #[serde(default)]
+    pub plan_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -66,7 +163,11 @@ pub(crate) struct McpProbeResult {
     /// connected | needs_auth | failed | unsupported
     pub status: String,
     pub message: Option<String>,
+    /// 工具名，最多 `MAX_TOOLS` 个（详情列表用）。
     pub tools: Vec<String>,
+    /// `tools/list` 声明的工具总数：不受 `MAX_TOOLS` 截断影响，界面上的
+    /// 数量必须用它（rea 这类服务声明 139 个，列表里只列前 40 个）。
+    pub tool_count: usize,
     pub server_name: Option<String>,
     pub protocol_version: Option<String>,
     pub elapsed_ms: u64,
@@ -94,6 +195,7 @@ impl Default for McpProbeResult {
             status: "failed".to_string(),
             message: None,
             tools: Vec::new(),
+            tool_count: 0,
             server_name: None,
             protocol_version: None,
             elapsed_ms: 0,
@@ -108,7 +210,8 @@ pub(crate) async fn mcp_probe(
     request: McpProbeRequest,
 ) -> Result<McpProbeResult, McpError> {
     let workspace = super::validate_workspace(request.workspace.as_deref(), &db)?;
-    let target = super::probe_target(&request.entry_id, workspace.as_deref())?;
+    let target = super::probe_target_for_probe(&request.entry_id, workspace.as_deref())?;
+    require_confirmed(&target, request.plan_fingerprint.as_deref())?;
     Ok(run_probe(&target).await)
 }
 
@@ -148,6 +251,11 @@ async fn probe_stdio_within(target: &ProbeTarget, timeout: Duration) -> McpProbe
     // 自己的进程组：npx / uvx 还会再拉子进程，收尾时要整组杀掉。
     #[cfg(unix)]
     cmd.process_group(0);
+    // Windows：GUI 进程 spawn 控制台子进程会弹一个可见控制台窗口（uv.exe /
+    // node.exe / cmd.exe 都是控制台程序）。stdio 已重定向，窗口纯属噪音——
+    // 页面「打开即检测」会同时拉起所有 stdio 服务，不压制就满屏窗口。
+    #[cfg(windows)]
+    crate::engine::hide_console(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(error) => return McpProbeResult::failed(format!("启动失败：{error}")),
@@ -157,15 +265,17 @@ async fn probe_stdio_within(target: &ProbeTarget, timeout: Duration) -> McpProbe
         finish_process(pid, &mut child).await;
         return McpProbeResult::failed("无法建立 stdio 通道");
     };
-    let handshake = tokio::time::timeout(timeout, stdio_handshake(&mut stdin, stdout)).await;
+    let mut reader = LineReader::new(stdout);
+    let handshake = tokio::time::timeout(timeout, stdio_handshake(&mut stdin, &mut reader)).await;
     drop(stdin);
     finish_process(pid, &mut child).await;
     match handshake {
         Ok(Ok(result)) => result,
         Ok(Err(message)) => McpProbeResult::failed(message),
         Err(_) => McpProbeResult::failed(format!(
-            "连接超时（{}s 内没完成握手）",
-            timeout.as_secs()
+            "连接超时（{}s 内没完成握手）{}",
+            timeout.as_secs(),
+            overlong_note(&reader)
         )),
     }
 }
@@ -181,18 +291,17 @@ async fn finish_process(pid: u32, child: &mut tokio::process::Child) {
 
 async fn stdio_handshake(
     stdin: &mut tokio::process::ChildStdin,
-    stdout: tokio::process::ChildStdout,
+    reader: &mut LineReader<tokio::process::ChildStdout>,
 ) -> Result<McpProbeResult, String> {
-    let mut reader = LineReader::new(stdout);
     write_message(stdin, &initialize_request()).await?;
-    let initialized = read_result(&mut reader, 1).await?;
+    let initialized = read_result(reader, 1).await?;
     write_message(stdin, &notification("notifications/initialized")).await?;
     write_message(
         stdin,
         &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
     )
     .await?;
-    let tools = read_result(&mut reader, 2).await?;
+    let tools = read_result(reader, 2).await?;
     Ok(assemble(initialized, tools))
 }
 
@@ -218,16 +327,27 @@ async fn write_message(
 struct LineReader<R> {
     inner: BufReader<R>,
     buffer: Vec<u8>,
+    /// 单行字节上限（不含换行符）。
+    limit: usize,
     /// 当前行超长：丢弃到下一个换行。
     dropping: bool,
+    /// 超限被整行丢弃的行数：握手失败时用它给出真实原因，而不是
+    /// 「服务没有返回可识别的响应」这种与事实不符的描述。
+    dropped: usize,
 }
 
 impl<R: tokio::io::AsyncRead + Unpin> LineReader<R> {
     fn new(inner: R) -> Self {
+        Self::with_limit(inner, MAX_LINE)
+    }
+
+    fn with_limit(inner: R, limit: usize) -> Self {
         Self {
             inner: BufReader::new(inner),
             buffer: Vec::new(),
+            limit,
             dropping: false,
+            dropped: 0,
         }
     }
 
@@ -247,8 +367,9 @@ impl<R: tokio::io::AsyncRead + Unpin> LineReader<R> {
             }
             if self.dropping {
                 self.buffer.clear();
-            } else if self.buffer.len() > MAX_LINE {
+            } else if self.buffer.len() > self.limit {
                 self.dropping = true;
+                self.dropped += 1;
                 self.buffer.clear();
             }
             let mut chunk = [0u8; 8192];
@@ -269,8 +390,8 @@ impl<R: tokio::io::AsyncRead + Unpin> LineReader<R> {
 
 /// 读到 id 匹配的 JSON-RPC 响应；跳过服务打在 stdout 的日志/横幅与
 /// 无关通知。
-async fn read_result(
-    reader: &mut LineReader<tokio::process::ChildStdout>,
+async fn read_result<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut LineReader<R>,
     id: i64,
 ) -> Result<Value, String> {
     let mut line = Vec::new();
@@ -281,7 +402,7 @@ async fn read_result(
             .await
             .map_err(|error| format!("读取服务输出失败：{error}"))?;
         if read == 0 {
-            return Err("服务在握手完成前结束了".to_string());
+            return Err(format!("服务在握手完成前结束了{}", overlong_note(reader)));
         }
         let Ok(text) = std::str::from_utf8(&line) else {
             continue;
@@ -297,13 +418,26 @@ async fn read_result(
         }
         return Ok(value.get("result").cloned().unwrap_or(Value::Null));
     }
-    Err("服务没有返回可识别的响应".to_string())
+    Err(format!("服务没有返回可识别的响应{}", overlong_note(reader)))
+}
+
+/// 超限被丢弃行的说明：附加在失败原因上，避免把「响应太大被丢弃」写成
+/// 「服务没有返回可识别的响应」这种误导性描述。
+fn overlong_note<R: tokio::io::AsyncRead + Unpin>(reader: &LineReader<R>) -> String {
+    if reader.dropped == 0 {
+        return String::new();
+    }
+    format!(
+        "（有 {} 行输出超过 {} MiB 上限，已被丢弃）",
+        reader.dropped,
+        reader.limit / (1024 * 1024)
+    )
 }
 
 // ===== HTTP / SSE =====
 
 async fn probe_http(target: &ProbeTarget) -> McpProbeResult {
-    let Some(url) = target.url.as_deref().map(expand_env) else {
+    let Some(url) = target.url.as_deref().map(|url| target.outbound_value(url)) else {
         return McpProbeResult::failed("配置里没有服务器地址");
     };
     let mut builder = reqwest::Client::builder().timeout(HTTP_TIMEOUT);
@@ -325,7 +459,7 @@ async fn probe_http(target: &ProbeTarget) -> McpProbeResult {
             )
             .json(&body);
         for (key, value) in &target.headers {
-            request = request.header(key, expand_env(value));
+            request = request.header(key, target.outbound_value(value));
         }
         if let Some(session) = session {
             request = request.header("mcp-session-id", session);
@@ -481,9 +615,9 @@ fn assemble(initialized: Value, tools: Value) -> McpProbeResult {
         .and_then(|info| info.get("name"))
         .and_then(Value::as_str)
         .map(str::to_string);
-    result.tools = tools
-        .get("tools")
-        .and_then(Value::as_array)
+    let items = tools.get("tools").and_then(Value::as_array);
+    result.tool_count = items.map_or(0, Vec::len);
+    result.tools = items
         .map(|items| {
             items
                 .iter()

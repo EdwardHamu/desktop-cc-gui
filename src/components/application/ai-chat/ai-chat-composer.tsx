@@ -9,6 +9,7 @@ import {
   type MutableRefObject,
   type ReactNode,
 } from "react";
+import { useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import GitMerge from "lucide-react/dist/esm/icons/git-merge";
 import Globe from "lucide-react/dist/esm/icons/globe";
@@ -33,10 +34,11 @@ import { ComposerResizeHandle } from "@/components/application/ai-chat/composer-
 import { ComposerEditable } from "@/components/application/ai-chat/composer-editable";
 import { ComposerToolbar } from "@/components/application/ai-chat/composer-toolbar";
 import { ComposerPickerMenus } from "@/components/application/ai-chat/composer-picker-menus";
-import { SelectedAgentChip } from "@/components/application/ai-chat/composer-agent-chip";
+import { SelectedBotChip } from "@/components/application/ai-chat/composer-bot-chip";
 import { useComposerPickers } from "@/components/application/ai-chat/use-composer-pickers";
 import { useComposerInputHandle } from "@/components/application/ai-chat/use-composer-input-handle";
 import { useResizableComposer } from "@/components/application/ai-chat/use-resizable-composer";
+import { getProxyQuickToggleAction, type ProxyQuickToggleState } from "@/components/application/ai-chat/proxy-toggle";
 import {
   FILE_TAG_CLASS,
   extractText,
@@ -49,6 +51,7 @@ import { ipc } from "@/lib/ipc";
 import { listenSettingsChanged } from "@/lib/events";
 import { useTauriEvent } from "@/hooks/use-tauri-event";
 import { ASSUMED_CONTEXT_WINDOW } from "@/features/chat/usage";
+import type { AutoCompactSettings } from "@/features/chat/auto-compact-context";
 import {
   usePromptCompletion,
   usePromptHistoryNav,
@@ -98,6 +101,11 @@ export interface ComposerProps {
   streaming?: boolean;
   /** Greys out send. */
   disabled?: boolean;
+  /** Why send is inert ("prerequisite not met"). Carried to the send control as
+   *  a tooltip + `aria-disabled` instead of a bare grey button: a native
+   *  `disabled` receives neither hover nor focus, so the reason could never be
+   *  read (same rule as the auto-compact switch in agent-limits-card). */
+  disabledReason?: string;
   /** Slot for the add-attachment menu (template AddMenu). */
   addMenu?: ReactNode;
   /** Slot for the CLI + model switcher (CliMenu). */
@@ -108,8 +116,18 @@ export interface ComposerProps {
   inputRef?: MutableRefObject<ComposerInputHandle | null>;
   /** Clipboard images pasted into the field; absent = paste stays text-only. */
   onPasteImages?: (files: File[]) => void;
+  /** Clipboard files resolved to paths (native clipboard read): routed like
+   *  a drop. Absent = pasted files stay ignored. */
+  onPastePaths?: (paths: string[]) => void;
   /** Active workspace root: enables the `@` file-mention picker. */
   workspacePath?: string;
+  /** Active session's engine. The `/` picker only lists engine-advertised
+   *  (`kind: "cli"`) rows for the engine that reported them. */
+  engine?: string;
+  /** Overrides the input's placeholder. Set when the send gesture is blocked by
+   *  a missing prerequisite, so the field stops advertising an Enter that is
+   *  swallowed in that state. */
+  placeholder?: string;
 }
 
 export function Composer({
@@ -121,21 +139,21 @@ export function Composer({
   onStop,
   streaming = false,
   disabled = false,
+  disabledReason,
   addMenu,
   cliMenu,
   permissionMenu,
   inputRef,
   onPasteImages,
+  onPastePaths,
   workspacePath,
+  engine,
+  placeholder,
 }: ComposerProps = {}) {
   const editableRef = useRef<HTMLDivElement>(null);
-  // IME composition tracking (desktop-cc-gui parity): WKWebView fires
-  // `compositionend` BEFORE the Enter keydown that commits the candidate, so
-  // `nativeEvent.isComposing` is already false at that keydown and the plain
-  // check would send the message. Gate Enter on a sync ref plus a 100ms
-  // "recently settled" window after compositionend.
+  // Track active IME composition synchronously; ComposerEditable also checks
+  // keyCode 229 for WebKit's candidate-confirming Enter after compositionend.
   const isComposingRef = useRef(false);
-  const lastCompositionEndTimeRef = useRef(0);
   // Reactive mirror of isComposingRef: gates the ghost completion so IME
   // candidates never produce a suggestion.
   const [isComposing, setIsComposing] = useState(false);
@@ -164,7 +182,7 @@ export function Composer({
     if (el && !isComposingRef.current) renderFileTags(el);
   }, []);
 
-  // `@` mention / `/` slash / `#` agent / `!` prompt pickers: trigger
+  // `@` mention / `/` slash / `#` bot / `!` prompt pickers: trigger
   // tracking, priority arbitration, and select actions live in
   // useComposerPickers. The parent owns the wrapper ref (root div + popover
   // anchor).
@@ -181,16 +199,16 @@ export function Composer({
   const {
     mention,
     slash,
-    agent,
+    bot,
     prompt,
     mentionMenuRef,
     slashMenuRef,
-    agentMenuRef,
+    botMenuRef,
     promptMenuRef,
     updateSlashTrigger,
     updateTriggers,
-    selectedAgent,
-    clearSelectedAgent,
+    selectedBot,
+    clearSelectedBot,
   } = pickers;
 
   // Ghost-text completion from prompt history (desktop-cc-gui parity):
@@ -218,7 +236,10 @@ export function Composer({
   );
 
   // ArrowUp/ArrowDown recall of previously submitted prompts.
-  const { handleKeyDown: handleHistoryKeyDown } = usePromptHistoryNav({
+  const {
+    handleKeyDown: handleHistoryKeyDown,
+    resetNavigation: resetHistoryNavigation,
+  } = usePromptHistoryNav({
     editableRef,
     setText: setEditableText,
   });
@@ -284,13 +305,14 @@ export function Composer({
       <ComposerPickerMenus
         isCollapsed={isCollapsed}
         workspacePath={workspacePath}
+        engine={engine}
         pickers={pickers}
       />
 
-      {/* Pinned-agent chip above the input, styled after the attachment
+      {/* Pinned-bot chip above the input, styled after the attachment
           chips (ConversationFooter); × clears the selection. */}
-      {!isCollapsed && selectedAgent && (
-        <SelectedAgentChip agent={selectedAgent} onClear={clearSelectedAgent} />
+      {!isCollapsed && selectedBot && (
+        <SelectedBotChip bot={selectedBot} onClear={clearSelectedBot} />
       )}
 
       {!isCollapsed && (
@@ -299,18 +321,18 @@ export function Composer({
           sendShortcut={sendShortcut}
           mentionOpen={mention != null}
           slashOpen={slash != null}
-          agentOpen={agent != null}
+          botOpen={bot != null}
           promptOpen={prompt != null}
           completionSuffix={completion.suffix}
           acceptCompletion={completion.accept}
           setEditableText={setEditableText}
           handleHistoryKeyDown={handleHistoryKeyDown}
+          resetHistoryNavigation={resetHistoryNavigation}
           mentionMenuRef={mentionMenuRef}
           slashMenuRef={slashMenuRef}
-          agentMenuRef={agentMenuRef}
+          botMenuRef={botMenuRef}
           promptMenuRef={promptMenuRef}
           isComposingRef={isComposingRef}
-          lastCompositionEndTimeRef={lastCompositionEndTimeRef}
           setIsComposing={setIsComposing}
           emitChange={emitChange}
           syncTags={syncTags}
@@ -318,7 +340,9 @@ export function Composer({
           disabled={disabled}
           onSubmit={onSubmit}
           onPasteImages={onPasteImages}
+          onPastePaths={onPastePaths}
           manualHeightPx={manualHeightPx}
+          placeholder={placeholder}
         />
       )}
 
@@ -329,6 +353,7 @@ export function Composer({
           permissionMenu={permissionMenu}
           streaming={streaming}
           disabled={disabled}
+          disabledReason={disabledReason}
           onStop={onStop}
           onSend={() => onSubmit?.(value ?? "")}
         />
@@ -349,40 +374,18 @@ const EMPTY_LIMITS: UsageLimit[] = [];
 const EMPTY_PLAN = "";
 
 /**
- * Mirrors `validate_proxy_settings` in src-tauri/src/proxy.rs: enabling the
- * proxy requires a configured URL with an http(s)/socks5 scheme and a host.
- * Disabling never fails validation, so an enabled toggle stays operable even
- * if the stored URL is later broken.
- */
-function isUsableProxyUrl(value: string | null): boolean {
-  const trimmed = value?.trim() ?? "";
-  if (!trimmed) return false;
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return false;
-  }
-  const scheme = parsed.protocol.replace(":", "");
-  return (
-    ["http", "https", "socks5", "socks5h"].includes(scheme) &&
-    parsed.hostname.length > 0
-  );
-}
-
-/**
  * One-click network-proxy switch for the composer footer: the glyph carries
  * the state (dim = off, green = on) and the click persists `systemProxyEnabled`
  * through the same read-modify-write funnel the settings page uses, so the two
  * surfaces can never clobber each other.
  *
- * Hidden entirely while off without a usable proxy URL — enabling would fail
- * backend validation anyway, so the entry only appears once the settings page
- * has a valid URL to flip on.
+ * When off without a usable proxy URL, clicking the visible glyph opens the
+ * proxy settings instead of attempting an invalid enable operation.
  */
 function ProxyQuickToggle() {
   const { t } = useTranslation();
-  const [state, setState] = useState<{ enabled: boolean; url: string | null } | null>(null);
+  const navigate = useNavigate();
+  const [state, setState] = useState<ProxyQuickToggleState | null>(null);
   const [busy, setBusy] = useState(false);
 
   const read = useCallback(() => {
@@ -400,6 +403,10 @@ function ProxyQuickToggle() {
 
   const toggle = useCallback(async () => {
     if (busy || !state) return;
+    if (getProxyQuickToggleAction(state) === "settings") {
+      navigate("/settings?page=proxy");
+      return;
+    }
     setBusy(true);
     try {
       const latest = await ipc.getAppSettings();
@@ -412,15 +419,19 @@ function ProxyQuickToggle() {
     } finally {
       setBusy(false);
     }
-  }, [busy, state]);
+  }, [busy, navigate, state]);
 
   if (!state) return null;
   const { enabled } = state;
-  // Off + no valid URL → enabling is impossible; hide the entry. On → always
-  // shown, disabling never fails validation.
-  if (!enabled && !isUsableProxyUrl(state.url)) return null;
-  const label = enabled ? t("chat.proxyOn") : t("chat.proxyOff");
-  const tip = enabled ? t("chat.proxyTipOn") : t("chat.proxyTipOff");
+  const action = getProxyQuickToggleAction(state);
+  const label =
+    action === "settings" ? t("chat.proxyConfigure") : enabled ? t("chat.proxyOn") : t("chat.proxyOff");
+  const tip =
+    action === "settings"
+      ? t("chat.proxyTipConfigure")
+      : enabled
+        ? t("chat.proxyTipOn")
+        : t("chat.proxyTipOff");
   // Mirror the context-meter button exactly: react-aria AriaButton, the same
   // shape/focus classes, colour carries the state. That control never shows
   // a stray circle, so this one should not either.
@@ -428,7 +439,7 @@ function ProxyQuickToggle() {
     <Tooltip>
       <AriaButton
         aria-label={label}
-        aria-pressed={enabled}
+        aria-pressed={action === "toggle" ? enabled : undefined}
         isDisabled={busy}
         onPress={() => void toggle()}
         className={cx(
@@ -486,30 +497,31 @@ export function StatusBar({
   compacting,
   refreshing,
   canCompact,
+  autoCompact,
+  autoCompactDisabled,
+  onAutoCompactEnabledChange,
+  onAutoCompactThresholdChange,
 }: {
   branch?: string;
-  /** Local and remote-tracking branches for the switcher; empty until the
-   *  first load. */
   branches?: BranchMenuItem[];
-  /** Repository display name when the chip tracks a nested repo (file-tree
-   *  selection inside a subfolder repository); prefixes the branch label. */
   branchRepoName?: string;
-  /** Present → the branch label becomes a switcher dropdown. */
   onBranchSelect?: (name: string) => void;
-  /** Workspace folder display names. */
   folders?: string[];
   selectedFolder?: string;
-  onFolderSelect?: (name: string) => void;
+  onFolderSelect?: (index: number) => void;
   usagePct?: number;
-  /** Context window size in tokens for the breakdown card. */
   contextMax?: number;
-  /** Token buckets for the breakdown card; empty until usage is reported. */
   contextSegments?: ContextSegment[];
   onCompactContext?: () => void;
   onRefreshUsage?: () => void;
   compacting?: boolean;
   refreshing?: boolean;
   canCompact?: boolean;
+  autoCompact?: AutoCompactSettings;
+  /** No active session: keep the controls visible but inert. */
+  autoCompactDisabled?: boolean;
+  onAutoCompactEnabledChange?: (enabled: boolean) => void;
+  onAutoCompactThresholdChange?: (threshold: number) => void;
 }) {
   const { t } = useTranslation();
   // `isNonModal` popovers don't dismiss on outside press (react-aria couples
@@ -541,12 +553,16 @@ export function StatusBar({
       refreshUsage: t("chat.refreshUsage"),
       refreshUsageTooltip: t("chat.refreshUsageTooltip"),
       refreshing: t("chat.refreshing"),
+      autoCompactThreshold: t("chat.autoCompactThreshold"),
+      autoCompactEnable: t("chat.autoCompactEnable"),
+      autoCompactDisable: t("chat.autoCompactDisable"),
+      autoCompactNoSession: t("chat.autoCompactNoSession"),
     }),
     [t],
   );
   return (
     <div className="flex h-[26px] w-full items-center justify-between select-none">
-      <div className="flex items-center gap-3">
+      <div className="flex min-w-0 items-center gap-3">
         {folders && folders.length > 0 && (
           <ProjectFolderMenu
             folders={folders}
@@ -583,7 +599,7 @@ export function StatusBar({
           );
         })}
       </div>
-      <div className="flex items-center gap-3">
+      <div className="flex shrink-0 items-center gap-3">
         <ProxyQuickToggle />
         {/* Context meter is always on: 0% until the first usage report. */}
         <AriaDialogTrigger
@@ -618,6 +634,16 @@ export function StatusBar({
                 compacting={compacting}
                 refreshing={refreshing}
                 canCompact={canCompact}
+                autoCompact={
+                  autoCompact
+                    ? {
+                        ...autoCompact,
+                        disabled: autoCompactDisabled === true,
+                        onEnabledChange: onAutoCompactEnabledChange ?? (() => {}),
+                        onThresholdChange: onAutoCompactThresholdChange ?? (() => {}),
+                      }
+                    : undefined
+                }
               />
             </AriaDialog>
           </AriaPopover>

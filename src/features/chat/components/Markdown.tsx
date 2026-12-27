@@ -1,4 +1,15 @@
-import { isValidElement, memo, useMemo, useState, type ComponentProps, type ReactNode } from "react";
+import {
+  isValidElement,
+  memo,
+  startTransition,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
@@ -13,17 +24,27 @@ import {
 } from "./math-delimiters";
 import { RevealText } from "./reveal-text";
 import { useLiveReveal } from "./use-live-reveal";
-import { createRevealPlan } from "./reveal-plan";
-import { createCachedHighlighter } from "./cached-highlight";
+import { useTimelineVisible } from "./timeline-visibility";
+import { planLiveMarkdown, type LiveMarkdown } from "./live-markdown";
+import { codeTokens, createCachedHighlighter, fenceTokens, sharedCachedHighlighter } from "./cached-highlight";
+import { readLongFence } from "./long-fence";
+import { splitMarkdown } from "./markdown-chunks";
 import { openExternal } from "@/lib/platform";
 import { useTranslation } from "react-i18next";
 import Copy from "lucide-react/dist/esm/icons/copy";
 import Check from "lucide-react/dist/esm/icons/check";
-import { useFilesStore } from "@/features/files/store";
-import { markdownRegistry, useRegistry } from "@ccgui/plugin-sdk";
 import { useCopied } from "@/hooks/use-copied";
+import { useLiveMarkdownText } from "@/hooks/use-throttled";
+import { markdownRegistry, useRegistry } from "@ccgui/plugin-sdk";
 import { FileLinkContextMenu } from "./FileLinkContextMenu";
-import { resolveChatFileLink } from "@/features/chat/file-link-resolution";
+import {
+  imageCacheKey,
+  isDirectImageSource,
+  loadMarkdownImage,
+  markdownImageCache,
+} from "./markdown-image-source";
+import { transformMarkdownUrl } from "./markdown-url";
+import { openChatFilePath } from "@/features/chat/open-chat-file";
 import {
   decodeFileLink,
   isFileLinkUrl,
@@ -33,25 +54,72 @@ import {
 } from "@/lib/fileLinks";
 
 const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkDisplayMath, remarkGithubAlerts];
+const MemoMarkdown = memo(ReactMarkdown);
 /** ReactMarkdown's plugin-list prop type, derived here instead of importing
  * `PluggableList` from unified (a transitive dep we don't declare). */
 type PluginListProp = NonNullable<
   ComponentProps<typeof ReactMarkdown>["remarkPlugins"]
 >;
 
-function openFileFromChat(rawPath: string, workspacePath: string) {
-  // Async on purpose: a path that only exists nested below the workspace
-  // root (outer folder opened as workspace) is found through the index
-  // fallback instead of dead-ending in a not-found tab.
-  void resolveChatFileLink(rawPath, workspacePath).then((path) => {
-    if (!path) return;
-    // Opens as a center-area tab; visible at every window width.
-    void useFilesStore.getState().openFile(path);
-  });
+/** Above this size a single ReactMarkdown tree is split into independent
+ *  ~8k-char chunk trees: live streaming only re-parses the growing tail chunk
+ *  (earlier memoized chunks stay untouched), and settled historical replies
+ *  mount their chunks progressively across frames. */
+const PROGRESSIVE_MARKDOWN_FROM = 16_000;
+
+/** Let the plain snapshot paint before the transition starts parsing. */
+function afterPaint(callback: () => void): () => void {
+  if (typeof requestAnimationFrame === "function") {
+    const id = requestAnimationFrame(callback);
+    return () => cancelAnimationFrame(id);
+  }
+  const id = setTimeout(callback, 0);
+  return () => clearTimeout(id);
 }
 
 function openExternalUrl(url: string) {
   openExternal(url);
+}
+
+function MarkdownImage({
+  src,
+  alt = "",
+  title,
+  workspacePath,
+}: {
+  src?: string;
+  alt?: string;
+  title?: string;
+  workspacePath: string;
+}) {
+  const source = src ?? "";
+  const direct = isDirectImageSource(source);
+  const key = imageCacheKey(source, workspacePath);
+  // Keyed by source so a changed src never shows the previous image.
+  const [loaded, setLoaded] = useState<{ key: string; url: string | null } | null>(null);
+
+  useEffect(() => {
+    if (!source || direct) return;
+    let cancelled = false;
+    void loadMarkdownImage(source, workspacePath).then((image) => {
+      if (!cancelled) setLoaded({ key, url: image?.dataUrl ?? null });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [source, workspacePath, direct, key]);
+
+  // A remount (virtualizer scroll back) paints the cached copy at once while
+  // the effect checks the file is unchanged.
+  const imageUrl = direct
+    ? source
+    : loaded?.key === key
+      ? loaded.url
+      : markdownImageCache.peek(key)?.dataUrl ?? null;
+  if (!imageUrl) {
+    return alt ? <span className="md-image-fallback">{alt}</span> : null;
+  }
+  return <img src={imageUrl} alt={alt} title={title} className="md-image" loading="lazy" />;
 }
 
 /** Green dotted-underline file link (parity with desktop-cc-gui). */
@@ -77,7 +145,7 @@ function FileLink({
         onClick={(event) => {
           event.preventDefault();
           event.stopPropagation();
-          openFileFromChat(path, workspacePath);
+          openChatFilePath(path, workspacePath);
         }}
         onContextMenu={(event) => {
           event.preventDefault();
@@ -96,6 +164,165 @@ function FileLink({
     </>
   );
 }
+
+type RenderOptions = {
+  remarkPlugins: PluginListProp;
+  rehypePlugins: PluginListProp;
+  components: Components;
+};
+
+// Keep the original DOM hierarchy and skip parsing unchanged parts.
+const LivePart = memo(function LivePart({
+  part,
+  rehypePlugins,
+  ...options
+}: RenderOptions & { part: LiveMarkdown["parts"][number] }) {
+  return (
+    <ReactMarkdown
+      {...options}
+      rehypePlugins={[...rehypePlugins, part.plan.plugin]}
+      urlTransform={transformMarkdownUrl}
+    >
+      {part.source}
+    </ReactMarkdown>
+  );
+});
+
+/** One independently parsed slice of a large document. Memoized so the
+ *  transition that mounts later slices never re-parses earlier ones. */
+const MarkdownChunk = memo(function MarkdownChunk({
+  text,
+  builtInOnly,
+  growing,
+  remarkPlugins,
+  rehypePlugins,
+  components,
+}: RenderOptions & { text: string; builtInOnly: boolean; growing: boolean }) {
+  const fence = builtInOnly && text.length > PROGRESSIVE_MARKDOWN_FROM ? readLongFence(text) : undefined;
+  const direct = fence && fence.value.length >= PROGRESSIVE_MARKDOWN_FROM ? fence : undefined;
+  const highlight = !growing || !!direct?.closed;
+  const markdown = direct ? direct.tail : text;
+  const hasTail = direct && /[^ \t\r\n]/.test(markdown);
+  return (
+    <div className="md-chunk">
+      {direct && (
+        <CodeBlock>
+          <FenceCode
+            language={direct.language}
+            className={(highlight ? "hljs " : "") + "language-" + direct.language}
+            highlight={highlight}
+          >{direct.value}</FenceCode>
+        </CodeBlock>
+      )}
+      {hasTail && "\n"}
+      {(!direct || hasTail) && (
+        <ReactMarkdown
+          remarkPlugins={remarkPlugins}
+          rehypePlugins={rehypePlugins}
+          components={components}
+          urlTransform={transformMarkdownUrl}
+        >
+          {markdown}
+        </ReactMarkdown>
+      )}
+    </div>
+  );
+});
+
+// Only the built-in highlighter's validated text/span tree reaches here.
+// Keep escaping in React, and memoize by the existing bounded cache entry.
+type Tokens = NonNullable<ReturnType<typeof codeTokens>>;
+function renderTokens(tokens: Tokens): ReactNode {
+  return tokens.map((token, i) => token.type === "text" ? token.value : (
+    <span key={i} className={token.properties.className.join(" ")}>{renderTokens(token.children)}</span>
+  ));
+}
+const HighlightedTokens = memo(function HighlightedTokens({ tokens }: { tokens: Tokens }) {
+  return <>{renderTokens(tokens)}</>;
+});
+
+const TOKENS_PER_GROUP = 512;
+const GROUPS_PER_FRAME = 8;
+const NO_GROUPS: Tokens[] = [];
+
+// Highlight the complete source once so multiline strings and comments
+// keep their grammar context. Split only at top-level text line endings.
+function tokenGroups(tokens: Tokens) {
+  const groups: Tokens[] = [];
+  let start = 0;
+  for (let i = 0; i < tokens.length - 1; i++) {
+    const token = tokens[i];
+    if (i - start < TOKENS_PER_GROUP || token.type !== "text" ||
+        !token.value.endsWith("\n") || token.value.endsWith("\n\n")) continue;
+    const group = tokens.slice(start, i);
+    if (token.value.length > 1) group.push({ type: "text", value: token.value.slice(0, -1) });
+    groups.push(group);
+    start = i + 1;
+  }
+  groups.push(tokens.slice(start));
+  return groups;
+}
+
+function groupText(tokens: Tokens): string {
+  return tokens.map(token => token.type === "text" ? token.value : groupText(token.children)).join("");
+}
+
+const TokenGroup = memo(function TokenGroup({ tokens, active, last }: {
+  tokens: Tokens; active: boolean; last: boolean;
+}) {
+  const text = useMemo(() => groupText(tokens), [tokens]);
+  const content = active ? renderTokens(tokens) : text;
+  if (last) return <>{content}</>;
+  // Keep the line break outside the inline block so selection and innerText
+  // contain precisely one LF at the boundary. Reserve off-screen line height.
+  return (
+    <>
+      <span style={{
+        display: "inline-block", verticalAlign: "bottom", contentVisibility: "auto",
+        containIntrinsicBlockSize: `auto ${text.split("\n").length}lh`,
+      }}>{content}</span>{"\n"}
+    </>
+  );
+});
+
+const FenceCode = memo(function FenceCode({ children, language, className, highlight }: {
+  children: string; language: string; className: string; highlight: boolean;
+}) {
+  const groups = useMemo(() => {
+    const tokens = highlight && fenceTokens(language, children);
+    return tokens ? tokenGroups(tokens) : NO_GROUPS;
+  }, [language, children, highlight]);
+  const [progress, setProgress] = useState({ groups, count: 1 });
+  if (groups !== progress.groups) setProgress({ groups, count: 1 });
+  const ref = useRef<HTMLElement>(null);
+  const visible = useTimelineVisible();
+  const busy = progress.count < groups.length;
+  useEffect(() => {
+    if (!visible || !busy) return;
+    function advance() {
+      // Replacing selected text nodes with spans would collapse the range.
+      const selection = window.getSelection();
+      if (ref.current && selection?.rangeCount && !selection.isCollapsed &&
+          selection.getRangeAt(0).intersectsNode(ref.current)) {
+        document.addEventListener("selectionchange", advance, { once: true });
+        return;
+      }
+      startTransition(() => setProgress({ groups, count: progress.count + GROUPS_PER_FRAME }));
+    }
+    const cancel = afterPaint(advance);
+    return () => {
+      cancel();
+      document.removeEventListener("selectionchange", advance);
+    };
+  }, [groups, progress.count, busy, visible]);
+  return (
+    <code ref={ref} className={className} aria-busy={busy || undefined}>
+      {groups.length === 0 ? children : groups.map((group, i) => (
+        <TokenGroup key={i} tokens={group} active={i < progress.count} last={i === groups.length - 1} />
+      ))}
+    </code>
+  );
+});
 
 /** Pull the raw text out of a rendered <code> node (hljs wraps tokens in
  * spans, so children is a tree, not a string). */
@@ -150,7 +377,7 @@ function CodeBlock({ children }: { children?: ReactNode }) {
 }
 
 export default memo(function Markdown({
-  text,
+  text: source,
   workspacePath,
   streaming = false,
 }: {
@@ -159,12 +386,20 @@ export default memo(function Markdown({
   streaming?: boolean;
 }) {
   const contributions = useRegistry(markdownRegistry);
-  // External rehype plugins may mutate highlighted nodes in place. Avoid
-  // sharing cached subtrees with that pipeline so mutations cannot accumulate.
-  const cachedHighlight = useMemo(() => createCachedHighlighter(undefined, {
-    entries: contributions.some(c => c.rehypePlugins?.length) ? 0 : 32,
-    characters: 256_000,
-  }), [contributions]);
+  const builtInOnly = contributions.length === 0;
+  // Flush a pending parse on hide. The first visible snapshot can include
+  // background appends and must reach the reveal cursor in the same commit.
+  const visible = useTimelineVisible();
+  const wasVisible = useRef(visible);
+  const text = useLiveMarkdownText(source, streaming && visible && wasVisible.current, builtInOnly);
+  // Both rehype plugins and component overrides can mutate highlighted nodes.
+  const cachedHighlight = useMemo(
+    () =>
+      builtInOnly
+        ? sharedCachedHighlighter
+        : createCachedHighlighter(undefined, { entries: 0, characters: 0 }),
+    [builtInOnly],
+  );
   // Historical rows need no reveal spans/subscriptions. Once a live row uses
   // them, retain its DOM shape on settle so selection does not jump.
   const [revealEnabled, setRevealEnabled] = useState(streaming);
@@ -174,10 +409,82 @@ export default memo(function Markdown({
   // not end remark-math's span early; the prepared text feeds both the plan
   // and the renderer so reveal offsets stay aligned with the DOM.
   const mathText = useMemo(() => prepareMathText(text), [text]);
-  const plan = useMemo(createRevealPlan, [mathText, contributions]);
+  const large = text.length > PROGRESSIVE_MARKDOWN_FROM;
+  // Above 16k chars, split into independent ~8k-char chunks. During live
+  // streaming all chunks stay mounted as rich Markdown so the user never sees
+  // formatted text collapse into raw plain text, while `MarkdownChunk` memo
+  // keeps settled prefix chunks from re-parsing on each tail flush. For
+  // settled historical mounts, paint plain-text placeholders first and mount
+  // chunks a couple per frame so opening a huge session never blocks input.
+  const chunks = useMemo(
+    () => (large ? splitMarkdown(mathText) : []),
+    [large, mathText],
+  );
+  const [markdownReadyFor, setMarkdownReadyFor] = useState<string | null>(null);
+  const [visibleChunks, setVisibleChunks] = useState(0);
+  useEffect(() => {
+    // Returning to a kept timeline must continue from the mounted chunks.
+    if (!visible || !large || streaming || revealEnabled || markdownReadyFor === mathText) return;
+    let cancelled = false;
+    const cancel = afterPaint(() => {
+      if (cancelled) return;
+      startTransition(() => {
+        setVisibleChunks(1);
+        setMarkdownReadyFor(mathText);
+      });
+    });
+    return () => {
+      cancelled = true;
+      cancel();
+    };
+  }, [visible, large, streaming, revealEnabled, markdownReadyFor, mathText]);
+  const showMarkdown = !large || streaming || revealEnabled || markdownReadyFor === mathText;
+  const mountedChunks = streaming || revealEnabled ? chunks.length : visibleChunks;
+  useEffect(() => {
+    if (!visible || streaming || revealEnabled || !showMarkdown || !large || visibleChunks === 0 || visibleChunks >= chunks.length) {
+      return;
+    }
+    let cancelled = false;
+    let frame = 0;
+    const schedule = (callback: () => void) => {
+      if (typeof requestAnimationFrame === "function") {
+        frame = requestAnimationFrame(callback);
+      } else {
+        frame = window.setTimeout(callback, 16);
+      }
+    };
+    const cancel = () => {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame);
+      else window.clearTimeout(frame);
+    };
+    const step = () => {
+      schedule(() => {
+        if (cancelled) return;
+        setVisibleChunks((count) => Math.min(count + 2, chunks.length));
+        step();
+      });
+    };
+    step();
+    return () => {
+      cancelled = true;
+      cancel();
+    };
+  }, [visible, streaming, revealEnabled, showMarkdown, large, visibleChunks, chunks.length]);
+  // Only committed snapshots can seed reuse. External plugins may transform
+  // the whole document, so give them a single fresh tree every time.
+  const reveal = revealEnabled && !large;
+  const committed = useRef<LiveMarkdown>();
+  const plan = useMemo(
+    () => reveal ? planLiveMarkdown(mathText, contributions.length ? undefined : committed.current) : undefined,
+    [mathText, contributions, reveal],
+  );
+  useLayoutEffect(() => {
+    wasVisible.current = visible;
+    committed.current = contributions.length ? undefined : plan;
+  }, [plan, contributions, visible]);
   // Show already-received text on mount (including virtualizer remounts);
   // smooth only subsequent arrivals, never replay a paragraph from empty.
-  const controller = useLiveReveal(plan, streaming);
+  const controller = useLiveReveal(plan ?? "", streaming && reveal);
   // Stable components map: a new reference makes ReactMarkdown discard its
   // HAST tree and re-parse the whole document.
   const hostComponents = useMemo<Components>(
@@ -192,6 +499,9 @@ export default memo(function Markdown({
           ? <RevealText controller={controller} start={start}>{children}</RevealText>
           : <span className={className} {...rest}>{children}</span>;
       },
+      img: ({ src, alt, title }) => (
+        <MarkdownImage src={src} alt={alt} title={title} workspacePath={workspacePath} />
+      ),
       a: ({ href, children }) => {
         const url = href ?? "";
         if (isFileLinkUrl(url)) {
@@ -228,7 +538,9 @@ export default memo(function Markdown({
         // plain text, never a navigable anchor.
         return <span>{children}</span>;
       },
-      code: ({ className, children }) => {
+      code: ({ node, className, children }) => {
+        const tokens = node && codeTokens(node);
+        if (tokens) return <code className={className}><HighlightedTokens tokens={tokens} /></code>;
         // Block code (inside <pre>) carries the hljs class — leave it alone.
         if (className) return <code className={className}>{children}</code>;
         const value = extractText(children).trim();
@@ -270,6 +582,18 @@ export default memo(function Markdown({
       ] as PluginListProp,
     [contributions],
   );
+  // Reveal spans and third-party plugins need the complete highlight tree.
+  const directTokensFrom = large && builtInOnly ? PROGRESSIVE_MARKDOWN_FROM : undefined;
+  const chunkRehypePlugins = useMemo(
+    () =>
+      [
+        restoreMathDollars,
+        rehypeKatex,
+        [cachedHighlight, { streaming: false, directTokensFrom }],
+        ...contributions.flatMap((c) => c.rehypePlugins ?? []),
+      ] as PluginListProp,
+    [contributions, cachedHighlight, directTokensFrom],
+  );
   const rehypePlugins = useMemo(
     () =>
       [
@@ -279,11 +603,10 @@ export default memo(function Markdown({
         // restore runs before KaTeX so nested `$...$` reaches the renderer.
         restoreMathDollars,
         rehypeKatex,
-        [cachedHighlight, { streaming }],
+        [cachedHighlight, { streaming, directTokensFrom }],
         ...contributions.flatMap((c) => c.rehypePlugins ?? []),
-        ...(revealEnabled ? [plan.plugin] : []),
       ] as PluginListProp,
-    [contributions, cachedHighlight, streaming, revealEnabled, plan],
+    [contributions, cachedHighlight, streaming, directTokensFrom],
   );
   // Later wins: plugin component overrides may intentionally shadow host
   // keys, and later registrations shadow earlier ones.
@@ -297,26 +620,47 @@ export default memo(function Markdown({
 
   return (
     <div className="prose-chat text-body-regular text-text-primary">
-      <ReactMarkdown
-        remarkPlugins={remarkPlugins}
-        rehypePlugins={rehypePlugins}
-        components={components}
-        urlTransform={(url) =>
-          // file: is deliberately excluded: model output must not smuggle in
-          // local-file URLs. Real file paths are handled via FileLink above.
-          isFileLinkUrl(url) ||
-          /^(https?|mailto):/i.test(url) ||
-          url.startsWith("#") ||
-          url.startsWith("/") ||
-          url.startsWith("./") ||
-          url.startsWith("../") ||
-          /^[A-Za-z]:[\\/]/.test(url)
-            ? url
-            : ""
-        }
-      >
-        {mathText}
-      </ReactMarkdown>
+      {!showMarkdown ? (
+        <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{text}</div>
+      ) : large ? (
+        chunks.map((chunk, index) => {
+          const isGrowingTail = streaming && index === chunks.length - 1;
+          return index < mountedChunks ? (
+            <MarkdownChunk
+              key={chunk.start}
+              text={chunk.text}
+              builtInOnly={builtInOnly}
+              growing={isGrowingTail}
+              remarkPlugins={remarkPlugins}
+              rehypePlugins={isGrowingTail ? rehypePlugins : chunkRehypePlugins}
+              components={components}
+            />
+          ) : (
+            <div className="md-chunk" key={chunk.start} aria-busy="true">
+              <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{chunk.text}</div>
+            </div>
+          );
+        })
+      ) : plan ? (
+        plan.parts.map(part => (
+          <LivePart
+            key={part.start}
+            part={part}
+            remarkPlugins={remarkPlugins}
+            rehypePlugins={rehypePlugins}
+            components={components}
+          />
+        ))
+      ) : (
+        <MemoMarkdown
+          remarkPlugins={remarkPlugins}
+          rehypePlugins={rehypePlugins}
+          components={components}
+          urlTransform={transformMarkdownUrl}
+        >
+          {mathText}
+        </MemoMarkdown>
+      )}
     </div>
   );
 });

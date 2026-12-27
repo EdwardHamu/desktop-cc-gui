@@ -8,10 +8,11 @@ import { useChatStore, sessionKey as toSessionKey, type ActiveSession } from "..
 import { parseAppCommand } from "@/components/application/ai-chat/app-commands";
 import {
   COMPUTER_USE_SETTINGS_HASH,
-  engineSupportsComputerUse,
+  computerUseRefusalKey,
 } from "../computer-use";
 import { useMcpPanel } from "@/features/mcp/panel";
 import { recordPrompt } from "../prompt-history";
+import type { PrepareFollow } from "./send-follow";
 import { IMAGE_EXTENSIONS } from "./use-composer-images";
 
 /** Composer submit/draft/attach/stop handlers plus the pending-@mention
@@ -25,7 +26,9 @@ export function useComposerActions({
   importImageFiles,
   supportsImages,
   composerInputRef,
-}: {  active: ActiveSession | null;
+  prepareFollow,
+}: {
+  active: ActiveSession | null;
   sessionKey: string;
   streaming: boolean;
   images: string[];
@@ -33,6 +36,7 @@ export function useComposerActions({
   importImageFiles: (paths: string[], supported: boolean) => void;
   supportsImages: boolean;
   composerInputRef: React.RefObject<ComposerInputHandle | null>;
+  prepareFollow?: PrepareFollow;
 }) {
   const { t } = useTranslation();
   const pendingMention = useChatStore((s) => s.pendingMention);
@@ -70,39 +74,36 @@ export function useComposerActions({
           ? parseAppCommand(value, active.workspacePath)
           : null;
       if (appCommand?.command === "cua") {
+        // A web-access client cannot drive this machine at all; say so even
+        // for the bare form instead of opening a settings page it can't use.
+        const refusal = computerUseRefusalKey(engines, active.engine);
+        if (refusal === "chat.cuaDesktopOnly") {
+          setSessionError(sessionKey, t(refusal));
+          return;
+        }
         // Bare form opens the setup door: permission status and the grant
         // flow live in Settings → 电脑操控.
         if (!appCommand.arg) {
           window.location.hash = COMPUTER_USE_SETTINGS_HASH;
           return;
         }
-        if (!engineSupportsComputerUse(engines, active.engine)) {
-          setSessionError(sessionKey, t("chat.cuaUnsupportedEngine"));
+        if (refusal) {
+          setSessionError(sessionKey, t(refusal));
           return;
         }
-        recordPrompt(value);
-        setDraft(sessionKey, "");
-        clearImages();
-        // The task rides the queue with its flag, so a drained turn still
-        // drives the machine instead of silently running text-only.
-        if (streaming) {
-          queueMessage(appCommand.arg, images, { computerUse: true }, active);
-          return;
-        }
-        void send(appCommand.arg, images, { computerUse: true }, active);
+      }
+      if (appCommand?.command === "new") {
+        startNewChat(active.workspacePath, undefined, () => {
+          recordPrompt(value);
+          setDraft(sessionKey, "");
+          clearImages();
+        });
         return;
       }
       recordPrompt(value);
       setDraft(sessionKey, "");
       clearImages();
-      // App-level commands ("/new", "/compact", "/mcp") never reach the
-      // engine — headless/protocol launches can't interpret them. A
-      // user-defined catalog command of the same name takes precedence
-      // (parseAppCommand).
-      if (appCommand?.command === "new") {
-        startNewChat(active.workspacePath);
-        return;
-      }
+      // App commands are handled locally; catalog commands take precedence.
       if (appCommand?.command === "compact" && active.sessionId && !streaming) {
         void compactContext(sessionKey);
         return;
@@ -111,15 +112,22 @@ export function useComposerActions({
         useMcpPanel.getState().openPanel();
         return;
       }
-      // A turn is in flight: park the message in the session's queue; the
-      // store drains it FIFO when the turn ends.
+      const computerUse = appCommand?.command === "cua";
+      const prompt = computerUse ? appCommand.arg : value;
+      const options = computerUse ? { computerUse: true } : undefined;
+      const resume = prepareFollow?.();
       if (streaming) {
-        queueMessage(value, images, undefined, active);
+        // Queue acceptance is synchronous. Automatic drain is not a second
+        // user action and must respect a later pause.
+        queueMessage(prompt, images, options, active);
+        resume?.();
         return;
       }
-      void send(value, images, undefined, active);
+      void send(prompt, images, options, active).then(accepted => {
+        if (accepted) resume?.();
+      });
     },
-    [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t],
+    [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t, prepareFollow],
   );
 
   // 文件树「+」的 pendingMention 是全局信号：分屏时只有当前聚焦那一栏（就是
@@ -150,10 +158,10 @@ export function useComposerActions({
     [sessionKey, setDraft],
   );
 
-  // Shared partition for the file picker and OS drops: images flow through
-  // the sandboxed image pipeline (chips); every other file becomes an
-  // @mention at the caret — same as the file tree's "+" — so its content
-  // stays live instead of a frozen sandbox copy.
+  // Shared partition for the file picker, OS drops, and clipboard file
+  // pastes: images flow through the sandboxed image pipeline (chips); every
+  // other file becomes an @mention at the caret — same as the file tree's
+  // "+" — so its content stays live instead of a frozen sandbox copy.
   const routeIncomingPaths = useCallback(
     (paths: string[]) => {
       if (paths.length === 0) return;

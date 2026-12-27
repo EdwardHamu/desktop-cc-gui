@@ -24,33 +24,51 @@ afterEach(() => {
 
 it.each(["wave", "spin"] as const)("samples %s only at 200ms boundaries without opacity interpolation", (variant) => {
   act(() => root.render(<AgentThinking label="Thinking" variant={variant} showTimer={false} />));
-  const snapshot = () => [...host.querySelectorAll<HTMLElement>(".grid > span")].map((el) => el.style.opacity).join(",");
-  let previous = snapshot();
-  for (let frame = 0; frame < 5; frame++) {
-    act(() => vi.advanceTimersByTime(199));
-    expect(snapshot()).toBe(previous);
-    act(() => vi.advanceTimersByTime(1));
-    expect(snapshot()).not.toBe(previous);
-    previous = snapshot();
-  }
-  for (const dot of host.querySelectorAll<HTMLElement>(".grid > span")) expect(dot.style.transition).toBe("none");
+  expect(vi.getTimerCount()).toBe(0);
+  const dots = [...host.querySelectorAll<HTMLElement>(".grid > .bui-agent-thinking-dot")];
+  expect(dots).toHaveLength(9);
+  const css = readFileSync("src/styles/globals.css", "utf8").replace(/\r\n/g, "\n");
+  expect(css).toMatch(/\.bui-agent-thinking-dot \{[^}]*animation-timing-function: step-end;/);
+  const pulse = css.match(/@keyframes bui-agent-thinking-dot \{([\s\S]*?)\n\}/)![1];
+  const samples = [...pulse.matchAll(/([\d.]+)%\s*\{\s*opacity: ([\d.]+);/g)];
+  expect(samples).toHaveLength(17);
+  samples.forEach(([, position], frame) => expect(Number(position) * 32).toBe(frame * 200));
+
+  // jsdom doesn't advance CSS animations. Replay every phase of the CSS loop
+  // against the original wave/spin formula, including the wrap at 3200ms.
+  dots.forEach(({ style }, i) => {
+    expect(style.animationDuration).toBe("3200ms");
+    const advance = -parseFloat(style.animationDelay);
+    expect(advance).toBeGreaterThanOrEqual(0);
+    expect(advance / 200).toBe(Math.round(advance / 200));
+    const x = i % 3;
+    const y = Math.floor(i / 3);
+    const scalar = variant === "wave" ? (x + y) * 3 / 16 : Math.atan2(y - 1, x - 1) / (2 * Math.PI);
+    for (let frame = 0; frame <= 16; frame++) {
+      const behind = (frame * 200 / 640 - scalar + 1) % 1;
+      const opacity = 0.12 + 0.88 * Math.max(0, 1 - behind / 0.3) ** 1.5;
+      expect(Number(samples[(frame + advance / 200) % 16][2])).toBeCloseTo(opacity, 4);
+    }
+  });
   act(() => root.render(null));
   expect(vi.getTimerCount()).toBe(0);
 });
 
-it("refreshes elapsed time every 200ms and still uses wall time", () => {
+it("refreshes elapsed time every 500ms and still uses wall time", () => {
   act(() => root.render(<AgentThinking label="Thinking" variant="stars" startedAt={8000} />));
   expect(host.textContent).toContain("2.0s");
-  act(() => vi.advanceTimersByTime(199));
+  act(() => vi.advanceTimersByTime(499));
   expect(host.textContent).toContain("2.0s");
   act(() => vi.advanceTimersByTime(1));
-  expect(host.textContent).toContain("2.2s");
+  expect(host.textContent).toContain("2.5s");
 });
 
 it("does not run the dot timer for reduced motion", () => {
   vi.stubGlobal("matchMedia", () => ({ matches: true }));
   act(() => root.render(<AgentThinking label="Thinking" showTimer={false} />));
   expect(vi.getTimerCount()).toBe(0);
+  const css = readFileSync("src/styles/globals.css", "utf8");
+  expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.bui-agent-thinking-label[^}]*\}\s*\.bui-agent-thinking-dot\s*\{\s*animation: none;/);
 });
 
 it("aligns staggered stars to the same 200ms frame grid", () => {

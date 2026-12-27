@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Key, KeyboardEvent } from "react";
 import Upload from "lucide-react/dist/esm/icons/upload";
@@ -16,12 +16,24 @@ import {
 import { ipc, type AppSettings } from "@/lib/ipc";
 import { IS_WINDOWS, isWeb, pickFile } from "@/lib/platform";
 import { applyTheme } from "./theme";
+import ChevronDown from "lucide-react/dist/esm/icons/chevron-down";
+import { Collapsible } from "@/components/application/collapsible/collapsible";
+import {
+  applyInterfaceTypography,
+  normalizeFontSize,
+  normalizeUiFontWeight,
+  TYPOGRAPHY_DEFAULTS,
+  type FontSizeField,
+  type InterfaceTypographyPreferences,
+  UI_FONT_WEIGHTS,
+} from "./interface-typography";
 import {
   applyFontPreferences,
   CUSTOM_FONT_VALUE,
   ensureCustomFontLoaded,
   fontErrorMessage,
   fontRole,
+  isValidFontFamily,
   normalizeFontMode,
   type FontField,
   type FontPreferences,
@@ -31,7 +43,13 @@ import { PromptHistoryManager, PromptHistoryToggleRow } from "./PromptHistorySet
 import { CompletionNotificationSettings } from "./CompletionNotificationSettings";
 import { WallpaperSettings } from "./WallpaperSettings";
 import { resolveWorkspaceWallpaper } from "@/features/theme/workspaceWallpaper";
+import { FileTreeHideIgnoredRow } from "./FileTreeHideIgnoredRow";
 import { useChatStore } from "@/features/chat/store";
+import { applyChatColumnWidth, useChatColumnWidth } from "@/features/chat/chat-column";
+import {
+  ensureNotificationPermission,
+  updateCachedNotificationPreferences,
+} from "@/lib/notifications";
 
 export const LANGUAGE_STORAGE_KEY = "ccgui-next.language";
 
@@ -54,11 +72,20 @@ const FONT_FILE_EXTENSIONS = ["ttf", "otf", "ttc", "woff", "woff2"];
 function fontPreferencesOf(settings: AppSettings): FontPreferences {
   return {
     fontFamily: settings.fontFamily,
+    uiFontSize: settings.uiFontSize,
+    contentFontSize: settings.contentFontSize,
+    codeFontSize: settings.codeFontSize,
+    uiFontWeight: settings.uiFontWeight,
     codeFontFamily: settings.codeFontFamily,
     fontFile: settings.fontFile,
     codeFontFile: settings.codeFontFile,
   };
 }
+
+// The backend replaces a complete snapshot. Serialize the read AND the write,
+// including across a close/reopen of General while a save is outstanding.
+let generalWrites = Promise.resolve(true);
+let replyDetailsRevision = 0;
 
 /** App-settings state + persistence for the General page. Kept JSX-free so
  *  the component below only composes the cards. */
@@ -69,13 +96,13 @@ function useGeneralSettingsState() {
   // Raw digits while editing the thread limit; null = show the saved value.
   const [limitText, setLimitText] = useState<string | null>(null);
   // 正在读取/注册上传字体的行；null = 空闲，用于禁用再次点选。
+  const [typographyBusy, setTypographyBusy] = useState(false);
   const [fontBusy, setFontBusy] = useState<FontField | null>(null);
-
 
   useEffect(() => {
     let cancelled = false;
-    ipc
-      .getAppSettings()
+    generalWrites
+      .then(() => ipc.getAppSettings())
       .then((s) => {
         if (cancelled) return;
         setSettings(s);
@@ -92,22 +119,50 @@ function useGeneralSettingsState() {
   // "system" theme follows the OS via a listener bound at the app root
   // (App.tsx → bindSystemThemeSync), so it works without opening Settings.
 
-  // Read-modify-write: the local `settings` descends from a mount-time
-  // snapshot; persisting it whole would clobber concurrent edits (CLI config
-  // page, chat-side model pinning). Apply each patch onto a fresh read.
-  const save = useCallback(async (patch: Partial<AppSettings>): Promise<boolean> => {
-    try {
-      const latest = await ipc.getAppSettings();
-      const next = { ...latest, ...patch };
-      await ipc.updateAppSettings(next);
-      setSettings(next);
-      setError(null);
-      return true;
-    } catch (e) {
-      setError(String(e));
-      return false;
-    }
-  }, []);
+  // The controls are optimistic. A completed write must not replace newer
+  // screen values with the older snapshot it sent.
+  const save = (patch: Partial<AppSettings>) => {
+    const revision = patch.alwaysShowReplyDetails == null ? null : ++replyDetailsRevision;
+    const thinkingRevision = patch.thinkingDefaultCollapsed == null ? null : useChatStore.getState().thinkingDefaultRevision;
+    const autoRevision = patch.thinkingAutoCollapse == null ? null : useChatStore.getState().thinkingAutoRevision;
+    generalWrites = generalWrites.then(async () => {
+      let latest = settings;
+      try {
+        latest = await ipc.getAppSettings();
+        await ipc.updateAppSettings({ ...latest, ...patch });
+        setError(null);
+        return true;
+      } catch (e) {
+        setError(String(e));
+        if (revision != null || thinkingRevision != null || autoRevision != null) {
+          // Native validation can report a warning after committing the
+          // sanitized settings. Re-read before rolling back the chat view.
+          try {
+            latest = await ipc.refreshAppSettings();
+          } catch (readError) {
+            setError([String(e), String(readError)].join("\n"));
+          }
+          if (revision === replyDetailsRevision) {
+            const value = latest?.alwaysShowReplyDetails === true;
+            setSettings((current) => current && { ...current, alwaysShowReplyDetails: value });
+            useChatStore.getState().setAlwaysShowReplyDetails(value);
+          }
+          if (thinkingRevision === useChatStore.getState().thinkingDefaultRevision) {
+            const value = latest?.thinkingDefaultCollapsed === true;
+            setSettings((current) => current && { ...current, thinkingDefaultCollapsed: value });
+            useChatStore.getState().setThinkingDefaultCollapsed(value);
+          }
+          if (autoRevision === useChatStore.getState().thinkingAutoRevision) {
+            const value = latest?.thinkingAutoCollapse ?? true;
+            setSettings((current) => current && { ...current, thinkingAutoCollapse: value });
+            useChatStore.getState().setThinkingAutoCollapse(value);
+          }
+        }
+        return false;
+      }
+    });
+    return generalWrites;
+  };
 
   const onThemeChange = (key: Key | null) => {
     if (!settings || key == null) return;
@@ -172,40 +227,111 @@ function useGeneralSettingsState() {
     useChatStore.getState().setThinkingAutoCollapse(autoCollapse);
     void save({ thinkingAutoCollapse: autoCollapse });
   };
-  /** Font mode commits (默认 / 系统 / 自定义): apply to the document root at
-   *  once (bootstrap re-reads the mirror on the next launch) and persist.
-   *  Entering 自定义 with an uploaded file re-applies that file right away;
-   *  without one the row keeps the mode open until a file is picked. */
-  const onFontModeChange = (field: FontField, value: string) => {
+  const onThinkingDefaultCollapsedChange = (collapsed: boolean) => {
     if (!settings) return;
-    const next = { ...settings, [field]: value };
-    setSettings(next);
-    applyFontPreferences(fontPreferencesOf(next));
-    void save({ [field]: value });
-    const path = value === "custom" ? next[field === "fontFamily" ? "fontFile" : "codeFontFile"] : "";
-    if (path) {
-      void ensureCustomFontLoaded(fontRole(field), path).catch((e) =>
-        setError(fontErrorMessage(e, t)),
-      );
+    setSettings({ ...settings, thinkingDefaultCollapsed: collapsed });
+    useChatStore.getState().setThinkingDefaultCollapsed(collapsed);
+    void save({ thinkingDefaultCollapsed: collapsed });
+  };
+  const onAlwaysShowReplyDetailsChange = (alwaysShow: boolean) => {
+    if (!settings) return;
+    setSettings({ ...settings, alwaysShowReplyDetails: alwaysShow });
+    useChatStore.getState().setAlwaysShowReplyDetails(alwaysShow);
+    void save({ alwaysShowReplyDetails: alwaysShow });
+  };
+  const onWideLayoutChange = (wide: boolean) => {
+    if (!settings) return;
+    setSettings({ ...settings, chatWideLayout: wide });
+    useChatStore.getState().setWideLayout(wide);
+    void save({ chatWideLayout: wide });
+  };
+  const onWallpaperChange = (workspaceWallpaper: AppSettings["workspaceWallpaper"]) => {
+    setSettings((current) => current && { ...current, workspaceWallpaper });
+    void save({ workspaceWallpaper });
+  };
+
+  // These switches select the native owner of each completion channel.
+  // Do not suppress the corresponding frontend alert until Rust has saved it.
+  const onCompletionSave = async (patch: Pick<AppSettings, "sessionCompletionToast" | "sessionCompletionSound">) => {
+    if (await save(patch)) {
+      setSettings((current) => current && { ...current, ...patch });
+      updateCachedNotificationPreferences(patch);
     }
   };
 
-  /** 上传字体：读取并注册成功后才落设置（失败保留原选择并报错）。 */
-  const onFontFilePick = async (field: FontField): Promise<boolean> => {
-    if (!settings) return false;
-    const path = await pickFile(t("settings.fontPickTitle"), [
-      { name: t("settings.fontFileFilter"), extensions: FONT_FILE_EXTENSIONS },
-    ]);
-    if (!path) return false;
+  const onNotificationPrefChange = (patch: Partial<AppSettings>) => {
+    if (!settings) return;
+    setSettings({ ...settings, ...patch });
+    updateCachedNotificationPreferences(patch);
+    if (patch.notificationsEnabled) {
+      void ensureNotificationPermission();
+    }
+    void save(patch);
+  };
+  /** Font-family changes share one save path; a failed save restores the
+   *  applied font and cache instead of leaving a temporary choice active. */
+  const onFontModeChange = async (field: FontField, value: string): Promise<boolean> => {
+    if (!settings || fontBusy || typographyBusy) return false;
+    const normalized = normalizeFontMode(value);
+    const next = { ...settings, [field]: normalized };
     setFontBusy(field);
     try {
+      const path = next[field === "fontFamily" ? "fontFile" : "codeFontFile"];
+      if (normalized === CUSTOM_FONT_VALUE && path) {
+        // Explicitly returning to file mode retries a failed startup load.
+        await ensureCustomFontLoaded(fontRole(field), path, { force: true });
+      }
+      setSettings((current) => current && { ...current, [field]: normalized });
+      applyFontPreferences(fontPreferencesOf(next));
+      const saved = await save({ [field]: normalized });
+      if (!saved) {
+        setSettings((current) => current && { ...current, [field]: settings[field] });
+        applyFontPreferences(fontPreferencesOf(settings));
+      }
+      return saved;
+    } catch (e) {
+      setError(fontErrorMessage(e, t));
+      return false;
+    } finally {
+      setFontBusy(null);
+    }
+  };
+
+  const onTypographyChange = async (patch: InterfaceTypographyPreferences) => {
+    if (!settings || typographyBusy || fontBusy) return;
+    const next = { ...settings, ...patch };
+    setTypographyBusy(true);
+    setSettings(next);
+    applyInterfaceTypography(next);
+    const saved = await save(patch);
+    if (!saved) {
+      setSettings((current) => current && { ...current, ...fontPreferencesOf(settings) });
+      applyInterfaceTypography(settings);
+    }
+    setTypographyBusy(false);
+  };
+
+  /** 上传字体：加载、保存成功后才替换设置；取消或失败保留原选择。 */
+  const onFontFilePick = async (field: FontField): Promise<boolean> => {
+    if (!settings || fontBusy || typographyBusy) return false;
+    setFontBusy(field);
+    try {
+      const path = await pickFile(t("settings.fontPickTitle"), [
+        { name: t("settings.fontFileFilter"), extensions: FONT_FILE_EXTENSIONS },
+      ]);
+      if (!path) return false;
       await ensureCustomFontLoaded(fontRole(field), path, { force: true });
       const fileField = field === "fontFamily" ? "fontFile" : "codeFontFile";
-      const next = { ...settings, [field]: "custom", [fileField]: path };
-      setSettings(next);
+      const next = { ...settings, [field]: CUSTOM_FONT_VALUE, [fileField]: path };
+      const saved = await save({ [field]: CUSTOM_FONT_VALUE, [fileField]: path });
+      if (!saved) {
+        if (settings[field] === CUSTOM_FONT_VALUE && settings[fileField]) {
+          await ensureCustomFontLoaded(fontRole(field), settings[fileField], { force: true });
+        }
+        return false;
+      }
+      setSettings((current) => current && { ...current, [field]: CUSTOM_FONT_VALUE, [fileField]: path });
       applyFontPreferences(fontPreferencesOf(next));
-      void save({ [field]: "custom", [fileField]: path });
-      setError(null);
       return true;
     } catch (e) {
       setError(fontErrorMessage(e, t));
@@ -218,7 +344,8 @@ function useGeneralSettingsState() {
     settings,
     error,
     limitText,
-    save,
+    onWallpaperChange,
+    onCompletionSave,
     fontBusy,
     onThemeChange,
     onTitlebarChange,
@@ -228,8 +355,14 @@ function useGeneralSettingsState() {
     onThreadLimitKeyDown,
     onSendShortcutChange,
     onThinkingAutoCollapseChange,
+    onThinkingDefaultCollapsedChange,
+    onAlwaysShowReplyDetailsChange,
+    typographyBusy,
+    onTypographyChange,
+    onWideLayoutChange,
     onFontModeChange,
     onFontFilePick,
+    onNotificationPrefChange,
   };
 }
 
@@ -242,11 +375,14 @@ function AppearanceCard({
   onThemeChange,
   onTitlebarChange,
   onLanguageChange,
+  typographyBusy,
+  onTypographyChange,
   onFontModeChange,
   onFontFilePick,
   onThreadLimitChange,
   onThreadLimitCommit,
   onThreadLimitKeyDown,
+  onWideLayoutChange,
 }: {
   settings: AppSettings;
   limitText: string | null;
@@ -255,14 +391,23 @@ function AppearanceCard({
   onThemeChange: (key: Key | null) => void;
   onTitlebarChange: (key: Key | null) => void;
   onLanguageChange: (key: Key | null) => void;
-  onFontModeChange: (field: FontField, value: string) => void;
+  typographyBusy: boolean;
+  onTypographyChange: (patch: InterfaceTypographyPreferences) => Promise<void>;
+  onFontModeChange: (field: FontField, value: string) => Promise<boolean>;
   onFontFilePick: (field: FontField) => Promise<boolean>;
   onThreadLimitChange: (value: string) => void;
   onThreadLimitCommit: () => void;
   onThreadLimitKeyDown: (event: KeyboardEvent) => void;
+  onWideLayoutChange: (wide: boolean) => void;
 }) {
   const { t } = useTranslation();
   const startupTitlebarStyle = useTitlebarStyle();
+  // 对话栏宽度档位存在 localStorage（与界面缩放同一范式），不进 AppSettings：
+  // 它只影响前端 CSS 变量，切换即时生效，不需要往返 Rust。
+  const chatColumnWidth = useChatColumnWidth();
+  const onChatColumnWidthChange = (next: number) => {
+    applyChatColumnWidth(next);
+  };
   return (
     <div className="flex w-full flex-col gap-2">
       <SettingsSectionLabel>{t("settings.appearance")}</SettingsSectionLabel>
@@ -279,11 +424,13 @@ function AppearanceCard({
             <SelectItem id="dark">{t("settings.themeDark")}</SelectItem>
           </Select>
         </SettingsRow>
-        <WallpaperSettings
-          value={resolveWorkspaceWallpaper(settings.workspaceWallpaper)}
-          onChange={onWallpaperChange}
-        />
-        {IS_WINDOWS && (
+        {!isWeb && (
+          <WallpaperSettings
+            value={resolveWorkspaceWallpaper(settings.workspaceWallpaper)}
+            onChange={onWallpaperChange}
+          />
+        )}
+        {IS_WINDOWS && !isWeb && (
           <SettingsRow
             anchor="titlebar"
             label={t("settings.titlebar")}
@@ -322,15 +469,46 @@ function AppearanceCard({
           >
             <SelectItem id="zh">{t("settings.langZh")}</SelectItem>
             <SelectItem id="en">{t("settings.langEn")}</SelectItem>
+            <SelectItem id="ko">{t("settings.langKo")}</SelectItem>
           </Select>
         </SettingsRow>
         <ZoomRow />
+        <SettingsRow
+          anchor="chatWideLayout"
+          label={t("settings.chatWideLayout")}
+          description={t("settings.chatWideLayoutDesc")}
+        >
+          <Switch
+            size="sm"
+            aria-label={t("settings.chatWideLayout")}
+            isSelected={settings.chatWideLayout === true}
+            onChange={onWideLayoutChange}
+          />
+        </SettingsRow>
+        <SettingsRow
+          anchor="chatColumnWidth"
+          label={t("settings.chatColumnWidth")}
+          description={t("settings.chatColumnWidthDesc")}
+        >
+          <Select
+            aria-label={t("settings.chatColumnWidth")}
+            selectedKey={String(chatColumnWidth)}
+            onSelectionChange={(key) => onChatColumnWidthChange(Number(key))}
+            triggerClassName={SELECT_TRIGGER}
+            isDisabled={settings.chatWideLayout === true}
+          >
+            <SelectItem id="750">{t("settings.chatColumnWidth750")}</SelectItem>
+            <SelectItem id="960">{t("settings.chatColumnWidth960")}</SelectItem>
+            <SelectItem id="1200">{t("settings.chatColumnWidth1200")}</SelectItem>
+            <SelectItem id="0">{t("settings.chatColumnWidthFull")}</SelectItem>
+          </Select>
+        </SettingsRow>
         <FontFamilyRow
           anchor="fontFamily"
           label={t("settings.fontFamily")}
           value={settings.fontFamily ?? ""}
           filePath={settings.fontFile ?? ""}
-          busy={fontBusy === "fontFamily"}
+          busy={fontBusy !== null || typographyBusy}
           onModeChange={(mode) => onFontModeChange("fontFamily", mode)}
           onPickFile={() => onFontFilePick("fontFamily")}
         />
@@ -340,7 +518,7 @@ function AppearanceCard({
           description={t("settings.codeFontFamilyDesc")}
           value={settings.codeFontFamily ?? ""}
           filePath={settings.codeFontFile ?? ""}
-          busy={fontBusy === "codeFontFamily"}
+          busy={fontBusy !== null || typographyBusy}
           onModeChange={(mode) => onFontModeChange("codeFontFamily", mode)}
           onPickFile={() => onFontFilePick("codeFontFamily")}
         />
@@ -361,7 +539,145 @@ function AppearanceCard({
           />
         </SettingsRow>
       </SettingsCard>
+      <TypographyCard
+        settings={settings}
+        busy={typographyBusy || fontBusy !== null}
+        onChange={onTypographyChange}
+      />
     </div>
+  );
+}
+
+function TypographyCard({
+  settings,
+  busy,
+  onChange,
+}: {
+  settings: AppSettings;
+  busy: boolean;
+  onChange: (patch: InterfaceTypographyPreferences) => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="mt-4">
+      <div className="mb-2 flex items-center justify-between">
+        <button
+          type="button"
+          data-setting-anchor="typographyAdvanced"
+          aria-expanded={open}
+          aria-controls="typography-advanced-panel"
+          onClick={() => setOpen(!open)}
+          className="flex cursor-pointer items-center gap-1 text-body-medium text-text-secondary"
+        >
+          {t("settings.typographyAdvanced")}
+          <ChevronDown
+            className={`size-4 transition-transform duration-150 ${open ? "rotate-180" : ""}`}
+            aria-hidden
+          />
+        </button>
+        <Button
+          size="small"
+          variant="ghost"
+          disabled={busy}
+          onClick={() => void onChange(TYPOGRAPHY_DEFAULTS)}
+        >
+          {t("settings.typographyReset")}
+        </Button>
+      </div>
+      <Collapsible open={open} seconds={0.2}>
+        <div id="typography-advanced-panel">
+          <SettingsCard>
+            {(["uiFontSize", "contentFontSize", "codeFontSize"] as const).map((field) => (
+              <TypographySizeRow
+                key={field}
+                field={field}
+                value={settings[field]}
+                busy={busy}
+                onChange={onChange}
+              />
+            ))}
+            <SettingsRow
+              anchor="uiFontWeight"
+              label={t("settings.uiFontWeight")}
+              description={t("settings.uiFontWeightDesc")}
+            >
+              <Select
+                aria-label={t("settings.uiFontWeight")}
+                selectedKey={normalizeUiFontWeight(settings.uiFontWeight)}
+                isDisabled={busy}
+                onSelectionChange={(key) => {
+                  if (key != null) {
+                    void onChange({ uiFontWeight: normalizeUiFontWeight(String(key)) });
+                  }
+                }}
+                triggerClassName={SELECT_TRIGGER}
+              >
+                {UI_FONT_WEIGHTS.map((value) => (
+                  <SelectItem key={value} id={value}>
+                    {t(`settings.uiFontWeight_${value}`)}
+                  </SelectItem>
+                ))}
+              </Select>
+            </SettingsRow>
+          </SettingsCard>
+        </div>
+      </Collapsible>
+    </div>
+  );
+}
+
+function TypographySizeRow({
+  field,
+  value,
+  busy,
+  onChange,
+}: {
+  field: FontSizeField;
+  value: number;
+  busy: boolean;
+  onChange: (patch: InterfaceTypographyPreferences) => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const size = normalizeFontSize(field, value);
+  const [text, setText] = useState(String(size));
+  useEffect(() => setText(String(size)), [size]);
+  const commit = () => {
+    const next = Number(text);
+    if (!text.trim() || normalizeFontSize(field, next) !== next) {
+      setText(String(size));
+      return;
+    }
+    if (next !== size) void onChange({ [field]: next });
+  };
+  return (
+    <SettingsRow
+      anchor={field}
+      label={t(`settings.${field}`)}
+      description={t(`settings.${field}Desc`)}
+    >
+      <div className="flex shrink-0 items-center gap-2">
+        <Input
+          aria-label={t(`settings.${field}`)}
+          type="number"
+          size="small"
+          className="w-20"
+          value={text}
+          isDisabled={busy}
+          onChange={setText}
+          onBlur={commit}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              (event.target as HTMLInputElement).blur();
+            } else if (event.key === "Escape") {
+              setText(String(size));
+            }
+          }}
+        />
+        <span className="text-body-regular text-text-secondary">px</span>
+      </div>
+    </SettingsRow>
   );
 }
 
@@ -395,14 +711,8 @@ function ZoomRow() {
   );
 }
 
-/** One font row (界面字体 / 代码字体): 系统默认 / 自定义 select. 自定义 shows
- *  a file picker instead of a family list — the picked file is read through
- *  the backend, registered as this row's custom family (font.ts) and applied
- *  at once; the path stays in settings, so returning to 自定义 re-applies it
- *  without uploading again. `customActive` pins the mode select on 自定义
- *  while no file has been picked yet (the stored value is still the old
- *  mode). Web access has no native dialog (and no local file to read), so the
- *  custom option only exists on desktop. */
+/** Uploaded files and typed family lists are separate choices. Empty pending
+ *  choices stay local until a file or valid family has been saved. */
 function FontFamilyRow({
   anchor,
   label,
@@ -419,55 +729,113 @@ function FontFamilyRow({
   value: string;
   filePath: string;
   busy: boolean;
-  onModeChange: (value: string) => void;
+  onModeChange: (value: string) => Promise<boolean>;
   onPickFile: () => Promise<boolean>;
 }) {
   const { t } = useTranslation();
-  const [customActive, setCustomActive] = useState(false);
-  const canCustomize = !isWeb;
-  const isCustomValue = canCustomize && normalizeFontMode(value) === CUSTOM_FONT_VALUE;
-  const custom = customActive || isCustomValue;
-  const mode = custom ? "custom" : "default";
+  const normalized = normalizeFontMode(value);
+  const uploaded = normalized === CUSTOM_FONT_VALUE;
+  const savedText = uploaded ? "" : normalized;
+  const savedMode = uploaded ? "custom" : normalized ? "family" : "default";
+  const [pendingMode, setPendingMode] = useState<"custom" | "family" | null>(null);
+  const [text, setText] = useState(savedText);
+  const [invalid, setInvalid] = useState(false);
+  useEffect(() => {
+    setText(savedText);
+    setInvalid(false);
+    setPendingMode(null);
+  }, [savedText, uploaded]);
+  const mode = pendingMode ?? savedMode;
+  const commit = async () => {
+    if (mode !== "family" || text.trim() === savedText) return;
+    if (text.trim() === CUSTOM_FONT_VALUE || text.trim() === "system" || !isValidFontFamily(text)) {
+      setInvalid(true);
+      return;
+    }
+    const saved = await onModeChange(text.trim());
+    if (!saved) setText(savedText);
+    else setPendingMode(null);
+  };
 
   return (
     <SettingsRow anchor={anchor} label={label} description={description}>
-      <div className="flex items-center gap-2">
+      <div className="flex w-72 max-w-[60%] shrink-0 flex-col items-end">
         <Select
           aria-label={label}
           selectedKey={mode}
+          isDisabled={busy}
           onSelectionChange={(key) => {
             if (key == null) return;
-            const next = String(key);
-            if (next === "custom") {
-              setCustomActive(true);
-              // 已上传过文件：直接重新应用，不必再选一次。
-              if (filePath) onModeChange("custom");
-              return;
+            setInvalid(false);
+            if (key === "family") {
+              setPendingMode("family");
+            } else if (key === "custom") {
+              setPendingMode("custom");
+              if (filePath && !uploaded) {
+                void onModeChange(CUSTOM_FONT_VALUE).then((saved) => {
+                  // 保存失败时回退到实际生效的选项，与 default 分支行为一致。
+                  if (!saved) setPendingMode(null);
+                });
+              }
+            } else {
+              setPendingMode(null);
+              setText("");
+              void onModeChange("");
             }
-            setCustomActive(false);
-            onModeChange("");
           }}
           triggerClassName={SELECT_TRIGGER}
         >
           <SelectItem id="default">{t("settings.fontDefault")}</SelectItem>
-          {canCustomize && <SelectItem id="custom">{t("settings.fontCustom")}</SelectItem>}
+          {(!isWeb || uploaded) && (
+            <SelectItem id="custom" isDisabled={isWeb}>
+              {t("settings.fontCustom")}
+            </SelectItem>
+          )}
+          <SelectItem id="family">{t("settings.fontCustomFamily")}</SelectItem>
         </Select>
-        {custom && (
-          <Button
-            size="small"
-            variant="secondary"
-            leadingIcon={Upload}
-            disabled={busy}
-            onClick={() => {
-              void onPickFile().then((picked) => {
-                if (picked) setCustomActive(false);
-              });
-            }}
-          >
-            <span className="block max-w-56 truncate" title={filePath || undefined}>
-              {filePath ? fileName(filePath) : t("settings.fontChooseFile")}
-            </span>
-          </Button>
+        <Collapsible open={mode === "family"} seconds={0.2} className="w-full">
+          <div className="pt-2">
+            <Input
+              aria-label={`${label} font-family`}
+              size="small"
+              value={text}
+              placeholder={t("settings.fontFamilyPlaceholder")}
+              hint={invalid ? t("settings.fontFamilyInvalid") : undefined}
+              isInvalid={invalid}
+              isDisabled={busy || mode !== "family"}
+              onChange={(next) => {
+                setText(next);
+                setInvalid(false);
+              }}
+              onBlur={() => void commit()}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  (event.target as HTMLInputElement).blur();
+                } else if (event.key === "Escape") {
+                  setText(savedText);
+                  setInvalid(false);
+                }
+              }}
+            />
+          </div>
+        </Collapsible>
+        {!isWeb && (
+          <Collapsible open={mode === "custom"} seconds={0.2} className="max-w-full">
+            <div className="pt-2">
+              <Button
+                size="small"
+                variant="secondary"
+                leadingIcon={Upload}
+                disabled={busy || mode !== "custom"}
+                onClick={() => void onPickFile()}
+              >
+                <span className="block max-w-56 truncate" title={filePath || undefined}>
+                  {filePath ? fileName(filePath) : t("settings.fontChooseFile")}
+                </span>
+              </Button>
+            </div>
+          </Collapsible>
         )}
       </div>
     </SettingsRow>
@@ -480,15 +848,21 @@ function fileName(path: string): string {
 }
 
 /** Behavior card: composer send shortcut, thinking auto-collapse, prompt
- *  history. */
+ *  history, hiding Git-ignored files in the file tree. */
 function BehaviorCard({
   settings,
   onSendShortcutChange,
   onThinkingAutoCollapseChange,
+  onThinkingDefaultCollapsedChange,
+  onAlwaysShowReplyDetailsChange,
+  onNotificationPrefChange,
 }: {
   settings: AppSettings;
   onSendShortcutChange: (key: Key | null) => void;
   onThinkingAutoCollapseChange: (autoCollapse: boolean) => void;
+  onThinkingDefaultCollapsedChange: (collapsed: boolean) => void;
+  onAlwaysShowReplyDetailsChange: (alwaysShow: boolean) => void;
+  onNotificationPrefChange: (patch: Partial<AppSettings>) => void;
 }) {
   const { t } = useTranslation();
   return (
@@ -514,6 +888,19 @@ function BehaviorCard({
         </SettingsRow>
 
         <SettingsRow
+          anchor="thinkingDefaultCollapsed"
+          label={t("settings.thinkingDefaultCollapsed")}
+          description={t("settings.thinkingDefaultCollapsedDesc")}
+        >
+          <Switch
+            size="sm"
+            aria-label={t("settings.thinkingDefaultCollapsed")}
+            isSelected={settings.thinkingDefaultCollapsed ?? false}
+            onChange={onThinkingDefaultCollapsedChange}
+          />
+        </SettingsRow>
+
+        <SettingsRow
           anchor="thinkingAutoCollapse"
           label={t("settings.thinkingAutoCollapse")}
           description={t("settings.thinkingAutoCollapseDesc")}
@@ -525,7 +912,110 @@ function BehaviorCard({
             onChange={onThinkingAutoCollapseChange}
           />
         </SettingsRow>
+        <SettingsRow
+          anchor="alwaysShowReplyDetails"
+          label={t("settings.alwaysShowReplyDetails")}
+          description={t("settings.alwaysShowReplyDetailsDesc")}
+        >
+          <Switch
+            size="sm"
+            aria-label={t("settings.alwaysShowReplyDetails")}
+            isSelected={settings.alwaysShowReplyDetails === true}
+            onChange={onAlwaysShowReplyDetailsChange}
+          />
+        </SettingsRow>
+        <SettingsRow
+          anchor="notifications"
+          label={t("settings.notificationsEnabled")}
+          description={t("settings.notificationsEnabledDesc")}
+        >
+          <Switch
+            size="sm"
+            aria-label={t("settings.notificationsEnabled")}
+            isSelected={settings.notificationsEnabled ?? true}
+            onChange={(enabled) => onNotificationPrefChange({ notificationsEnabled: enabled })}
+          />
+        </SettingsRow>
+        {(settings.notificationsEnabled ?? true) && (
+          <>
+            {IS_WINDOWS && !isWeb && (
+              <SettingsRow
+                anchor="notificationSoundEnabled"
+                label={t("settings.notificationSoundEnabled")}
+                description={t("settings.notificationSoundEnabledDesc")}
+              >
+                <Switch
+                  size="sm"
+                  aria-label={t("settings.notificationSoundEnabled")}
+                  isSelected={settings.notificationSoundEnabled ?? false}
+                  onChange={(enabled) => onNotificationPrefChange({ notificationSoundEnabled: enabled })}
+                />
+              </SettingsRow>
+            )}
+            <SettingsRow
+              anchor="notifyOnCompletion"
+              label={t("settings.notifyOnCompletion")}
+              description={t("settings.notifyOnCompletionDesc")}
+            >
+              <Switch
+                size="sm"
+                aria-label={t("settings.notifyOnCompletion")}
+                isSelected={settings.notifyOnCompletion ?? true}
+                onChange={(onCompletion) => onNotificationPrefChange({ notifyOnCompletion: onCompletion })}
+              />
+            </SettingsRow>
+            <SettingsRow
+              anchor="notifyOnQuestion"
+              label={t("settings.notifyOnQuestion")}
+              description={t("settings.notifyOnQuestionDesc")}
+            >
+              <Switch
+                size="sm"
+                aria-label={t("settings.notifyOnQuestion")}
+                isSelected={settings.notifyOnQuestion ?? true}
+                onChange={(onQuestion) => onNotificationPrefChange({ notifyOnQuestion: onQuestion })}
+              />
+            </SettingsRow>
+            <SettingsRow
+              anchor="notifyOnInterrupted"
+              label={t("settings.notifyOnInterrupted")}
+              description={t("settings.notifyOnInterruptedDesc")}
+            >
+              <Switch
+                size="sm"
+                aria-label={t("settings.notifyOnInterrupted")}
+                isSelected={settings.notifyOnInterrupted ?? true}
+                onChange={(onInterrupted) => onNotificationPrefChange({ notifyOnInterrupted: onInterrupted })}
+              />
+            </SettingsRow>
+            <SettingsRow
+              anchor="notifyOnError"
+              label={t("settings.notifyOnError")}
+              description={t("settings.notifyOnErrorDesc")}
+            >
+              <Switch
+                size="sm"
+                aria-label={t("settings.notifyOnError")}
+                isSelected={settings.notifyOnError ?? true}
+                onChange={(onError) => onNotificationPrefChange({ notifyOnError: onError })}
+              />
+            </SettingsRow>
+            <SettingsRow
+              anchor="notifyWhenUnfocusedOnly"
+              label={t("settings.notifyWhenUnfocusedOnly")}
+              description={t("settings.notifyWhenUnfocusedOnlyDesc")}
+            >
+              <Switch
+                size="sm"
+                aria-label={t("settings.notifyWhenUnfocusedOnly")}
+                isSelected={settings.notifyWhenUnfocusedOnly ?? true}
+                onChange={(unfocusedOnly) => onNotificationPrefChange({ notifyWhenUnfocusedOnly: unfocusedOnly })}
+              />
+            </SettingsRow>
+          </>
+        )}
         <PromptHistoryToggleRow />
+        <FileTreeHideIgnoredRow />
       </SettingsCard>
     </div>
   );
@@ -539,7 +1029,8 @@ export function GeneralSection() {
     settings,
     error,
     limitText,
-    save,
+    onWallpaperChange,
+    onCompletionSave,
     onThemeChange,
     onTitlebarChange,
     onLanguageChange,
@@ -548,11 +1039,16 @@ export function GeneralSection() {
     onThreadLimitKeyDown,
     onSendShortcutChange,
     onThinkingAutoCollapseChange,
+    onThinkingDefaultCollapsedChange,
+    onAlwaysShowReplyDetailsChange,
+    onWideLayoutChange,
     fontBusy,
+    typographyBusy,
+    onTypographyChange,
     onFontModeChange,
     onFontFilePick,
+    onNotificationPrefChange,
   } = useGeneralSettingsState();
-
   return (
     <div className="flex w-full flex-col gap-6">
       {error && (
@@ -567,16 +1063,19 @@ export function GeneralSection() {
         <AppearanceCard
           settings={settings}
           limitText={limitText}
-          onWallpaperChange={(workspaceWallpaper) => { void save({ workspaceWallpaper }); }}
+          onWallpaperChange={onWallpaperChange}
           fontBusy={fontBusy}
           onThemeChange={onThemeChange}
           onTitlebarChange={onTitlebarChange}
           onLanguageChange={onLanguageChange}
+          typographyBusy={typographyBusy}
+          onTypographyChange={onTypographyChange}
           onFontModeChange={onFontModeChange}
           onFontFilePick={onFontFilePick}
           onThreadLimitChange={onThreadLimitChange}
           onThreadLimitCommit={commitThreadLimitText}
           onThreadLimitKeyDown={onThreadLimitKeyDown}
+          onWideLayoutChange={onWideLayoutChange}
         />
       )}
       {settings && (
@@ -584,9 +1083,14 @@ export function GeneralSection() {
           settings={settings}
           onSendShortcutChange={onSendShortcutChange}
           onThinkingAutoCollapseChange={onThinkingAutoCollapseChange}
+          onThinkingDefaultCollapsedChange={onThinkingDefaultCollapsedChange}
+          onAlwaysShowReplyDetailsChange={onAlwaysShowReplyDetailsChange}
+          onNotificationPrefChange={onNotificationPrefChange}
         />
       )}
-      {settings && <CompletionNotificationSettings settings={settings} onSave={async (patch) => { await save(patch); }} />}
+      {settings && !isWeb && (
+        <CompletionNotificationSettings settings={settings} onSave={onCompletionSave} />
+      )}
       {settings && <PromptHistoryManager />}
     </div>
   );

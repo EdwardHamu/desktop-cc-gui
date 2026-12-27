@@ -17,11 +17,15 @@ vi.mock("@/lib/transport", () => ({
 
 const refreshWorkspacesMock = vi.fn();
 const startNewChatMock = vi.fn();
+const setWorkspaceArchivedMock = vi.fn();
+let archivedWorkspaces: string[] = [];
 vi.mock("@/features/chat/store", () => ({
   useChatStore: {
     getState: () => ({
       refreshWorkspaces: refreshWorkspacesMock,
       startNewChat: startNewChatMock,
+      setWorkspaceArchived: setWorkspaceArchivedMock,
+      archivedWorkspaces,
     }),
   },
 }));
@@ -68,6 +72,8 @@ describe("worktree store", () => {
     listenMock.mockReset().mockResolvedValue(() => {});
     refreshWorkspacesMock.mockReset().mockResolvedValue(undefined);
     startNewChatMock.mockReset();
+    setWorkspaceArchivedMock.mockReset().mockResolvedValue(undefined);
+    archivedWorkspaces = [];
     dismissCenterSurfacesMock.mockReset();
   });
 
@@ -105,9 +111,11 @@ describe("worktree store", () => {
     useWorktreeStore.getState().applyProgress(progress(id, "done"));
 
     expect(useWorktreeStore.getState().pending).toHaveLength(0);
-    await vi.waitFor(() => expect(startNewChatMock).toHaveBeenCalledWith(ARGS.worktreePath));
+    // Surfaces clear inside startNewChat, only once the chat really opens.
+    await vi.waitFor(() =>
+      expect(startNewChatMock).toHaveBeenCalledWith(ARGS.worktreePath, undefined, dismissCenterSurfacesMock),
+    );
     expect(refreshWorkspacesMock).toHaveBeenCalled();
-    expect(dismissCenterSurfacesMock).toHaveBeenCalled();
   });
 
   it("done without openSessionAfter refreshes but does not open a chat", async () => {
@@ -117,6 +125,23 @@ describe("worktree store", () => {
     await vi.waitFor(() => expect(refreshWorkspacesMock).toHaveBeenCalled());
     expect(startNewChatMock).not.toHaveBeenCalled();
     expect(dismissCenterSurfacesMock).not.toHaveBeenCalled();
+  });
+
+  it("done under an archived parent unarchives it so the worktree nests instead of floating top-level", async () => {
+    archivedWorkspaces = ["ws-parent"];
+    const id = startOne(false);
+    useWorktreeStore.getState().applyProgress(progress(id, "done"));
+
+    await vi.waitFor(() => expect(setWorkspaceArchivedMock).toHaveBeenCalledWith("ws-parent", false));
+  });
+
+  it("done under a visible parent leaves archive state alone", async () => {
+    archivedWorkspaces = ["ws-other"];
+    const id = startOne(false);
+    useWorktreeStore.getState().applyProgress(progress(id, "done"));
+
+    await vi.waitFor(() => expect(refreshWorkspacesMock).toHaveBeenCalled());
+    expect(setWorkspaceArchivedMock).not.toHaveBeenCalled();
   });
 
   it("failed keeps the row with the error kind for retry", () => {
@@ -145,6 +170,40 @@ describe("worktree store", () => {
     expect(state.pending[0].creationId).not.toBe(id);
     expect(state.pending[0].stage).toBe("validate");
     expect(createMock).toHaveBeenLastCalledWith(state.pending[0].creationId, ARGS);
+  });
+
+  it("retry after a name clash renames with a fresh 3-digit suffix", () => {
+    const id = startOne();
+    useWorktreeStore
+      .getState()
+      .applyProgress(progress(id, "failed", { errorKind: "branch_exists", error: "exists" }));
+
+    useWorktreeStore.getState().retry(id);
+
+    const row = useWorktreeStore.getState().pending[0];
+    expect(row.branch).toMatch(/^pr-1842-x-\d{3}$/);
+    expect(row.branch).not.toBe(ARGS.branch);
+    // 目录跟着分支名走，否则重试还会撞 dir_exists
+    expect(createMock).toHaveBeenLastCalledWith(
+      row.creationId,
+      expect.objectContaining({
+        branch: row.branch,
+        worktreePath: `/repo/app-worktrees/${row.branch}`,
+      }),
+    );
+  });
+
+  it("retry replaces an existing suffix instead of stacking a second one", () => {
+    const args = { ...ARGS, branch: "pr-1842-x-482", worktreePath: "/repo/app-worktrees/pr-1842-x-482" };
+    useWorktreeStore.getState().start(args, { parentPath: args.repoPath, openSessionAfter: true });
+    const id = useWorktreeStore.getState().pending.at(-1)!.creationId;
+    useWorktreeStore.getState().applyProgress(progress(id, "failed", { errorKind: "dir_exists" }));
+
+    useWorktreeStore.getState().retry(id);
+
+    const row = useWorktreeStore.getState().pending.at(-1)!;
+    expect(row.branch).toMatch(/^pr-1842-x-\d{3}$/);
+    expect(row.branch).not.toBe("pr-1842-x-482");
   });
 
   it("retry on a still-running creation is a no-op", () => {

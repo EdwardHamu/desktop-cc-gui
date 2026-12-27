@@ -4,12 +4,18 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import type { AppSettings } from "@/lib/ipc";
 
-const { getAppSettings, updateAppSettings } = vi.hoisted(() => ({
+const { getAppSettings, updateAppSettings, updateCache, platform } = vi.hoisted(() => ({
+  updateCache: vi.fn(),
+  platform: { isWeb: false, IS_WINDOWS: true, pickFile: vi.fn() },
   getAppSettings: vi.fn(),
   updateAppSettings: vi.fn(async (_settings: AppSettings) => null),
 }));
 vi.mock("@/lib/ipc", () => ({ ipc: { getAppSettings, updateAppSettings } }));
-vi.mock("@/lib/platform", () => ({ IS_WINDOWS: true, isWeb: false, pickFile: vi.fn() }));
+vi.mock("@/lib/platform", () => platform);
+vi.mock("@/lib/notifications", () => ({
+  ensureNotificationPermission: vi.fn(),
+  updateCachedNotificationPreferences: updateCache,
+}));
 vi.mock("./titlebar", () => ({ useTitlebarStyle: () => "internal" }));
 vi.mock("./theme", () => ({ applyTheme: vi.fn() }));
 vi.mock("@/lib/zoom", () => ({
@@ -25,13 +31,22 @@ vi.mock("@/components/base/select/select", () => ({
   SelectItem: ({ id, children }: { id: string; children: ReactNode }) => <option value={id}>{children}</option>,
 }));
 vi.mock("./WallpaperSettings", () => ({
-  WallpaperSettings: ({ onChange }: { onChange: (value: unknown) => void }) => (
-    <button data-test="wallpaper" onClick={() => onChange({ kind: "image", path: "E:/wallpaper.png", fit: "cover", darken: 0.2 })}>Wallpaper</button>
+  WallpaperSettings: ({ value, onChange }: {
+    value: NonNullable<AppSettings["workspaceWallpaper"]>;
+    onChange: (next: AppSettings["workspaceWallpaper"]) => void;
+  }) => (
+    <button data-test="wallpaper" onClick={() => onChange({ ...value, mode: "custom", mediaPath: "E:/wallpaper.png" })}>
+      {value.mediaPath ?? "Wallpaper"}
+    </button>
   ),
 }));
 vi.mock("./CompletionNotificationSettings", () => ({
-  CompletionNotificationSettings: ({ onSave }: { onSave: (patch: Partial<AppSettings>) => Promise<void> }) => (
-    <button data-test="notifications" onClick={() => void onSave({ sessionCompletionToast: true })}>Notifications</button>
+  CompletionNotificationSettings: ({ settings, onSave }: {
+    settings: AppSettings;
+    onSave: (patch: Partial<AppSettings>) => Promise<void>;
+  }) => (
+    <button data-test="notifications" aria-pressed={!!settings.sessionCompletionToast}
+      onClick={() => void onSave({ sessionCompletionToast: true })}>Notifications</button>
   ),
 }));
 
@@ -43,6 +58,7 @@ let root: Root;
 let settings: AppSettings;
 beforeEach(async () => {
   vi.clearAllMocks();
+  platform.isWeb = false;
   settings = {
     theme: "light", titlebar: "internal", language: "en", sidebarThreadLimit: 5,
     fontFamily: "", codeFontFamily: "", fontFile: "", codeFontFile: "",
@@ -68,13 +84,36 @@ it("keeps fork wallpaper persistence beside upstream font and zoom settings", as
   await act(async () => host.querySelector<HTMLButtonElement>('[data-test="wallpaper"]')!.click());
   expect(updateAppSettings).toHaveBeenLastCalledWith(expect.objectContaining({
     codeFontFile: "E:/concurrent-font.ttf",
-    workspaceWallpaper: expect.objectContaining({ path: "E:/wallpaper.png" }),
+    workspaceWallpaper: expect.objectContaining({ mediaPath: "E:/wallpaper.png" }),
   }));
+  expect(host.querySelector('[data-test="wallpaper"]')!.textContent).toBe("E:/wallpaper.png");
+  expect(host.querySelector('[data-setting-anchor="chatColumnWidth"]')).not.toBeNull();
+  expect(host.querySelector('[data-setting-anchor="fileTreeHideIgnored"]')).not.toBeNull();
 });
 
 it("passes the extracted settings hook save function to completion notifications", async () => {
   await act(async () => host.querySelector<HTMLButtonElement>('[data-test="notifications"]')!.click());
   expect(updateAppSettings).toHaveBeenLastCalledWith(expect.objectContaining({ sessionCompletionToast: true }));
+  expect(updateCache).toHaveBeenCalledWith({ sessionCompletionToast: true });
+  expect(host.querySelector('[data-test="notifications"]')!.getAttribute("aria-pressed")).toBe("true");
+});
+
+it("does not transfer toast ownership when saving fails", async () => {
+  updateAppSettings.mockRejectedValueOnce(new Error("write failed"));
+  const button = host.querySelector<HTMLButtonElement>('[data-test="notifications"]')!;
+  await act(async () => button.click());
+  expect(updateCache).not.toHaveBeenCalled();
+  expect(button.getAttribute("aria-pressed")).toBe("false");
+  expect(host.querySelector('[role="alert"]')!.textContent).toContain("write failed");
+});
+
+it("shows browser notices without desktop-only controls on Windows Web", async () => {
+  platform.isWeb = true;
+  await act(async () => root.render(<GeneralSection />));
+  expect(host.querySelector('[data-setting-anchor="titlebar"]')).toBeNull();
+  expect(host.querySelector('[data-test="notifications"]')).toBeNull();
+  expect(host.querySelector('[data-test="wallpaper"]')).toBeNull();
+  expect(host.querySelector('[data-setting-anchor="notifyOnCompletion"]')).not.toBeNull();
 });
 
 it("retains all three titlebar modes and compares restart against the startup mode", async () => {

@@ -1,6 +1,8 @@
-import { ipc } from "@/lib/ipc";
+import { ipc, worktreeMetaOf } from "@/lib/ipc";
 import { dismissCenterSurfaces } from "@/features/chat/center-surfaces";
 import { useChatStore } from "@/features/chat/store";
+import type { Disposer, PluginWorkspaceRow, WorktreeBadgeTarget } from "@ccgui/plugin-sdk";
+import { withAuthorizedHostInvoke } from "./hardening";
 
 /**
  * ctx.workspaces.add 的宿主实现：把任意路径登记为侧栏工作区（可选携带
@@ -17,6 +19,86 @@ import { useChatStore } from "@/features/chat/store";
  * `host:workspace:remote` 权限（requireRemotePermission 由 context.ts
  * 注入），不接受只有 host:workspace 的插件设置。
  */
+/**
+ * ctx.workspaces.list 的宿主实现：侧栏同一份 store 的只读快照。
+ *
+ * 刻意只投影契约里的字段——`meta` 是宿主/其它插件写入的私有载荷（如
+ * wsl 远程凭据指向），不进读接口；分组定义也不出（插件要的是展示与路径
+ * 解析，不是侧栏结构）。返回的是拷贝，插件改它动不到 store。
+ */
+export function listPluginWorkspaces(): PluginWorkspaceRow[] {
+  return useChatStore.getState().workspaces.map((workspace) => {
+    // worktree 子行另外投影出分支 / 来源 PR（meta.worktree 的公开部分）：插件
+    // 要用它把 PR 绑到本地 worktree（如 git-tasks 的 WORKTREE 列）。其余 meta
+    // （wsl 等宿主/其它插件的私有载荷）仍然不出。
+    const meta = worktreeMetaOf(workspace);
+    return {
+      id: workspace.id,
+      path: workspace.path,
+      name: workspace.name,
+      ...(workspace.kind ? { kind: workspace.kind } : {}),
+      groupId: workspace.groupId,
+      ...(workspace.parentId ? { parentId: workspace.parentId } : {}),
+      lastOpenedAt: workspace.lastOpenedAt,
+      ...(meta
+        ? {
+            worktree: {
+              branch: meta.branch,
+              ...(meta.prNumber != null ? { prNumber: meta.prNumber } : {}),
+            },
+          }
+        : {}),
+    };
+  });
+}
+
+/** 侧栏 worktree 子行的徽标投影（SDK 0.3.22，ctx.ui.registerWorktreeBadges）。
+ *  只列 kind="worktree" 且带合法 meta.worktree 的行；parentWorkspaceId 取自
+ *  parentId，prNumber 缺失归一为 null（插件不必区分 undefined）。返回新数组，
+ *  插件改它动不到 store。 */
+export function listWorktreeTargets(): WorktreeBadgeTarget[] {
+  const targets: WorktreeBadgeTarget[] = [];
+  for (const workspace of useChatStore.getState().workspaces) {
+    if (workspace.kind !== "worktree" || !workspace.parentId) continue;
+    const meta = worktreeMetaOf(workspace);
+    if (!meta) continue;
+    targets.push({
+      workspaceId: workspace.id,
+      parentWorkspaceId: workspace.parentId,
+      path: workspace.path,
+      branch: meta.branch,
+      prNumber: meta.prNumber ?? null,
+    });
+  }
+  return targets;
+}
+
+/** 只在 worktree 子行增删或 branch / prNumber / path 变化时回调（浅比较）。
+ *  侧栏每次重排、改名、切换会话都会让 store 变化，插件不该被无关变更唤醒。 */
+export function subscribeWorktreeTargets(
+  cb: (targets: WorktreeBadgeTarget[]) => void,
+): Disposer {
+  let last = listWorktreeTargets();
+  return useChatStore.subscribe(() => {
+    const next = listWorktreeTargets();
+    const unchanged =
+      next.length === last.length &&
+      next.every((target, index) => {
+        const prior = last[index]!;
+        return (
+          target.workspaceId === prior.workspaceId &&
+          target.parentWorkspaceId === prior.parentWorkspaceId &&
+          target.path === prior.path &&
+          target.branch === prior.branch &&
+          target.prNumber === prior.prNumber
+        );
+      });
+    if (unchanged) return;
+    last = next;
+    cb(next);
+  });
+}
+
 export async function addPluginWorkspace(
   pluginId: string,
   path: string,
@@ -33,7 +115,7 @@ export async function addPluginWorkspace(
   // 走 plugin_add_workspace(Rust 侧复核 manifest 授权,见 plugin_caps.rs)
   // 而非通用 add_workspace——后者拒绝 wsl meta,直连 IPC 绕过 JS 门的插件
   // 会在服务端被拦。错误经 invoke 真实传播,不走 store actionError 静默路径。
-  await ipc.pluginAddWorkspace(pluginId, trimmed, meta);
+  await withAuthorizedHostInvoke(() => ipc.pluginAddWorkspace(pluginId, trimmed, meta));
   await useChatStore.getState().refreshWorkspaces();
 }
 

@@ -11,6 +11,7 @@ let deliver: ((events: EngineEventPayload[]) => void) | null = null;
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     listWorkspaces: vi.fn(async () => []),
+    listPendingPlanReviews: vi.fn(async () => []),
     listSessions: vi.fn(async () => []),
     listArchivedSessions: vi.fn(async () => []),
     listEngines: vi.fn(async () => []),
@@ -42,8 +43,8 @@ const TAB = { engine: "claude", sessionId: "s-1", workspacePath: WS };
 let runCounter = 0;
 let runId: string;
 
-/** Settle the turn and let the synchronous drain run: sendPrompt reaches
- *  `ipc.sendMessage` before its first await, so one microtask turn is enough. */
+/** Deliver a terminal event; sending may still wait on asynchronous plugin
+ * preparation, so positive send assertions wait for the IPC boundary. */
 async function settle(kind: "done" | "error", interrupted = false) {
   useChatStore.setState((s) => ({
     bySession: {
@@ -99,9 +100,9 @@ describe("queued messages after a turn settles", () => {
     await settle("done");
 
     expect(deliver, "engine listener registered").not.toBeNull();
-    expect(ipc.sendMessage).toHaveBeenCalledWith(
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ prompt: "继续" }),
-    );
+    ));
     expect(queueOf()).toHaveLength(0);
   });
 
@@ -111,9 +112,9 @@ describe("queued messages after a turn settles", () => {
     await settle("error");
 
     expect(deliver, "engine listener registered").not.toBeNull();
-    expect(ipc.sendMessage).toHaveBeenCalledWith(
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ prompt: "继续" }),
-    );
+    ));
     expect(queueOf()).toHaveLength(0);
   });
 
@@ -140,12 +141,12 @@ describe("queued messages after a turn settles", () => {
       },
     }));
 
-    await useChatStore.getState().sendQueuedNow("q-2");
+    expect(await useChatStore.getState().sendQueuedNow("q-2")).toBe(true);
 
     expect(ipc.interruptSession).toHaveBeenCalled();
-    expect(ipc.sendMessage).toHaveBeenCalledWith(
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ prompt: "再看一遍" }),
-    );
+    ));
     expect(queueOf().map((item) => item.text)).toEqual(["继续"]);
   });
 
@@ -154,12 +155,31 @@ describe("queued messages after a turn settles", () => {
       bySession: { ...s.bySession, [KEY]: { ...s.bySession[KEY], streaming: false } },
     }));
 
-    await useChatStore.getState().sendQueuedNow("q-1");
+    expect(await useChatStore.getState().sendQueuedNow("q-1")).toBe(true);
 
     expect(ipc.interruptSession).not.toHaveBeenCalled();
-    expect(ipc.sendMessage).toHaveBeenCalledWith(
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ prompt: "继续" }),
-    );
+    ));
+  });
+
+  it("does not send a replacement if the selected item is removed during Stop", async () => {
+    const stop = Promise.withResolvers<boolean>();
+    vi.mocked(ipc.interruptSession).mockReturnValueOnce(stop.promise);
+    const chat = useChatStore.getState();
+    chat.queueMessage("leave queued", []);
+    const sending = chat.sendQueuedNow("q-1");
+    chat.removeQueued("q-1");
+    stop.resolve(true);
+    expect(await sending).toBe(false);
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    expect(queueOf()).toMatchObject([{ text: "leave queued" }]);
+  });
+
+  it("does not report a rejected manual queue launch as accepted", async () => {
+    vi.mocked(ipc.sendMessage).mockRejectedValueOnce(new Error("CCGUI_FOLLOWUP_CHANGED"));
+    expect(await useChatStore.getState().sendQueuedNow("q-1")).toBe(false);
+    expect(useChatStore.getState().drafts[KEY]).toContain("继续");
   });
 
   /** A send that never becomes a turn reports no engine event, so the queue
@@ -181,7 +201,7 @@ describe("queued messages after a turn settles", () => {
 
     await settle("error");
 
-    expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
     expect(ipc.sendMessage).toHaveBeenLastCalledWith(
       expect.objectContaining({ prompt: "再看一遍" }),
     );

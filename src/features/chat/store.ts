@@ -1,11 +1,20 @@
 import { create } from "zustand";
 import { ipc, type SessionMeta, type SessionPage } from "@/lib/ipc";
+import { botById } from "@/features/bots/bot-store";
+import { getSelectedBot } from "@/features/bots/selected-bot";
+import {
+  noteSessionEnded,
+  noteTurnCompleted,
+  reviewSchedule,
+  reviewTranscript,
+  type ReviewContext,
+} from "@/features/bots/memory-review";
 import {
   ENGINE_PREF_KEY,
   persistTabs,
   sessionKey,
 } from "./store/persistence";
-import { patchSession } from "./store/stream";
+import { patchSession, resolveLaunchModel } from "./store/stream";
 import { readPermissionPref } from "./store/permissions";
 import { createTabActions } from "./store/tabs";
 import { createMessagingActions } from "./store/messaging";
@@ -13,6 +22,8 @@ import { createSessionActions } from "./store/sessions";
 import { createWorkspaceActions } from "./store/workspaces";
 import { createPreferenceActions } from "./store/preferences";
 import { createComposerActions } from "./store/composer";
+import { NO_ATTACHMENT_MOVES, NO_COMPOSER_ATTACHMENTS } from "./store/attachments";
+import { watchSessionSelection } from "./store/selection";
 import type { ChatStore } from "./store/types";
 
 // Facade re-exports: callers keep importing everything from "../store".
@@ -25,7 +36,6 @@ export type {
 } from "./store/stream";
 export type { ChatStore } from "./store/types";
 export { effectivePermission } from "./store/permissions";
-export { AGENT_BLOCK_HEADER } from "./components/agent-block";
 export { sortedWorkspaceGroups } from "./store/session-utils";
 
 /** Unlisteners for the module-scope event subscriptions set up in init. */
@@ -42,6 +52,7 @@ function loadHistoryPage(
   limit?: number,
   beforeSeq?: number | null,
   meta?: SessionMeta,
+  forceReload?: boolean,
 ): Promise<SessionPage> {
   const m =
     meta ??
@@ -54,29 +65,81 @@ function loadHistoryPage(
           s.workspacePath === workspacePath,
       );
   if (m?.remote && m.remotePath) {
-    return ipc.loadRemoteSessionPage(
-      workspacePath,
-      engine,
-      sessionId,
-      m.remotePath,
-      limit,
-      beforeSeq,
-    );
+    if (forceReload) return ipc.loadRemoteSessionPage(workspacePath, engine, sessionId, m.remotePath, limit, beforeSeq, true);
+    return ipc.loadRemoteSessionPage(workspacePath, engine, sessionId, m.remotePath, limit, beforeSeq);
   }
+  if (forceReload) return ipc.loadSessionPage(engine, sessionId, limit, beforeSeq, true);
   return beforeSeq === undefined
     ? ipc.loadSessionPage(engine, sessionId, limit)
     : ipc.loadSessionPage(engine, sessionId, limit, beforeSeq);
 }
 
-export const useChatStore = create<ChatStore>((set, get) => {
+export const useChatStore = create<ChatStore>((set, get, api) => {
+  /** 一轮对话 / 一个会话的复盘上下文：选中了开着重盘的 Bot 才返回。
+   *  复盘是记忆的子功能：记忆或复盘任一关着、Bot 已删，都不触发。 */
+  function memoryReviewContext(key: string): ReviewContext | null {
+    const s = get();
+    const session = s.bySession[key];
+    // 正在流式的轮次不算「结束」：等它落定或用户真的离开会话再复盘，
+    // 否则整理的是半截对话还多付一次调用。
+    if (!session || session.streaming) return null;
+    const tab = s.openTabs.find(
+      (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
+    );
+    const meta = tab
+      ? undefined
+      : s.sessions.find(
+          (m) => sessionKey(m.engine, m.sessionId, m.workspacePath) === key,
+        );
+    const engine = tab?.engine ?? meta?.engine;
+    const sessionId = tab?.sessionId ?? meta?.sessionId;
+    const workspacePath = tab?.workspacePath ?? meta?.workspacePath;
+    if (!engine || !sessionId || !workspacePath) return null;
+    const selected = getSelectedBot(workspacePath, sessionId);
+    const bot = selected ? botById(selected.id) : null;
+    const schedule = reviewSchedule(bot);
+    if (!bot || !schedule) return null;
+    const transcript = reviewTranscript(session.messages);
+    // 只有工具行没有正文的轮次没什么可整理。
+    if (!transcript.trim()) return null;
+    return {
+      key,
+      botId: bot.id,
+      engine,
+      providerId: session.activeProvider ?? s.providers[engine] ?? null,
+      // A background review is a send like any other: launch from the request
+      // side, never from the name the engine reported running (#1554).
+      model: resolveLaunchModel(tab ?? { engine }, session, s.models[engine]) ?? null,
+      everyNTurns: schedule.everyNTurns,
+      transcript,
+    };
+  }
+
+  const turnSettled = (key: string) => {
+    const context = memoryReviewContext(key);
+    if (context) noteTurnCompleted(context);
+  };
+  const sessionEnded = (
+    engine: string,
+    sessionId: string,
+    workspacePath: string,
+  ) => {
+    const context = memoryReviewContext(
+      sessionKey(engine, sessionId, workspacePath),
+    );
+    if (context) noteSessionEnded(context);
+  };
+
   const {
     activateTab,
     stampActiveTab,
     removeTab,
     forgetClosedTab,
     forgetClosedTabs,
+    onClosedTabChange,
     ...tabActions
-  } = createTabActions({ set, get });
+  } = createTabActions({ set, get, sessionEnded });
+  eventTeardowns.push(api.subscribe(onClosedTabChange));
   const { drainQueue, markUnseenIfBackground, ...messagingActions } =
     createMessagingActions({
       set,
@@ -94,6 +157,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
     forgetClosedTab,
     drainQueue,
     markUnseenIfBackground,
+    turnSettled,
   });
   const workspaceActions = createWorkspaceActions({
     set,
@@ -125,17 +189,33 @@ export const useChatStore = create<ChatStore>((set, get) => {
     threadLimit: 10,
     workspaceGroups: [],
     workspaceAliases: {},
+    workspaceDefaultEngines: {},
+    unavailableNewChat: null,
+    dismissUnavailableNewChat: () => set({ unavailableNewChat: null }),
     archivedWorkspaces: [],
     sendShortcut: "enter",
     thinkingAutoCollapse: true,
+    thinkingDefaultCollapsed: false,
+    thinkingAutoRevision: 0,
+    thinkingDefaultRevision: 0,
+    alwaysShowReplyDetails: false,
+    wideLayout: false,
     bySession: {},
+    pendingPlanReviewsByKey: {},
     streamingByKey: {},
     retryingByKey: {},
+    forkingByKey: {},
     unseen: {},
     drafts: {},
+    composerAttachments: NO_COMPOSER_ATTACHMENTS,
+    composerAttachmentMoves: NO_ATTACHMENT_MOVES,
     pendingMention: null,
     actionError: null,
     initialized: false,
+    restoredSessionKeys: {},
+    createdSessionKeys: {},
+    sessionContributions: {},
+    pendingRuntimeSwitch: null,
 
     ...sessionActions,
     ...workspaceActions,
@@ -145,6 +225,12 @@ export const useChatStore = create<ChatStore>((set, get) => {
     ...messagingActions,
   };
 });
+
+// Plugins follow the active session's provider/model through every path that
+// moves it, not only the composer pickers (session://selection-changed).
+eventTeardowns.push(
+  watchSessionSelection((listener) => useChatStore.subscribe(listener)),
+);
 
 // Dev-only handle for poking the store from the webview console; stripped
 // from production builds by the env guard.

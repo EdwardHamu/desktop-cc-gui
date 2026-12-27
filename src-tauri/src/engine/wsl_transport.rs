@@ -296,39 +296,53 @@ fn build_script(
     script
 }
 
-/// 把脚本经 ssh stdin 直写发行版 `tee`(脚本内容全程不进命令串,零转义
-/// 需求;命令串只有固定词)。任何失败返回 Err(spawn 前失败,turn 直接报错)。
+fn private_script_upload_command(transport: &WslTransport, remote_path: &str) -> Result<String, String> {
+    // Only internally generated filenames cross the Windows default-shell
+    // layer. Do not put POSIX variables or nested double quotes in its argv.
+    let id = remote_path.strip_prefix("/tmp/ccgui-wsl-")
+        .and_then(|name| name.strip_suffix(".sh"))
+        .ok_or_else(|| "invalid private remote script path".to_string())?;
+    if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("invalid private remote script path".into());
+    }
+    let body = format!("umask 077; set -C; cat > {}", sh_quote(remote_path));
+    Ok(wsl_command_string(transport, &["bash", "-c", &body]))
+}
+
+/// Upload through stdin into an owner-only, exclusively created script. Native
+/// session edits can contain the full transcript, so the remote umask cannot leak it.
 async fn upload_script(
     transport: &WslTransport,
     script_body: &str,
     remote_path: &str,
 ) -> Result<(), String> {
     let mut command = base_ssh_command(transport);
-    command.arg(wsl_command_string(transport, &["tee", remote_path]));
+    command.arg(private_script_upload_command(transport, remote_path)?);
     // stderr 直接丢弃:从不读取却 piped 会在远端写满管缓冲时与 wait 互等
     // 死锁;错误细节本就不进报错文案(下面是固定提示)。
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     let mut child = command
         .spawn()
         .map_err(|e| format!("ssh 脚本上传失败: {e}"))?;
-    let wrote = if let Some(mut stdin) = child.stdin.take() {
+    // Bound pipe write, shutdown, and process completion together. A blocked
+    // remote reader otherwise fills stdin before the wait-only deadline starts.
+    let upload = async {
+        let mut stdin = child.stdin.take()
+            .ok_or_else(|| "ssh 脚本上传未提供 stdin".to_string())?;
         use tokio::io::AsyncWriteExt;
-        let result = stdin.write_all(script_body.as_bytes()).await;
-        stdin.shutdown().await.ok();
+        stdin.write_all(script_body.as_bytes()).await
+            .map_err(|e| format!("ssh 脚本写入失败: {e}"))?;
+        stdin.shutdown().await
+            .map_err(|e| format!("ssh 脚本上传关闭失败: {e}"))?;
         drop(stdin);
-        result
-    } else {
-        Ok(())
+        child.wait().await.map_err(|e| format!("ssh 脚本上传等待失败: {e}"))
     };
-    wrote.map_err(|e| format!("ssh 脚本写入失败: {e}"))?;
-    // 全局 deadline:远端挂起时管道写满会让 wait 与 write 互等,没有超时
-    // 这个 future 永不 resolve(调用链上UI 无取消路径)。超时即 kill,
-    // 不留半写的远端脚本与孤儿 ssh。
-    let status = match tokio::time::timeout(REMOTE_CALL_TIMEOUT, child.wait()).await {
-        Ok(result) => result.map_err(|e| format!("ssh 脚本上传等待失败: {e}"))?,
+    let status = match tokio::time::timeout(REMOTE_CALL_TIMEOUT, upload).await {
+        Ok(result) => result?,
         Err(_) => {
             let _ = child.start_kill();
             return Err(format!(
@@ -381,7 +395,7 @@ pub fn transport_from_meta_json(meta_json: Option<&str>) -> Option<WslTransport>
 
 /// 供调用方在 workspace meta 表里查询(路径 → meta 文本)。
 pub fn workspace_meta_json(db: &crate::db::Db, workspace_path: &str) -> Option<String> {
-    let conn = db.0.lock();
+    let conn = db.read();
     conn.query_row(
         "SELECT meta FROM workspaces WHERE path = ?1",
         [workspace_path],
@@ -438,6 +452,109 @@ pub async fn run_script_output(
     Ok(String::from_utf8_lossy(&strip_transport_noise(output.stdout.as_slice())).to_string())
 }
 
+/// 与 [`run_script_output`] 相同的上传、执行、超时与噪声剥离,但给 stdout 设硬上限:
+/// 最多缓存 `max_stdout_bytes` 字节;再收到哪怕 1 个字节就立刻终止本地 ssh 并报错。
+/// 供大载荷只读传输使用——即使远端脚本的上限失效,本地也不会把整段输出读进内存。
+pub async fn run_script_output_bounded(
+    transport: &WslTransport,
+    script_body: &str,
+    max_stdout_bytes: usize,
+) -> Result<String, String> {
+    let script_id = uuid::Uuid::new_v4().simple().to_string();
+    let remote_path = format!("/tmp/ccgui-wsl-{script_id}.sh");
+    let body = format!("rm -f \"$0\"\n{script_body}");
+    upload_script(transport, &body, &remote_path).await?;
+    let mut command = base_ssh_command(transport);
+    command.arg(wsl_command_string(transport, &["bash", &remote_path]));
+    bounded_output(command, max_stdout_bytes, REMOTE_CALL_TIMEOUT).await
+}
+
+async fn bounded_output(
+    mut command: Command,
+    max_stdout_bytes: usize,
+    deadline: Duration,
+) -> Result<String, String> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // 与 run_script_output 相同的 deadline 与 kill_on_drop 语义。
+    command.kill_on_drop(true);
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("远程命令执行失败: {e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "远程命令缺少 stdout 管道".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "远程命令缺少 stderr 管道".to_string())?;
+
+    use tokio::io::AsyncReadExt as _;
+    // A read error or overflow must cancel the other pipe and the exit wait.
+    // EOF on both pipes does not imply the process has exited.
+    let read_stdout = async move {
+        let mut out = Vec::new();
+        stdout
+            .take(max_stdout_bytes.saturating_add(1) as u64)
+            .read_to_end(&mut out)
+            .await
+            .map_err(|e| format!("读取远程输出失败: {e}"))?;
+        if out.len() > max_stdout_bytes {
+            return Err(format!("远程输出超过上限({max_stdout_bytes}B),已中止读取"));
+        }
+        Ok(out)
+    };
+    let read_stderr = async move {
+        let mut stderr = stderr;
+        let mut err = Vec::new();
+        // Keep only the diagnostic prefix, then drain to avoid backpressure.
+        (&mut stderr)
+            .take(64 * 1024)
+            .read_to_end(&mut err)
+            .await
+            .map_err(|e| format!("读取远程错误输出失败: {e}"))?;
+        tokio::io::copy(&mut stderr, &mut tokio::io::sink())
+            .await
+            .map_err(|e| format!("读取远程错误输出失败: {e}"))?;
+        Ok(err)
+    };
+    let result = tokio::time::timeout(deadline, async {
+        let wait = async {
+            child
+                .wait()
+                .await
+                .map_err(|e| format!("远程命令执行失败: {e}"))
+        };
+        tokio::try_join!(read_stdout, read_stderr, wait)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(format!(
+            "远程命令超时({}s,检查远程主机 wsl.exe 是否无响应)",
+            deadline.as_secs()
+        ))
+    });
+    let (out, err, status) = match result {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(error);
+        }
+    };
+    if !status.success() {
+        return Err(format!(
+            "远程命令退出码 {:?}: {}",
+            status.code(),
+            String::from_utf8_lossy(&err).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&strip_transport_noise(out.as_slice())).to_string())
+}
+
 /// wsl.exe 传输层噪声:NUL 残迹(UTF-16LE lossy 后)与 `wsl:`/`wsl.` 开头
 /// 的诊断行。行结构保留(多行输出各剥各的),载荷行原样通过。
 fn strip_transport_noise(raw: &[u8]) -> Vec<u8> {
@@ -463,6 +580,36 @@ pub fn transport_for_workspace(db: &crate::db::Db, workspace_path: &str) -> Opti
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_transport_covers_exit_and_does_not_wait_for_stderr_after_overflow() {
+        async fn run(script: &str) -> Result<String, String> {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            bounded_output(command, 4, Duration::from_millis(400)).await
+        }
+        assert!(run("exec 1>&- 2>&-; exec sleep 2")
+            .await
+            .unwrap_err()
+            .contains("超时"));
+        assert!(run("printf abcde; exec sleep 2")
+            .await
+            .unwrap_err()
+            .contains("超过上限"));
+        assert_eq!(run("printf abcd").await.unwrap(), "abcd\n");
+        assert!(run("echo failed >&2; exit 9")
+            .await
+            .unwrap_err()
+            .contains("failed"));
+    }
+
+    #[test]
+    fn private_script_upload_rejects_non_generated_paths() {
+        for path in ["/tmp/other.sh", "/tmp/ccgui-wsl-$(id).sh", "/tmp/ccgui-wsl-00.sh", "/tmp/ccgui-wsl-0123456789abcdef0123456789abcdef.sh;echo injected"] {
+            assert!(private_script_upload_command(&tp(), path).is_err());
+        }
+    }
 
     fn tp() -> WslTransport {
         WslTransport {
@@ -623,5 +770,25 @@ mod tests {
         assert!(args[..dashdash]
             .iter()
             .all(|a| a.starts_with('-') || !a.contains('@')));
+    }
+
+    #[test]
+    fn workspace_meta_json_reads_without_waiting_for_writer_mutex() {
+        let dir = std::env::temp_dir().join(format!("ccgui-wsl-meta-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open_at(&dir.join("app.db")).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name, sort_order, meta)
+                 VALUES('w1', '/ws/proj', 'proj', 0, '{\"wsl\":{\"host\":\"10.0.0.2\"}}')",
+                [],
+            )
+            .unwrap();
+        let _writer_guard = db.0.lock();
+        let meta = workspace_meta_json(&db, "/ws/proj");
+        assert_eq!(meta.as_deref(), Some("{\"wsl\":{\"host\":\"10.0.0.2\"}}"));
+        drop(_writer_guard);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

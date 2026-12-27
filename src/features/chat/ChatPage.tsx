@@ -124,6 +124,8 @@ export default function ChatPage() {
     handleTabClose,
     handleTabCloseAll,
     handleTabCloseInactive,
+    handleTabCloseLeft,
+    handleTabCloseRight,
     handleTabReorder,
     sessionById,
     threadStreaming,
@@ -160,6 +162,7 @@ export default function ChatPage() {
     handleRemoveWorkspace,
     handleWorkspaceAlias,
     handleSetWorkspaceArchived,
+    handleSetWorkspacePinned,
     handleNewSession,
     handleNewSessionInWorkspace,
     handleNewBrowser,
@@ -183,11 +186,19 @@ export default function ChatPage() {
   const betaNewBrowser = useBetaFeature("newBrowser");
   const betaMissionWorkbench = useBetaFeature("missionWorkbench");
 
+  // ⌘W: close the tab in view, same path as the tab strip's × (a dirty file
+  // still routes through the save-confirm dialog — unsaved edits are never
+  // dropped silently).
+  const closeActiveTab = useCallback(() => {
+    if (activeTabKey) handleTabClose(activeTabKey);
+  }, [activeTabKey, handleTabClose]);
+
   useChatPageLifecycle(init, gitRefresh, active?.workspacePath);
   useChatShortcutHandlers(
     active?.workspacePath,
     toggleTerminal,
     handleNewSession,
+    closeActiveTab,
   );
 
   return (
@@ -225,6 +236,7 @@ export default function ChatPage() {
         onRemoveWorkspace={handleRemoveWorkspace}
         onWorkspaceAlias={handleWorkspaceAlias}
         onSetWorkspaceArchived={handleSetWorkspaceArchived}
+        onSetWorkspacePinned={handleSetWorkspacePinned}
         archivedRepos={archivedRepos}
         onNewSessionInWorkspace={handleNewSessionInWorkspace}
         onNewSession={handleNewSession}
@@ -246,6 +258,8 @@ export default function ChatPage() {
           onClose={handleTabClose}
           onCloseAll={handleTabCloseAll}
           onCloseInactive={handleTabCloseInactive}
+          onCloseLeft={handleTabCloseLeft}
+          onCloseRight={handleTabCloseRight}
           closeLabel={t("common.close")}
           onReorder={handleTabReorder}
           onNew={handleNewSession}

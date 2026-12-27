@@ -1,8 +1,46 @@
 // Transport picks Tauri IPC natively and the web-access WS bridge in browsers.
-import { invoke, listen } from "./transport";
+import { invoke, isWeb, listen } from "./transport";
 import type { NativePerformanceDiagnostics } from "./performance-types";
 import { withGrantRetry } from "./grant";
 import type { WorkspaceWallpaperSettings } from "@/features/theme/workspaceWallpaper";
+
+// Async Tauri commands can start out of call order. Preserve the caller's
+// order for writes that could overwrite a newer choice and permission reads
+// that must observe a pending write. Independent resources run in parallel.
+const persistenceTails = new Map<string, Promise<unknown>>();
+
+function invokePersisted<T>(
+  key: string,
+  command: string,
+  args?: Record<string, unknown>,
+): Promise<T> {
+  const previous = persistenceTails.get(key) ?? Promise.resolve();
+  const result = previous.then(
+    () => invoke<T>(command, args),
+    () => invoke<T>(command, args),
+  );
+  // A failed request rejects its own caller, not every later write. Remove
+  // the tail once idle so session/plugin keys do not accumulate indefinitely.
+  const settled = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  persistenceTails.set(key, settled);
+  void settled.then(() => {
+    if (persistenceTails.get(key) === settled) persistenceTails.delete(key);
+  });
+  return result;
+}
+
+export interface PiTrustTarget {
+  root: string;
+  directoryId: string;
+}
+
+function desktopPermission<T = boolean>(key: string, command: string, args?: Record<string, unknown>): Promise<T> {
+  if (isWeb) return Promise.reject(new Error("Execution permissions are desktop-only"));
+  return invokePersisted<T>(key, command, args);
+}
 
 // ==================== Shared types (mirror Rust serde camelCase) ====================
 
@@ -47,25 +85,38 @@ export interface TodoItem {
   detail?: string | null;
 }
 
+/** One entry of a todo payload. A patch entry may leave `status` out: the
+ *  update did not set one (a TaskUpdate that only renames), so the item
+ *  keeps its current status. */
+export type TodoPayloadItem = Omit<TodoItem, "status"> & { status?: TodoStatus };
+
 /** Todo-list payload on todo-class tool rows: replace = full snapshot,
- * otherwise a patch matched by content (status "dropped" removes). */
+ * otherwise a patch matched by id, then content (status "dropped" removes). */
 export interface TodosPayload {
-  items: TodoItem[];
+  items: TodoPayloadItem[];
   replace: boolean;
 }
 
 /** One AskUserQuestion question as the CLI emits it (control protocol). */
 export interface QuestionSpec {
   question: string;
+  /** Stable protocol field key; older cards use the displayed question. */
+  answerKey?: string;
+  /** Omitted on legacy cards, where every question requires an answer. */
+  required?: boolean;
   header: string;
   multiSelect?: boolean;
   allowOther?: boolean;
   options: { label: string; description?: string; preview?: string }[];
 }
 
+export const AGENT_STATUS_ROLE = "__agent_status__";
+
 export interface Message {
   seq: number;
-  role: string; // "user" | "assistant" | "tool" | "thinking"
+  /** On a confirmed compaction summary, the command's seq in this transcript. */
+  compactCommandSeq?: number;
+  role: string; // "user" | "assistant" | "tool" | "thinking" | internal tags
   text: string;
   /** Target file of a tool call (read/edit/write/...); renders as a file chip. */
   path?: string | null;
@@ -73,23 +124,46 @@ export interface Message {
   args?: unknown;
   /** Tool execution result/output; shown in the tool panel. */
   result?: unknown;
+  /** Engine call id, shared by live events and transcript rows when available.
+   *  An observer may receive only the result of an already running call. */
+  toolCallId?: string;
   todos?: TodosPayload;
   ts: string | null;
   usage?: unknown;
   model?: string | null;
   /** Reasoning effort level ("low" | "medium" | "high" | "xhigh" | "max" | "ultra") */
   effort?: string | null;
+  /** Requested vs served model/effort recorded when the turn settled (see
+   *  the response check in the tail indicator). Runtime-only: the CLI
+   *  transcript does not carry it, so a reloaded session shows no badge. */
+  responseCheck?: {
+    requested: {
+      model: string | null;
+      effort: string | null;
+      comparisonModel?: string | null;
+    };
+    served: { model: string | null; effort: string | null };
+    reportsServed?: boolean;
+  } | null;
   /** Turn duration in milliseconds (measured from prompt send to turn completion) */
   durationMs?: number | null;
   /** True while the row belongs to the in-flight stream and may still grow. */
   live?: boolean;
+  /** Runtime-only grouping for output received without a local prompt.
+   *  Retained when history loading renumbers a live row. */
+  observedTurn?: number;
+  /** Stable callback identity if a live question or grant moved after history was loaded. */
+  actionSeq?: number;
   /** Permission-denial card state (role "grant"): the CLI denied a tool call
    * targeting `path`; pending until the user answers the card. `dir` is the
-   * directory a grant would cover (grant_scope preview). Grant rows are
-   * ephemeral UI — they are not part of the CLI's session history. */
+   * directory a grant would cover (grant_scope preview). `toolUseId` is the
+   * denied call, which matches a denial's mid-turn and result-line copies.
+   * Grant rows are ephemeral UI — they are not part of the CLI's session
+   * history. */
   grant?: {
     status: "pending" | "granted" | "declined";
     dir?: string | null;
+    toolUseId?: string | null;
   };
   /** AskUserQuestion card state (role "question"): the CLI parked the ask on
    * the control protocol; `pending` until the user picks or skips. `runId`
@@ -100,6 +174,10 @@ export interface Message {
     runId: string;
     toolUseId?: string | null;
     questions: QuestionSpec[];
+    /** Approval choices presented through the regular question controls. */
+    kind?: "permission";
+    /** A native approval. A turn-scoped grant applies until the current turn ends. */
+    permission?: { toolName: string; input?: Record<string, unknown>; scope?: "turn" };
     status: "pending" | "answered" | "dismissed" | "cancelled";
     answers?: Record<string, string | string[]>;
   };
@@ -112,6 +190,17 @@ export interface SessionPage {
   nextBefore: number | null;
   /** Delegation metadata before this page, restored from the session file. */
   subagentHistory: Message[];
+  /** Newest usage before this page, present only when no row on the page
+   *  carries one (the byte budget can cut a page to a single large row). */
+  latestUsage?: unknown;
+}
+
+/** Complete native source, or an editable native-record view for database CLIs. */
+export interface SessionFileDocument {
+  path: string;
+  name: string;
+  text: string;
+  version: string;
 }
 
 export interface Workspace {
@@ -120,6 +209,7 @@ export interface Workspace {
   name: string;
   lastOpenedAt: number | null;
   sortOrder: number | null;
+  pinned?: boolean;
   /** Sidebar group id (工作区分组); null = ungrouped. */
   groupId: string | null;
   /** "worktree" = git worktree child under its parent workspace row;
@@ -138,6 +228,8 @@ export interface Workspace {
 export interface WorktreeMeta {
   branch: string;
   baseRef?: string;
+  /** 创建时实际检出的提交。旧记录和 PR 工作区没有此字段。 */
+  baseCommit?: string;
   prNumber?: number;
   prTitle?: string;
   prUrl?: string;
@@ -188,6 +280,7 @@ export type WorktreeCreateStage =
 
 export type WorktreeErrorKind =
   | "not_a_repo"
+  | "repo_open_failed"
   | "invalid_branch"
   | "branch_not_found"
   | "branch_exists"
@@ -243,6 +336,10 @@ export interface EngineInfo {
    *  server it accepts at launch). The composer's `/ccgui-cua` refuses on
    *  engines that answer false instead of sending a text-only turn. */
   supportsComputerUse?: boolean;
+  /** Whether the engine can mount the per-bot memory tool. False means the
+   *  session still gets MEMORY/USER injected, but the prompt omits the
+   *  记忆使用说明 (it would instruct a tool that does not exist). */
+  supportsMemory?: boolean;
   /** Permission modes the engine honors at spawn ("auto" | "manual" |
    * "plan" | "bypass"); the composer picker greys out the rest. */
   permissions: string[];
@@ -362,9 +459,81 @@ export interface EngineCatalog {
   remote?: boolean;
 }
 
+/** Retry cause as the host classified the CLI's own wording
+ *  (src-tauri/src/engine/activity.rs `classify_retry`). */
+export type RetryCategory =
+  | "network"
+  | "rate_limit"
+  | "overloaded"
+  | "server"
+  | "auth"
+  | "client"
+  | "unknown";
+
+export interface RunToolActivity {
+  id?: string;
+  name: string;
+  sinceMs: number;
+  detail?: string;
+}
+
+export interface RunRetryActivity {
+  atMs: number;
+  attempt: number;
+  max: number;
+  status?: number;
+  category: RetryCategory;
+  message: string;
+}
+
+export interface RunActivitySnapshot {
+  runId: string;
+  engine: string;
+  pid?: number;
+  startedAtMs: number;
+  lastOutputAtMs?: number;
+  lastEventAtMs?: number;
+  lastEvent?: string;
+  responseSinceMs?: number;
+  responseHasOutput: boolean;
+  block?: "thinking" | "text" | "tool_input" | "other";
+  blockSinceMs?: number;
+  tools: RunToolActivity[];
+  retries: RunRetryActivity[];
+  retrying: boolean;
+  compactingSinceMs?: number;
+  awaitingUser: boolean;
+  backgroundTasks: number;
+  lastWarn?: string;
+  lastWarnAtMs?: number;
+  nowMs: number;
+}
+
 export interface SendResult {
   runId: string;
   sessionId: string | null;
+}
+
+/** 会话分叉：`fork_session` 的返回。命令返回时分叉会话**已经落盘**（前缀转录本
+ *  写好 + `sessions` 行登记完成），前端直接按 `targetSessionId` 打开即可。 */
+export interface ForkPlan {
+  sourceSessionId: string;
+  sourceEngine: string;
+  /** 为分支分配的新会话 id（UUIDv4）。 */
+  targetSessionId: string;
+  /** 分叉点是否在来源末尾（完整轮次边界）。 */
+  atTip: boolean;
+  /** 分支保留的源记录条数（`usize::MAX` = 保留整个文件）。 */
+  keepRecords?: number;
+  sourceTitle: string;
+  /** 来源会话所属工作区。分支的 `sessions` 行是**按这个**写的，所以页签也必须
+   *  用它打开：否则两者不一致时，分支首轮会以别的工作区为 cwd 启动，
+   *  而引擎按 cwd 解析转录本，`--resume` 可能找不到分支文件。
+   *  可选是为了兼容旧后端（缺省时回退到调用方工作区）。 */
+  workspacePath?: string;
+  /** 已降级、但分支仍算成功的项：`model` / `effort` / `provider`。
+   *  缺省或空数组表示全部继承成功。后端返回的是**稳定代码**，文案由前端 i18n 拼。 */
+  degraded?: string[];
 }
 
 export interface ProviderSection {
@@ -414,6 +583,8 @@ export interface CliConfig {
   opencode: ProviderSection;
   qoder: ProviderSection;
   "qoder-cn": ProviderSection;
+  minimax: ProviderSection;
+  codebuddy: ProviderSection;
 }
 
 export interface AppSettings {
@@ -426,6 +597,7 @@ export interface AppSettings {
   workspaceGroups: WorkspaceGroup[];
   /** Workspace id -> sidebar display alias; absent = show the folder name. */
   workspaceAliases: Record<string, string>;
+  workspaceDefaultEngines?: Record<string, string>;
   /** Ids of workspaces hidden into the sidebar's collapsible 已归档 section. */
   archivedWorkspaces: string[];
   language: string;
@@ -440,6 +612,8 @@ export interface AppSettings {
   opencodeBin: string | null;
   qoderBin: string | null;
   qoderCnBin: string | null;
+  minimaxBin: string | null;
+  codebuddyBin: string | null;
   defaultModels: Record<string, string>;
   /** Per-engine user-added custom model ids (设置 → CLI → 自定义模型). */
   customModels: Record<string, string[]>;
@@ -451,13 +625,18 @@ export interface AppSettings {
   codexHome?: string | null;
   /** Max sessions listed per workspace in the sidebar (default 5). */
   sidebarThreadLimit: number;
-  /** UI font: "" = 系统默认 (bundled stack + system fallback), "custom" =
-   *  the uploaded font file in `fontFile`. */
+  /** UI font: empty/system = bundled default, custom = uploaded fontFile,
+   *  otherwise a CSS font-family list of locally available fonts. */
   fontFamily: string;
   /** Absolute path of the uploaded UI font file (设置 → 外观). */
   fontFile: string;
-  /** Code font for chat code blocks and the built-in terminal: "" = 系统默认,
-   *  "custom" = the uploaded code font in `codeFontFile`. */
+  /** Base UI font size in px; layout spacing stays unchanged. */
+  uiFontSize: number;
+  contentFontSize: number;
+  codeFontSize: number;
+  /** standard / medium / bold: relative to each text style. */
+  uiFontWeight: string;
+  /** Code font for chat, editors, diffs and terminal; same value semantics as fontFamily. */
   codeFontFamily: string;
   /** Absolute path of the uploaded code font file. */
   codeFontFile: string;
@@ -471,6 +650,7 @@ export interface AppSettings {
   commandPaletteShortcut?: string | null;
   sidebarSearchShortcut?: string | null;
   chatSearchShortcut?: string | null;
+  closeTabShortcut?: string | null;
   toggleTerminalShortcut?: string | null;
   toggleSidebarShortcut?: string | null;
   toggleSidePanelShortcut?: string | null;
@@ -482,6 +662,29 @@ export interface AppSettings {
   /** Thinking-process row behavior once its thinking settles: true/absent =
    *  auto-fold (default), false = stay expanded until the user folds it. */
   thinkingAutoCollapse?: boolean | null;
+  thinkingDefaultCollapsed?: boolean | null;
+  /** 始终显示回复明细 (设置 → 通用 → 行为): false/absent = reveal on hover
+   *  (default), true = keep per-reply metadata visible under completed replies. */
+  alwaysShowReplyDetails?: boolean | null;
+  /** System notifications master switch (设置 → 通用 → 行为 → 系统通知): true/absent = enabled (default). */
+  notificationsEnabled?: boolean | null;
+  notificationSoundEnabled?: boolean | null;
+  /** Notify when conversation turn completes: true/absent = enabled (default). */
+  notifyOnCompletion?: boolean | null;
+  /** Notify on interactive questions/permission/plan review: true/absent = enabled (default). */
+  notifyOnQuestion?: boolean | null;
+  /** Notify when conversation turn is interrupted: true/absent = enabled (default). */
+  notifyOnInterrupted?: boolean | null;
+  /** Notify when conversation encounters an error: true/absent = enabled (default). */
+  notifyOnError?: boolean | null;
+  /** Only notify when app window/session is unfocused/background: true/absent = true (default). */
+  notifyWhenUnfocusedOnly?: boolean | null;
+  /** 宽幕布 (设置 → 通用 → 外观): true = the chat content column fills its
+   *  pane instead of the centered column (750px / 48rem by default). */
+  chatWideLayout?: boolean | null;
+  /** File tree entries Git ignores (设置 → 通用 → 行为): absent/false = listed
+   *  and drawn faded, true = hidden from the tree. */
+  fileTreeHideIgnored?: boolean | null;
   /** Beta entry points (设置 → 其他 → 内测功能): feature id -> enabled.
    *  Missing/false = the entry stays hidden (default off). */
   betaFeatures?: Record<string, boolean> | null;
@@ -519,6 +722,18 @@ export interface AppSettings {
   webRelayUrl?: string | null;
   /** Shared relay key; also the phone URL's path segment. */
   webRelayKey?: string | null;
+  /** 无人值守 (设置 → 远程访问 → 外网访问): dial the relay at launch and keep
+   *  redialing. Off/absent = the relay switch is session-only. */
+  webRelayUnattended?: boolean | null;
+  /** LAN web access auto-start on app launch (设置 → 远程访问 → 内网访问: 随应用自动开启). */
+  webAccessAutoStart?: boolean | null;
+  /** LAN web access fixed port (null/0 = auto). */
+  webAccessPort?: number | null;
+  /** LAN web access fixed auth token (null = auto generate & persist). */
+  webAccessToken?: string | null;
+  /** 设置 → 关于 → 使用统计 (null = on). Written only by
+   *  `analyticsEnabledSet`; a full-object update leaving it unset keeps it. */
+  analyticsEnabled?: boolean | null;
 }
 
 export interface DirEntry {
@@ -526,6 +741,10 @@ export interface DirEntry {
   isDir: boolean;
   size: number;
   mtimeMs: number;
+  /** Git ignores this entry (`.gitignore` / info/exclude / global excludes,
+   *  and `.git` itself; tracked content never is). Only set when `listDir`
+   *  was asked with `gitIgnoreRoot`; absent = not ignored / not asked. */
+  ignored?: boolean;
 }
 
 export interface FileContent {
@@ -533,6 +752,10 @@ export interface FileContent {
   text: string | null;
   dataUrl: string | null;
   truncated: boolean;
+  encoding?: "utf-8" | "gbk" | null;
+  bom?: boolean;
+  decodeError?: boolean;
+  lineEnding?: "lf" | "crlf" | "cr" | null;
   /** Served by a remote reader (e.g. WSL distro, features/files/remote-files):
    *  content is complete but writes are unsupported, so the editor stays
    *  read-only — distinct from `truncated`, which means partial content. */
@@ -542,6 +765,20 @@ export interface FileContent {
 export interface FileOpResult {
   path: string;
   isDir: boolean;
+}
+
+/** Result of `paste_clipboard_items`: what the OS clipboard's file list
+ *  produced, plus the reason each rejected item stayed behind. */
+export interface PasteClipboardResult {
+  created: FileOpResult[];
+  failed: string[];
+}
+
+/** Host-read OS file clipboard, including its native generation counter.
+ *  The counter is null where no native file clipboard bridge exists. */
+export interface ClipboardFileSnapshot {
+  paths: string[];
+  changeCount: number | null;
 }
 
 export interface SearchHit {
@@ -589,13 +826,17 @@ export interface FileIndexEntry {
   isDir: boolean;
 }
 
+
 /** What a `/` picker entry is. Commands (`.claude/commands/*.md`) and
  *  skills (`.claude/skills/<name>/SKILL.md`) share the picker but stay
  *  distinct: the menu keys icons/badges/section grouping off this field,
  *  and per-kind merging lets a command and a skill share a name. "app" is
  *  frontend-only: injected by the picker for ccgui's own intercepted
- *  commands (/new, /compact), never emitted by the backend catalog. */
-export type SlashEntryKind = "command" | "skill" | "app";
+ *  commands (/new, /compact), never emitted by the backend catalog.
+ *  "cli" is a name the engine advertised in `system/init` but that has no
+ *  file under the scanned roots (built-in commands, plugin commands/skills,
+ *  MCP prompts); the payload carries the name only. */
+export type SlashEntryKind = "command" | "skill" | "app" | "cli";
 
 /** A `/` picker entry (`list_slash_commands`): workspace entries shadow
  *  global ones of the same name and kind. */
@@ -609,20 +850,210 @@ export interface SlashCommandEntry {
   source: string;
   kind: SlashEntryKind;
 }
-/** A user-defined agent persona (`agent_list`): picked in the composer `#`
- *  menu, its prompt appended to the outgoing message. Stored in
- *  `~/.ccgui-next/agents.json`. */
-export interface AgentConfig {
-  id: string;
-  name: string;
-  prompt?: string;
-  icon?: string;
-  /** Frontend-only pick origin: built-in catalog picks carry no prompt —
-   *  sendPrompt resolves the current catalog prompt at send time. Absent
-   *  (older persisted selections) means "custom". */
-  source?: "custom" | "builtIn";
-  createdAt?: number;
+/** Avatar of a bot: a generated "paper" look, an emoji glyph, or an uploaded
+ *  image file name inside the bot's directory.
+ *
+ *  The generated look stores only what a user picks — one of nine fold
+ *  silhouettes, one of sixteen expressions, and an HSL colour. The BoardUI
+ *  avatar engine fills the rest of its config from its own defaults, so the
+ *  stored shape stays small and survives engine upgrades. */
+export interface BotAvatar {
+  type: "generated" | "emoji" | "image";
+  /** emoji glyph (type=emoji) or image file name inside the bot dir. */
+  value?: string;
+  /** Paper silhouette: slender | pocket | petal | flower | star | heart |
+   *  cloud | diamond | shield. */
+  foldShape?: string;
+  /** Expression of the emotion wheel, e.g. neutral | happy | curious. */
+  eyes?: string;
+  hue?: number;
+  saturation?: number;
+  /** Custom lightness; presets leave it unset. */
+  lightness?: number;
+  /** @deprecated first-pass fields, folded into the ones above on read. */
+  shape?: string;
+  color?: string;
+  face?: string;
 }
+
+/** Per-bot capability switches. `skills: ["*"]` means "every skill". */
+export interface BotCapabilities {
+  skills: string[];
+  tools: string[];
+  mcpServers: string[];
+}
+
+/** Where a bot's work runs. `direct` uses the app's own model config; the
+ *  CLI kinds drive a subprocess and need a `cwd`. */
+export interface BotRuntimeConfig {
+  kind: "direct" | "claude-code" | "codex";
+  model?: string | null;
+  cwd?: string | null;
+  extraArgs: string[];
+  permissionMode: "ask" | "auto-safe" | "full";
+}
+
+/** Memory behaviour of one bot. `memoryCharLimit` bounds the bot's own
+ *  MEMORY; the global USER profile has its own limit. */
+export interface BotMemoryConfig {
+  enabled: boolean;
+  writeApproval: boolean;
+  memoryCharLimit: number;
+  reviewEnabled: boolean;
+  reviewEveryNTurns: number;
+}
+
+/** A bot (`bot_list`): identity + SOUL + AGENTS + capabilities + runtime +
+ *  memory, stored as `~/.ccgui-next/bots/<id>/{bot.json,SOUL.md,AGENTS.md}`.
+ *  v1 agents (name + emoji + prompt) migrate into this shape with the prompt
+ *  as `soul`. */
+export interface BotConfig {
+  id: string;
+  /** `@`-mention handle; unique across bots. */
+  slug: string;
+  name: string;
+  title?: string | null;
+  description?: string | null;
+  avatar: BotAvatar;
+  /** 人格: how it talks (v1's agent prompt lands here). */
+  soul: string;
+  /** 工作规则: what it does and how. */
+  instructions: string;
+  capabilities: BotCapabilities;
+  runtime: BotRuntimeConfig;
+  memory: BotMemoryConfig;
+  source: "custom" | "builtin";
+  builtinId?: string | null;
+  pinned: boolean;
+  hidden: boolean;
+  schemaVersion: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 一条持久记忆（memory/mcp.rs）。`target=user` 的条目全局共用、`botId` 为空；
+ *  `target=memory` 的条目属于 `botId` 这一个 Bot。 */
+export interface MemoryEntry {
+  id: string;
+  target: "memory" | "user";
+  botId: string;
+  content: string;
+  /** `user` = 面板手动写入；`agent` = memory 工具写入；`review` = 后台复盘写入。 */
+  source: "user" | "agent" | "review";
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 一个账本：条目 + 注入时实际占用的字符数（把每条渲染成 `- 内容` 行）。 */
+export interface MemoryLedger {
+  target: "memory" | "user";
+  botId: string;
+  entries: MemoryEntry[];
+  used: number;
+  limit: number;
+}
+
+/** 一条等待用户批准的写入（memory/pending.rs，启用「写入需要审批」时出现）。
+ *  `content`/`oldText` 的必填组合与记忆工具一致：add 要 content，replace 两个
+ *  都要，remove 只要 oldText。 */
+export interface PendingMemoryWrite {
+  id: string;
+  op: "add" | "replace" | "remove";
+  target: "memory" | "user";
+  botId: string;
+  content?: string;
+  oldText?: string;
+  /** 暂存时锁定的条目 id（replace/remove）。 */
+  targetEntryId?: string;
+  /** 暂存时目标条目的原文；审批时原文已变会拒绝执行。 */
+  targetSnapshot?: string;
+  /** `agent`（记忆工具）| `review`（后台复盘）。 */
+  origin: "agent" | "review";
+  createdAt: number;
+}
+
+/** `memory_pending_approve` 的结果：落盘/删除成功后的条目信息。 */
+export interface MemoryWriteOutcome {
+  kind: "applied";
+  /** remove 成功时为 null。 */
+  entry: MemoryEntry | null;
+  created: boolean;
+}
+
+/** `memory_review` 的结果（Rust `ReviewOutcome`）。 */
+export interface MemoryReviewOutcome {
+  status: "applied" | "staged" | "empty" | "skipped" | "failed";
+  applied: number;
+  staged: number;
+  /** 解析跳过或执行失败的条目数。 */
+  failed: number;
+  /** 跳过/失败的原因（`no_channel`、`busy` 或渠道错误原文）。 */
+  message?: string;
+  at: number;
+}
+
+/** `memory_list` 的返回值；没有选中 Bot 时 `memory` 为 null。 */
+export interface MemoryView {
+  memory: MemoryLedger | null;
+  user: MemoryLedger;
+  /** 等待用户批准的写入（这个 Bot 的 MEMORY + 全局 USER）。 */
+  pending: PendingMemoryWrite[];
+}
+
+/** 记忆写入被退回的结构化原因（Rust `MemoryError`）。`code` 本地化用，
+ *  `message` 是具体细节（安全扫描说明命中什么 / 超限的用量）。 */
+export interface MemoryErrorPayload {
+  code:
+    | "bad_target"
+    | "bad_scope"
+    | "bad_op"
+    | "db"
+    | "empty"
+    | "scan"
+    | "limit"
+    | "no_match"
+    | "ambiguous"
+    | "not_found"
+    | "stale";
+  message: string;
+  kind?: "injection" | "secret" | "invisible";
+  used?: number;
+  limit?: number;
+}
+
+/** Partial update for `bot_update`: absent fields stay unchanged, `""`
+ *  clears an optional text field. */
+export type BotPatch = Partial<
+  Pick<
+    BotConfig,
+    | "name"
+    | "slug"
+    | "title"
+    | "description"
+    | "avatar"
+    | "soul"
+    | "instructions"
+    | "capabilities"
+    | "runtime"
+    | "memory"
+    | "pinned"
+    | "hidden"
+  >
+>;
+
+/** Payload of `bot_create`. */
+export interface BotCreateInput {
+  name: string;
+  title?: string;
+  description?: string;
+  avatar?: BotAvatar;
+  soul?: string;
+  instructions?: string;
+  slug?: string;
+  source?: "custom" | "builtin";
+  builtinId?: string;
+}
+
 /** Provider block of the built-in agent catalog (`list_built_in_agents`). */
 export interface BuiltInAgentProviderView {
   id: string;
@@ -717,12 +1148,26 @@ export interface GitStatus {
   untracked: GitFileEntry[];
 }
 
+/** Both sides of an image change as data URLs; a null side means the file
+ *  does not exist in that revision (added / deleted). */
+export interface GitImageDiff {
+  old: string | null;
+  new: string | null;
+}
+
 /** Compact status for a directory that is itself a Git worktree root. */
 export interface RepositorySummary {
   path: string;
   branch: string;
   changed: number;
   untracked: number;
+}
+
+/** GitHub account behind a workspace's `origin` remote; non-github.com and
+ *  non-git workspaces are omitted. */
+export interface WorkspaceOwner {
+  path: string;
+  login: string;
 }
 
 /** Per-entry git state for one loaded tree level. `repository` marks an
@@ -783,44 +1228,47 @@ export interface WebDevice {
   name: string | null;
 }
 
+export interface LanIpEntry {
+  ip: string;
+  label: string;
+  interfaceName?: string | null;
+}
+
 export interface WebAccessInfo {
   /** Full URL including the auth token — shareable as-is or as a QR code. */
   url: string;
   port: number;
   token: string;
   lanIp: string;
+  availableIps?: LanIpEntry[];
 }
 
-/** One finished turn as it enters the usage ledger. */
-export interface UsageEntryInput {
-  /** Epoch ms when the turn settled. */
-  ts: number;
-  engine: string;
-  model: string | null;
-  sessionId: string | null;
-  workspacePath: string | null;
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  durationMs: number | null;
-  /** Model responses this turn reported (>= 1). */
-  reports: number;
+/** An app that connected to the MCP server (its MCP clientInfo). */
+export interface McpServerClient {
+  name: string;
+  version: string;
+  lastSeenAt: number;
 }
 
-/** Ledger totals for one (local day, engine, model) bucket. */
-export interface UsageRow {
-  /** Local "YYYY-MM-DD". */
-  day: string;
-  engine: string;
-  model: string;
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  /** Model responses in this bucket — the request total. */
-  requests: number;
+/** 设置 → MCP 服务 (`mcp_server_status`): desktop only. */
+/** A tool a plugin offers through the MCP server (`ctx.mcp.registerTool`). */
+export interface McpServerPluginTool {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
 }
+
+export interface McpServerInfo {
+  enabled: boolean;
+  running: boolean;
+  url: string;
+  /** Empty until the server is first switched on. */
+  token: string;
+  clients: McpServerClient[];
+  /** Why the launch-time start failed, if it did. */
+  startError: string | null;
+}
+
 // ---- DeepSeek Harness local host ----
 
 /** Snapshot of the DSH local host + CLI probe (`dsh_host_status`,
@@ -852,6 +1300,10 @@ export interface DshHostStatus {
 /** Managed-CLI local version + npm registry latest (`cli_version_status`). */
 export interface CliVersionStatus {
   engine: string;
+  /** Local Codex executable selected for this probe. */
+  executablePath?: string | null;
+  bundled?: boolean;
+  probeError?: "notFound" | "launchFailed" | "versionFailed" | null;
   installed: boolean;
   localVersion: string | null;
   latestVersion: string | null;
@@ -869,6 +1321,9 @@ export interface CliUpdatePlan {
   command: string[];
   /** Copy-paste fallback for a manual run. */
   manualCommand: string;
+  /** Official installer scripts run in the built-in terminal: the exact line
+   *  to type there (completion marker included). Null for in-app npm runs. */
+  terminalCommand: string | null;
   canRun: boolean;
   blockers: string[];
   platform: string;
@@ -883,6 +1338,15 @@ let settingsPromise: Promise<AppSettings> | null = null;
 // a later read-modify-write save cannot resurrect the pre-write values.
 void listen("settings://changed", () => {
   settingsPromise = null;
+});
+// Cold-start DSH autostart finishes asynchronously after the window mounts;
+// bridge the backend event onto the DOM event that useEngineModels listens to.
+void listen<boolean>("dsh-host://changed", (event) => {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent("ccgui:dsh-host-changed", { detail: Boolean(event.payload) }),
+    );
+  }
 });
 
 function fetchAppSettings(): Promise<AppSettings> {
@@ -945,6 +1409,8 @@ export interface PluginInfo {
   quarantined: boolean;
   lastError: string | null;
   permissions: string[];
+  /** Unix 秒（backend `plugins.json` 的 `now_secs`），不是毫秒；重装 / 更新
+   *  保留首次安装时间。 */
   installedAt: number;
   minAppVersion: string | null;
   /** Artwork declared by the installed manifest: `https://` URLs render
@@ -1003,12 +1469,58 @@ export interface MarketPlugin {
   icon: string | null;
 }
 
+/** One editorial spotlight row (featured.json), already joined to the index by
+ *  the backend: ids the index does not carry are dropped there, so every row
+ *  the UI receives is installable. The carousel still looks the entry up in
+ *  `entries` for the version/install state it renders. */
+export interface FeaturedPlugin {
+  id: string;
+  /** One-line pitch; null = fall back to the index description. */
+  tagline: string | null;
+  /** Why it is featured (editor voice); null = render no note line. */
+  note: string | null;
+  /** Editorial cover, absolute https URL resolved by the backend from the
+   *  index's repo-relative paths. Null = the carousel falls back to the
+   *  plugin's own screenshot, then its icon, then its letter tile. */
+  image: string | null;
+}
+
 /** One installed marketplace plugin with a newer indexed version. */
 export interface PluginUpdate {
   id: string;
   currentVersion: string;
   latestVersion: string;
 }
+
+export interface PluginWorkspaceMetadata {
+  id: string;
+  path: string;
+  gitBranch?: string;
+  gitHead?: string;
+  dirty?: boolean;
+}
+export type PluginDocumentStorageLocationKind = "data" | "program" | "custom";
+
+/** Raw Rust response. The context boundary drops writable and renames
+ * displayPath to the SDK's path field. */
+export interface PluginDocumentStorageLocationResponse {
+  kind: PluginDocumentStorageLocationKind;
+  displayPath: string;
+  writable: boolean;
+}
+
+export interface PluginDocumentReadResponse {
+  content: string;
+  version: string;
+}
+
+export type PluginDocumentWriteResponse =
+  | { status: "written"; version: string }
+  | { status: "conflict"; currentVersion: string | null };
+
+export type PluginDocumentRemoveResponse =
+  | { status: "removed" }
+  | { status: "conflict"; currentVersion: string | null };
 
 export interface OfficialConfigFile {
   /** Absolute path — the pane label, and the write-back key. */
@@ -1037,6 +1549,13 @@ export interface PetPackage extends PetSummary {
   spritesheetPath: string;
   spritesheetDataUrl: string;
   frameCounts?: number[];
+}
+
+/** Native host and resolved shell behind a terminal PTY. Web-access clients
+ * must use this rather than their browser platform when quoting input. */
+export interface TerminalHostInfo {
+  platform: string;
+  shellPath: string;
 }
 
 export const ipc = {
@@ -1085,6 +1604,17 @@ export const ipc = {
   /** 拉取模型: probe the channel's /v1/models endpoint for its model list. */
   fetchProviderModels: (baseUrl: string, apiKey: string) =>
     invoke<ProviderModelList>("fetch_provider_models", { baseUrl, apiKey }),
+  // Local execution permissions are independent of the AppSettings cache.
+  getPiWorkspaceTrust: (workspaceId: string, workspacePath: string) =>
+    desktopPermission(`pi-trust:${workspaceId}`, "get_pi_workspace_trust", { workspaceId, workspacePath }),
+  preparePiWorkspaceTrust: (workspaceId: string, workspacePath: string) =>
+    desktopPermission<PiTrustTarget>(`pi-trust:${workspaceId}`, "prepare_pi_workspace_trust", { workspaceId, workspacePath }),
+  setPiWorkspaceTrust: (workspaceId: string, workspacePath: string, trusted: boolean, expected?: PiTrustTarget) =>
+    desktopPermission(`pi-trust:${workspaceId}`, "set_pi_workspace_trust", { workspaceId, workspacePath, trusted, expected }),
+  getOmpWorkspaceExtensions: () =>
+    desktopPermission("omp-extensions", "get_omp_workspace_extensions"),
+  setOmpWorkspaceExtensions: (enabled: boolean) =>
+    desktopPermission("omp-extensions", "set_omp_workspace_extensions", { enabled }),
   // settings
   getAppSettings: fetchAppSettings,
   /** De-cached read: settings the backend changed on its own (the pairing key
@@ -1093,6 +1623,11 @@ export const ipc = {
   refreshAppSettings: () => {
     settingsPromise = null;
     return fetchAppSettings();
+  },
+  setWorkspaceDefaultEngine: async (workspaceId: string, engine: string) => {
+    const engines = await invoke<Record<string, string>>("set_workspace_default_engine", { workspaceId, engine });
+    settingsPromise = null;
+    return engines;
   },
   updateAppSettings: async (settings: AppSettings) => {
     await invoke<void>("update_app_settings", { settings });
@@ -1132,8 +1667,9 @@ export const ipc = {
     // setPetScale above); invalidate this window's shared read cache too.
     settingsPromise = null;
   },
-  setWindowTheme: (dark: boolean) =>
-    invoke<void>("set_window_theme", { dark }),
+  /** "system" clears the native override so the window follows the OS. */
+  setWindowTheme: (theme: "system" | "light" | "dark") =>
+    invoke<void>("set_window_theme", { theme }),
   /** 立即重启应用（标题栏样式等需重启生效的设置项用）。 */
   restartApp: () => invoke<void>("restart_app"),
   // engine
@@ -1144,6 +1680,17 @@ export const ipc = {
     workspacePath: string;
     sessionId: string | null;
     prompt: string;
+    promptContributions: Array<{
+      id: string;
+      content: string;
+      placement: "system-tail" | "request-tail";
+      visibility: "internal";
+      persistence: "turn" | "session";
+    }>;
+    /** ccgui 自己拦下来的 `/compact`（底部按钮或内置 app 命令）：OMP 改走
+     *  原生 compact RPC 命令。用户自定义的同名目录命令不会带这个标记，
+     *  仍然作为普通提示词发给 CLI。 */
+    nativeCompact?: boolean;
     imagePaths: string[] | null;
     model: string | null;
     effort: string | null;
@@ -1152,9 +1699,34 @@ export const ipc = {
     /** 电脑操控: hand the agent the app's screenshot/input driver for this
      *  turn (see features/chat/computer-use.ts). */
     computerUse?: boolean;
+    /** 记忆：把 memory MCP 工具挂给本次会话并绑定到这个 Bot（仅当这个 Bot
+     *  开启了记忆、引擎支持挂载时传）。 */
+    memoryBot?: string | null;
   }) => invoke<SendResult>("send_message", args),
+  /** 预热常驻 OMP ACP 守护进程（若带 sessionId 则同步预加载会话，不产生用户回合）。 */
+  prewarmOmpSession: (args: {
+    workspacePath: string;
+    sessionId: string | null;
+    model: string | null;
+    effort: string | null;
+    permission: string | null;
+    providerId: string | null;
+    memoryBot: string | null;
+  }) => invoke<void>("prewarm_omp_session", args),
+  /** 关闭常驻 OMP ACP 守护进程中的空闲会话句柄（释放内存，不影响守护进程与其他会话）。 */
+  closeOmpSession: (sessionId: string) =>
+    invoke<void>("close_omp_session", { sessionId }),
+  closeIdleCodeBuddy: (sessionId: string) =>
+    invoke<void>("close_idle_codebuddy", { sessionId }),
   interruptSession: (sessionId: string) =>
     invoke<boolean>("interrupt_session", { sessionId }),
+  /** Which of these run ids the host still runs: the orphan sweep asks
+   *  before settling a run that has gone silent. */
+  liveRuns: (runIds: string[]) => invoke<string[]>("live_runs", { runIds }),
+  /** Live activity facts for these runs (run-status panel; polled only while
+   *  the panel is open). Runs the host no longer tracks are absent. */
+  runActivity: (runIds: string[]) =>
+    invoke<RunActivitySnapshot[]>("run_activity", { runIds }),
   // 电脑操控 (computer use)
   /** macOS TCC probe. `osPermissionsRequired` is false on Windows/Linux,
    *  where the driver needs no OS grant. */
@@ -1182,7 +1754,48 @@ export const ipc = {
   }) => invoke<SendResult>("mission_agent_start", args),
   missionAgentInterrupt: (runId: string) =>
     invoke<boolean>("mission_agent_interrupt", { runId }),
+  /** 插件介绍翻译：零工具纯文本轮次，跑在应用目录下的空沙盒里（后端
+   *  translate.rs）。事件走 mission-agent://event，按 runId 路由。 */
+  translateTextStart: (args: {
+    /** 前端预生成的 runId（translate- 前缀）；先注册监听再 invoke。 */
+    runId: string;
+    engine: string;
+    prompt: string;
+    model: string | null;
+    effort: string | null;
+    providerId: string | null;
+  }) => invoke<SendResult>("translate_text_start", args),
+  translateTextInterrupt: (runId: string) =>
+    invoke<boolean>("translate_text_interrupt", { runId }),
   listEngines: () => invoke<EngineInfo[]>("list_engines"),
+  /** Record a complete internal frame already accepted by its live capture
+   * validator, so history reload can hide only that exact frame.
+   * `workspacePath` is the only key a workspace removal can reclaim the
+   * identity by: a remote session never gets a `sessions` row to join through. */
+  recordAcceptedInternalFrame: (
+    engine: string,
+    sessionId: string,
+    frame: string,
+    workspacePath: string,
+  ) =>
+    invoke<void>("record_accepted_internal_frame", {
+      engine,
+      sessionId,
+      frame,
+      workspacePath,
+    }),
+  recordAcceptedInternalFrames: (
+    engine: string,
+    sessionId: string,
+    frames: string[],
+    workspacePath: string,
+  ) =>
+    invoke<void>("record_accepted_internal_frames", {
+      engine,
+      sessionId,
+      frames,
+      workspacePath,
+    }),
   /** Persist a clipboard image to app home; returns its absolute path so it
    * can flow through the same path-based image pipeline as picked files. */
   savePastedImage: (dataBase64: string, extension: string) =>
@@ -1191,9 +1804,26 @@ export const ipc = {
    * new paths (same order). Picked paths live outside the sandbox, so the
    * engines' path-based image pipeline cannot read them in place. */
   importAttachments: (paths: string[]) => invoke<string[]>("import_attachments", { paths }),
-  listEngineModels: (engine: string, workspace?: string) =>
+  /** Host-read OS clipboard snapshot (Finder / Explorer file copies expose
+   *  no path to the webview). Rejects on a real read failure; the web bridge
+   *  has no OS pasteboard and returns an empty snapshot with no generation. */
+  clipboardFileSnapshot: () => invoke<ClipboardFileSnapshot>("clipboard_file_snapshot"),
+  /** The OS clipboard generation alone. Unlike a snapshot it never opens the
+   *  clipboard, so it answers while another program holds it; null where no
+   *  native generation exists (Linux, the web bridge). */
+  clipboardChangeCount: () => invoke<number | null>("clipboard_change_count"),
+  /** Replace the OS clipboard with a file list, so Finder / Explorer paste
+   *  the actual items. Rejects when the host cannot write; the in-app tree
+   *  clipboard still carries the item (Linux has no native bridge). */
+  setClipboardFilePaths: (paths: string[]) =>
+    invoke<void>("clipboard_set_file_paths", { paths }),
+  listEngineModels: (engine: string, workspace?: string, force?: boolean) =>
     withGrantRetry(() =>
-      invoke<EngineCatalog>("list_engine_models", { engine, workspace: workspace ?? null }),
+      invoke<EngineCatalog>("list_engine_models", {
+        engine,
+        workspace: workspace ?? null,
+        ...(force ? { force: true } : {}),
+      }),
     ),
   // history
   listSessions: () => invoke<SessionMeta[]>("list_sessions"),
@@ -1202,12 +1832,24 @@ export const ipc = {
     invoke<void>("archive_session", { session }),
   restoreSession: (engine: string, sessionId: string) =>
     invoke<void>("restore_session", { engine, sessionId }),
+  readSessionFile: (engine: string, sessionId: string, workspacePath?: string, remotePath?: string) =>
+    invoke<SessionFileDocument>("read_session_file", { engine, sessionId, workspacePath, remotePath }),
+  writeSessionFile: (engine: string, sessionId: string, content: string, expectedVersion: string, workspacePath?: string, remotePath?: string) =>
+    invoke<SessionFileDocument>("write_session_file", { engine, sessionId, content, expectedVersion, workspacePath, remotePath }),
+  openSessionFileInDefaultEditor: (engine: string, sessionId: string) =>
+    invoke<void>("open_session_file_in_default_editor", { engine, sessionId }),
   loadSessionPage: (
     engine: string,
     sessionId: string,
     limit?: number,
     beforeSeq?: number | null,
-  ) => invoke<SessionPage>("load_session_page", { engine, sessionId, limit, beforeSeq }),
+    forceReload?: boolean,
+  ) => invoke<SessionPage>("load_session_page", { engine, sessionId, limit, beforeSeq, forceReload }),
+  /** History pages carry `ccgui-image:<sha>.<ext>` references instead of
+   *  base64. `full` returns the original for the lightbox; otherwise a
+   *  bounded thumbnail is generated once and cached by the backend. */
+  loadSessionImage: (reference: string, full?: boolean) =>
+    invoke<string>("load_session_image", { reference, full }),
   /** Full-text search over message bodies (⌘L palette). FTS5 trigram when
    *  every token is ≥3 chars, exact AND-substring LIKE otherwise. */
   searchMessages: (
@@ -1225,6 +1867,7 @@ export const ipc = {
     remotePath: string,
     limit?: number,
     beforeSeq?: number | null,
+    forceReload?: boolean,
   ) =>
     invoke<SessionPage>("load_remote_session_page", {
       workspacePath,
@@ -1233,18 +1876,41 @@ export const ipc = {
       remotePath,
       limit,
       beforeSeq,
+      forceReload,
     }),
   deleteSession: (engine: string, sessionId: string) =>
     invoke<void>("delete_session", { engine, sessionId }),
   /** Remote (plugin-fed, e.g. WSL distro) session delete: no local db row
    *  exists, so the host rm's the validated remotePath over the same remote
-   *  channel loadRemoteSessionPage reads through. */
-  deleteRemoteSession: (workspacePath: string, engine: string, remotePath: string) =>
-    invoke<void>("delete_remote_session", { workspacePath, engine, remotePath }),
+   *  channel loadRemoteSessionPage reads through. The native id travels with
+   *  it because no local row can recover it, and the accepted-frame
+   *  identities recorded for this session are reclaimed with the transcript. */
+  deleteRemoteSession: (
+    workspacePath: string,
+    engine: string,
+    sessionId: string,
+    remotePath: string,
+  ) =>
+    invoke<void>("delete_remote_session", { workspacePath, engine, sessionId, remotePath }),
   pinSession: (engine: string, sessionId: string, pinned: boolean) =>
     invoke<void>("pin_session", { engine, sessionId, pinned }),
   renameSession: (engine: string, sessionId: string, title: string) =>
     invoke<void>("rename_session", { engine, sessionId, title }),
+  /** 会话分叉：**点击即落盘**——后端在这一步就把裁剪后的前缀写成分支转录本并
+   *  登记 `sessions` 行，返回的 `ForkPlan` 带着新会话 id（见 `engine/fork/mod.rs` 与
+   *  `docs/design/session-fork-conversation.zh-CN.md` §2.3）。
+   *  分支之后的每条消息都只是**普通续接**，发送路径上没有分叉字段。
+   *  `anchor` 省略即 tip 分叉（完整轮次末尾）。 */
+  forkSession: (
+    engine: string,
+    sessionId: string,
+    anchor?: { userTextSha256: string; seqHint?: number; tailOccurrence?: number } | null,
+  ) =>
+    invoke<ForkPlan>("fork_session", {
+      engine,
+      sessionId,
+      at: anchor ?? null,
+    }),
   /** Remember the model id this session ran ("provider/model", as the picker
    * spells it) — the engine's own transcript keeps only the bare name, so
    * this is what survives a restart or another client. */
@@ -1253,7 +1919,11 @@ export const ipc = {
   /** Remember the reasoning level a session ran, so reopening it — here, in
    *  another window, or on the phone — keeps that level. */
   rememberSessionEffort: (engine: string, sessionId: string, effort: string) =>
-    invoke<void>("remember_session_effort", { engine, sessionId, effort }),
+    invokePersisted<void>(`session-effort:${engine}\0${sessionId}`, "remember_session_effort", {
+      engine,
+      sessionId,
+      effort,
+    }),
   /** Remember the in-app channel a session ran, so reopening it keeps that
    *  channel without rewriting the CLI's own config file. */
   rememberSessionProvider: (engine: string, sessionId: string, providerId: string) =>
@@ -1262,8 +1932,9 @@ export const ipc = {
   listWorkspaces: () => invoke<Workspace[]>("list_workspaces"),
   addWorkspace: (path: string, meta?: Record<string, unknown>) =>
     invoke<Workspace>("add_workspace", { path, meta: meta ?? null }),
-  /** Register a git worktree as a child workspace of `parentId`. The Rust
-   *  side validates the parent row exists. */
+  /** Attach a discovered local checkout. The host verifies the parent, link
+   *  and expected meta.worktree.branch (absent for detached HEAD), then inserts
+   *  without overwriting an existing workspace. */
   addWorktreeWorkspace: (path: string, parentId: string, meta?: Record<string, unknown>) =>
     invoke<Workspace>("add_workspace", {
       path,
@@ -1278,10 +1949,12 @@ export const ipc = {
   pluginAddWorkspace: (pluginId: string, path: string, meta?: Record<string, unknown>) =>
     invoke<Workspace>("plugin_add_workspace", { pluginId, path, meta: meta ?? null }),
   reorderWorkspaces: (ids: string[]) => invoke<void>("reorder_workspaces", { ids }),
+  setWorkspacePinned: (id: string, pinned: boolean) => invoke<void>("set_workspace_pinned", { id, pinned }),
   removeWorkspace: (id: string) => invoke<void>("remove_workspace", { id }),
   setWorkspaceGroup: (id: string, groupId: string | null) =>
     invoke<void>("set_workspace_group", { id, groupId }),
   // terminal
+  terminalHostInfo: () => invoke<TerminalHostInfo>("terminal_host_info"),
   /** Idempotent: re-opening a live session id is a no-op on the backend. */
   terminalOpen: (args: { id: string; cwd: string; cols: number; rows: number }) =>
     invoke<void>("terminal_open", args),
@@ -1293,10 +1966,28 @@ export const ipc = {
   terminalClose: (id: string) => invoke<void>("terminal_close", { id }),
   // files — every command goes through withGrantRetry so an outside-roots
   // rejection becomes a one-click grant prompt + retry (see lib/grant.ts).
-  listDir: (path: string) => withGrantRetry(() => invoke<DirEntry[]>("list_dir", { path })),
-  readFile: (path: string) => withGrantRetry(() => invoke<FileContent>("read_file", { path })),
-  writeFile: (path: string, content: string) =>
-    withGrantRetry(() => invoke<void>("write_file", { path, content })),
+  /** `gitIgnoreRoot` (the file tree's root) opts into per-entry `ignored`
+   *  flags; callers that only need names leave it out and skip the Git work. */
+  listDir: (path: string, opts?: { gitIgnoreRoot?: string }) =>
+    withGrantRetry(() =>
+      invoke<DirEntry[]>("list_dir", { path, gitIgnoreRoot: opts?.gitIgnoreRoot }),
+    ),
+  readFile: (path: string, encoding?: "utf-8" | "gbk") =>
+    withGrantRetry(() => invoke<FileContent>("read_file", { path, encoding: encoding ?? null })),
+  writeFile: (
+    path: string,
+    content: string,
+    encoding?: "utf-8" | "gbk",
+    bom?: boolean,
+    lineEnding?: "lf" | "crlf" | "cr",
+  ) =>
+    withGrantRetry(() => invoke<void>("write_file", {
+      path,
+      content,
+      encoding: encoding ?? null,
+      bom: bom ?? false,
+      lineEnding: lineEnding ?? null,
+    })),
   createDir: (path: string) => withGrantRetry(() => invoke<void>("create_dir", { path })),
   /** Fails when the file already exists (unlike write_file, which overwrites). */
   createFile: (path: string) => withGrantRetry(() => invoke<void>("create_file", { path })),
@@ -1307,6 +1998,13 @@ export const ipc = {
     withGrantRetry(() => invoke<FileOpResult>("duplicate_item", { path })),
   pasteItem: (source: string, targetDir: string) =>
     withGrantRetry(() => invoke<FileOpResult>("paste_item", { source, targetDir })),
+  /** Copy whatever file list the OS clipboard holds into `targetDir`. The
+   *  host reads the clipboard itself — source paths never come over IPC —
+   *  and the web bridge answers with an empty list. */
+  pasteClipboardItems: (targetDir: string) =>
+    withGrantRetry(() =>
+      invoke<PasteClipboardResult>("paste_clipboard_items", { targetDir }),
+    ),
   searchText: (path: string, query: string) =>
     withGrantRetry(() => invoke<SearchHit[]>("search_text", { path, query })),
   /** Whole-tree file index for the composer @-mention picker (relative
@@ -1322,15 +2020,39 @@ export const ipc = {
    *  distinguished by `entry.kind`. */
   listSlashCommands: (path: string) =>
     withGrantRetry(() => invoke<SlashCommandEntry[]>("list_slash_commands", { path })),
-  // agents — user personas stored in ~/.ccgui-next/agents.json (app home,
-  // so no grant flow); picked via the composer `#` menu, managed in
-  // settings. agent_update takes a partial; absent fields stay unchanged.
-  listAgents: () => invoke<AgentConfig[]>("agent_list"),
-  addAgent: (input: { name: string; prompt?: string; icon?: string }) =>
-    invoke<AgentConfig>("agent_add", input),
-  updateAgent: (id: string, updates: { name?: string; prompt?: string; icon?: string }) =>
-    invoke<boolean>("agent_update", { id, ...updates }),
-  deleteAgent: (id: string) => invoke<boolean>("agent_delete", { id }),
+  // bots — one directory per bot under ~/.ccgui-next/bots (app home, so no
+  // grant flow); picked via the composer `#` menu, managed in settings.
+  // bot_update takes a patch; absent fields stay unchanged.
+  listBots: () => invoke<BotConfig[]>("bot_list"),
+  createBot: (input: BotCreateInput) => invoke<BotConfig>("bot_create", { input }),
+  updateBot: (id: string, patch: BotPatch) =>
+    invoke<BotConfig | null>("bot_update", { id, patch }),
+  deleteBot: (id: string) => invoke<boolean>("bot_delete", { id }),
+  duplicateBot: (id: string) => invoke<BotConfig | null>("bot_duplicate", { id }),
+  // 记忆（memory/mcp.rs）：两个账本、写入前扫描 + 容量闸。写入失败时 reject
+  // 的值是 MemoryErrorPayload（对象，或 JSON 字符串）——用 memoryErrorMessage
+  // 转成用户可读文案。
+  memoryList: (botId: string | null) => invoke<MemoryView>("memory_list", { botId }),
+  memoryAdd: (args: { botId: string | null; target: "memory" | "user"; content: string }) =>
+    invoke<MemoryEntry>("memory_add", args),
+  memoryUpdate: (id: string, content: string) =>
+    invoke<MemoryEntry>("memory_update", { id, content }),
+  memoryRemove: (id: string) => invoke<void>("memory_remove", { id }),
+  memoryClear: (args: { botId: string | null; target: "memory" | "user" }) =>
+    invoke<number>("memory_clear", args),
+  memoryPendingApprove: (id: string) =>
+    invoke<MemoryWriteOutcome>("memory_pending_approve", { id }),
+  memoryPendingReject: (id: string) =>
+    invoke<PendingMemoryWrite>("memory_pending_reject", { id }),
+  /** 后台复盘：用该引擎已配置的 API 渠道整理一段对话。失败原因收在返回值里
+   *  （status=skipped/failed），不抛异常。 */
+  memoryReview: (args: {
+    botId: string;
+    engine: string;
+    providerId?: string | null;
+    model?: string | null;
+    transcript: string;
+  }) => invoke<MemoryReviewOutcome>("memory_review", args),
   // built-in agent catalog — bundled read-only personas (resources/
   // agent-catalogs); enabled ids live in app settings. The composer `#`
   // menu merges enabled ones; sendPrompt resolves the current prompt via
@@ -1406,6 +2128,8 @@ export const ipc = {
       decision,
       feedback: feedback ?? null,
     }),
+  /** 启动时恢复仍在等待用户处理的计划。 */
+  listPendingPlanReviews: () => invoke<PlanReview[]>("list_pending_plan_reviews"),
   /** 会话的计划审批历史（重启后历史页加载；按 planId/revision 去重）。 */
   listPlanReviews: (engine: string, sessionId: string) =>
     invoke<PlanReview[]>("list_plan_reviews", { engine, sessionId }),
@@ -1414,12 +2138,18 @@ export const ipc = {
   gitStatus: (path: string) => invoke<GitStatus>("git_status", { path }),
   gitRepositorySummaries: (paths: string[]) =>
     invoke<RepositorySummary[]>("git_repository_summaries", { paths }),
+  /** Owner avatars for sidebar rows (GitHub `origin` remote → login). */
+  gitWorkspaceOwners: (paths: string[]) =>
+    invoke<WorkspaceOwner[]>("git_workspace_owners", { paths }),
   gitFileColors: (path: string, files: string[]) =>
     invoke<Record<string, FileTreeColor>>("git_file_colors", { path, files }),
   gitTreeStatus: (levels: GitTreeLevel[]) =>
     invoke<GitTreeStatus>("git_tree_status", { levels }),
   gitDiff: (path: string, file: string, staged: boolean) =>
     invoke<string>("git_diff", { path, file, staged }),
+  /** Image files diff as bytes, not patch text. */
+  gitDiffImages: (path: string, file: string, staged: boolean) =>
+    invoke<GitImageDiff>("git_diff_images", { path, file, staged }),
   gitStage: (path: string, files: string[]) => invoke<void>("git_stage", { path, files }),
   gitUnstage: (path: string, files: string[]) =>
     invoke<void>("git_unstage", { path, files }),
@@ -1434,6 +2164,7 @@ export const ipc = {
     invoke<void>("git_checkout", { path, branch }),
   gitCreateBranch: (path: string, name: string) =>
     invoke<void>("git_create_branch", { path, name }),
+  gitInit: (path: string) => invoke<void>("git_init", { path }),
   // git worktree (子工作区)
   gitWorktreeList: (repoPath: string) =>
     invoke<WorktreeInfo[]>("git_worktree_list", { repoPath }),
@@ -1445,13 +2176,19 @@ export const ipc = {
     invoke<void>("git_worktree_create", { creationId, args }),
   gitWorktreeCreateCancel: (creationId: string) =>
     invoke<boolean>("git_worktree_create_cancel", { creationId }),
+  gitWorktreeRemovalStatus: (repoPath: string, worktreePath: string) =>
+    invoke<GitStatus & { head: string; headSaved: boolean; revision: string }>(
+      "git_worktree_removal_status", { repoPath, worktreePath },
+    ),
   gitWorktreeRemove: (
     repoPath: string,
     worktreePath: string,
     branch: string | null,
     deleteBranch: boolean,
+    reviewedRevision?: string,
   ) =>
     invoke<WorktreeRemoveResult>("git_worktree_remove", {
+      reviewedRevision,
       repoPath,
       worktreePath,
       branch,
@@ -1482,6 +2219,9 @@ export const ipc = {
     invoke<string | null>("get_program_icon", { executablePath }),
   revealInFileManager: (path: string) =>
     invoke<void>("reveal_in_file_manager", { path }),
+  /** Local .html/.htm/.xhtml in the default web browser (desktop only: the
+   *  remote web bridge would open it on the host, not for the remote user). */
+  openInBrowser: (path: string) => invoke<void>("open_in_browser", { path }),
   // metrics
   appMetrics: () => invoke<AppMetrics>("app_metrics"),
   performanceDiagnostics: () => invoke<NativePerformanceDiagnostics>("performance_diagnostics"),
@@ -1507,13 +2247,64 @@ export const ipc = {
   pluginStorageGet: (id: string, key: string) =>
     invoke<unknown>("plugin_storage_get", { id, key }),
   pluginStorageSet: (id: string, key: string, value: unknown) =>
-    invoke<void>("plugin_storage_set", { id, key, value }),
+    invokePersisted<void>(`plugin-storage:${id}\0${key}`, "plugin_storage_set", { id, key, value }),
   pluginStorageDelete: (id: string, key: string) =>
-    invoke<void>("plugin_storage_delete", { id, key }),
+    invokePersisted<void>(`plugin-storage:${id}\0${key}`, "plugin_storage_delete", { id, key }),
+  pluginWorkspaceMetadata: (pluginId: string, workspacePath: string) =>
+    invoke<PluginWorkspaceMetadata>("workspace_metadata", { pluginId, workspacePath }),
+  pluginDocumentStorageGetLocation: (pluginId: string) =>
+    invoke<PluginDocumentStorageLocationResponse>("plugin_document_storage_get_location", {
+      pluginId,
+    }),
+  pluginDocumentStorageSelectLocation: (
+    pluginId: string,
+    kind: PluginDocumentStorageLocationKind,
+    customPath: string | null,
+  ) =>
+    invoke<PluginDocumentStorageLocationResponse>("plugin_document_storage_select_location", {
+      pluginId,
+      kind,
+      customPath,
+    }),
+  pluginDocumentStorageReadText: (pluginId: string, relativePath: string) =>
+    invoke<PluginDocumentReadResponse | null>("plugin_document_storage_read_text", {
+      pluginId,
+      relativePath,
+    }),
+  pluginDocumentStorageWriteTextAtomic: (
+    pluginId: string,
+    relativePath: string,
+    content: string,
+    expectedVersion: string | null,
+  ) =>
+    invoke<PluginDocumentWriteResponse>("plugin_document_storage_write_text_atomic", {
+      pluginId,
+      relativePath,
+      content,
+      expectedVersion,
+    }),
+  pluginDocumentStorageRemove: (
+    pluginId: string,
+    relativePath: string,
+    expectedVersion: string | null,
+  ) =>
+    invoke<PluginDocumentRemoveResponse>("plugin_document_storage_remove", {
+      pluginId,
+      relativePath,
+      expectedVersion,
+    }),
+  pluginDocumentStorageList: (pluginId: string, prefix?: string) =>
+    invoke<string[]>("plugin_document_storage_list", { pluginId, prefix: prefix ?? null }),
   // plugin marketplace (Phase 3, plan §6) — install is desktop-only on the
   // web bridge; fetch/checkUpdates ride the read-only whitelist.
   pluginFetchIndex: (force = false) =>
     invoke<MarketPlugin[]>("plugin_fetch_index", { force }),
+  /** 编辑精选（featured.json）。软依赖：后端把「文件缺失 / 拉不到」都折成空
+   *  数组，前端拿空数组就不渲染轮播区 —— 市场表格不受影响。调用顺序上要排在
+   *  pluginFetchIndex 之后：它校验 id 用的是索引缓存，先拿到索引就不会重复
+   *  拉取那一批详情。 */
+  pluginFetchFeatured: (force = false) =>
+    invoke<FeaturedPlugin[]>("plugin_fetch_featured", { force }),
   /** Long-form intro (README.md from the plugin repo's default branch) for
    *  the market detail page. Fetched on open, cached backend-side for 1h. */
   pluginFetchMarketReadme: (id: string) =>
@@ -1525,6 +2316,9 @@ export const ipc = {
    *  Codex / ~/.agents）。插件中心的「创建插件」在开新会话前调一次，这样
    *  `/ccgui-plugin-creator` 在引擎侧确实存在、可被解析。 */
   creatorSkillInstall: () => invoke<CreatorSkillReport>("creator_skill_install"),
+  // usage analytics: the backend sends one page view per launch (desktop-only switch)
+  analyticsEnabledGet: () => invoke<boolean>("analytics_enabled_get"),
+  analyticsEnabledSet: (enabled: boolean) => invoke<void>("analytics_enabled_set", { enabled }),
   // web access (start/stop are desktop-only; the bridge answers status too)
   webDevices: () => invoke<WebDevice[]>("web_devices"),
   webDeviceApprove: (id: string) => invoke<boolean>("web_device_approve", { id }),
@@ -1534,6 +2328,10 @@ export const ipc = {
   webRelayStatus: () => invoke<RelayInfo | null>("web_relay_status"),
   webRelayStart: (url: string, key: string) => invoke<RelayInfo>("web_relay_start", { url, key }),
   webRelayStop: () => invoke<void>("web_relay_stop"),
+  /** 无人值守 marker: remembers the relay across launches. Turning it on also
+   *  needs a dial (`webRelayStart`) — the card does both. */
+  webRelayUnattended: (enabled: boolean) =>
+    invoke<void>("web_relay_unattended_set", { enabled }),
   /** Is a browser driving this machine through the relay right now? */
   remoteControlActive: () => invoke<boolean>("remote_control_active"),
   /** Replace the pairing key now instead of waiting for the automatic
@@ -1553,18 +2351,25 @@ export const ipc = {
   webAccessStart: () => invoke<WebAccessInfo>("web_access_start"),
   webAccessStop: () => invoke<void>("web_access_stop"),
   webAccessStatus: () => invoke<WebAccessInfo | null>("web_access_status"),
-  // usage ledger (settings 用量)
-  usageRecord: (entry: UsageEntryInput) => invoke<void>("usage_record", { entry }),
-  usageSummary: (days: number, tzOffsetMinutes: number) =>
-    invoke<UsageRow[]>("usage_summary", { days, tzOffsetMinutes }),
-  usageClear: () => invoke<void>("usage_clear"),
+  webAccessAvailableIps: () => invoke<LanIpEntry[]>("web_access_available_ips"),
+  webAccessRotateToken: () => invoke<string>("web_access_rotate_token"),
+  mcpServerStatus: () => invoke<McpServerInfo>("mcp_server_status"),
+  mcpServerSetEnabled: (enabled: boolean) =>
+    invoke<McpServerInfo>("mcp_server_set_enabled", { enabled }),
+  mcpServerRotateToken: () => invoke<McpServerInfo>("mcp_server_rotate_token"),
+  /** Answers an `mcp-server://request` the desktop window handled. */
+  mcpServerReply: (requestId: string, result: unknown, error: string | null) =>
+    invoke<void>("mcp_server_reply", { requestId, result, error }),
+  /** The tools enabled plugins offer, so tools/list answers without the window. */
+  mcpServerSetPluginTools: (tools: McpServerPluginTool[]) =>
+    invoke<void>("mcp_server_set_plugin_tools", { tools }),
   // DeepSeek Harness local host (dsh web --host H --port P)
   dshHostStatus: () => invoke<DshHostStatus>("dsh_host_status"),
   dshHostStart: () => invoke<DshHostStatus>("dsh_host_start"),
   dshHostStop: () => invoke<{ ok: boolean }>("dsh_host_stop"),
   // managed-CLI lifecycle (CLI 管理 header: version probe + install/update)
-  cliVersionStatus: (engine: string) =>
-    invoke<CliVersionStatus>("cli_version_status", { engine }),
+  cliVersionStatus: (engine: string, refreshPaths = false) =>
+    invoke<CliVersionStatus>("cli_version_status", { engine, refreshPaths }),
   cliUpdatePlan: (engine: string) =>
     invoke<CliUpdatePlan>("cli_update_plan", { engine }),
   cliUpdate: (engine: string, runId: string) =>

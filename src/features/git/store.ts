@@ -50,6 +50,8 @@ interface GitStore {
   pull: (workspacePath: string) => Promise<void>;
   checkout: (workspacePath: string, branch: string) => Promise<void>;
   createBranch: (workspacePath: string, name: string) => Promise<void>;
+  /** `git init`; resolves once status has refreshed out of the non-repo state. */
+  init: (workspacePath: string) => Promise<void>;
 }
 
 /** In-flight refresh dedup per workspace. */
@@ -93,7 +95,10 @@ export const useGitStore = create<GitStore>((set, get) => {
     diffView: null,
 
     openDiff: (workspacePath, target) => set({ diffView: { workspacePath, target } }),
-    closeDiff: () => set({ diffView: null }),
+    closeDiff: () => {
+      if (get().diffView === null) return;
+      set({ diffView: null });
+    },
     clearError: (workspacePath) =>
       set((s) => ({
         errorByWorkspace: { ...s.errorByWorkspace, [workspacePath]: null },
@@ -175,6 +180,17 @@ export const useGitStore = create<GitStore>((set, get) => {
     createBranch: async (workspacePath, name) => {
       await runMutation(workspacePath, () => ipc.gitCreateBranch(workspacePath, name));
       await get().loadBranches(workspacePath);
+    },
+    init: async (workspacePath) => {
+      await runMutation(workspacePath, () => ipc.gitInit(workspacePath));
+      // runMutation's refresh is fire-and-forget; join it (the in-flight map
+      // dedups) so the caller stays busy until the panel leaves NOT_A_REPO.
+      await get().refresh(workspacePath, true);
+      // The dedup can hand back a request sent before the repository existed
+      // (focus / turn-end refresh); its NOT_A_REPO is stale, so ask once more.
+      if (get().notRepoByWorkspace[workspacePath]) {
+        await get().refresh(workspacePath, true);
+      }
     },
   };
 });

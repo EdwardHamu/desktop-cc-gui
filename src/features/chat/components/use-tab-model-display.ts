@@ -1,6 +1,8 @@
 import { useMemo } from "react";
 import { EFFORT_LEVELS, type EffortLevel } from "@/components/application/ai-chat/effort-levels";
 import { useChatStore, type ActiveSession } from "../store";
+import { resolveLaunchModel } from "../store/stream";
+import { memoizeMessageHistory } from "./memoize-message-history";
 
 /** Session records and history rows carry plain strings; anything that is not
  *  one of the picker's stops (a hand-edited settings file, an engine that
@@ -13,14 +15,9 @@ function asEffortLevel(value: string | null | undefined): EffortLevel | undefine
 
 /** Model/effort/channel the composer menus show for the active tab.
  *
- * The picker follows the SESSION, not the CLI: an explicit pick for this
- * tab, else the model this session actually ran, else the engine default.
- * Two omp sessions in one project therefore show their own models and do
- * not change under each other when the user switches tabs.
- *
- * Subscribed as two narrow slices (strings, Object.is-compared) instead of
- * the bySession record: stream flushes swap that record every frame, and
- * the composer must not re-render with it (SessionTimeline owns that). */
+ * The model picker shows the next request's selector. The response-side
+ * model stays on the message and in the response check. Subscribe to scalar
+ * results so stream flushes do not re-render the composer. */
 export function useTabModelDisplay({
   active,
   activeEngine,
@@ -36,43 +33,37 @@ export function useTabModelDisplay({
   efforts: Record<string, EffortLevel>;
   providers: Record<string, string>;
 }) {
-  const sessionActiveModel = useChatStore((s) =>
-    sessionKey ? (s.bySession[sessionKey]?.activeModel ?? null) : null,
+  const tabModel = useChatStore((s) =>
+    active?.engine === activeEngine
+      ? resolveLaunchModel(active, s.bySession[sessionKey], models[activeEngine])
+      : undefined,
   );
-  const sessionHistoryModel = useChatStore((s) => {
-    if (!sessionKey) return null;
-    const messages = s.bySession[sessionKey]?.messages;
-    if (!messages) return null;
+  // Keep the context gauge's observed window attached to the model that
+  // produced the transcript, even if the next request will use a different one.
+  const historyModel = useMemo(() => memoizeMessageHistory((messages) => {
     for (let i = messages.length - 1; i >= 0; i--) {
       const model = messages[i].model;
       if (model) return model;
     }
     return null;
+  }), []);
+  const contextModel = useChatStore((s) => {
+    const session = s.bySession[sessionKey];
+    return session?.activeModel || historyModel(session?.messages) || tabModel || models[activeEngine];
   });
-  const tabModel = useMemo(() => {
-    if (!active || active.engine !== activeEngine) return undefined;
-    // tab pick → what the engine reported running → this session's history
-    // → the engine default for a session with nothing recorded yet.
-    return (
-      active.model ||
-      sessionActiveModel ||
-      sessionHistoryModel ||
-      models[activeEngine]
-    );
-  }, [active, activeEngine, sessionActiveModel, sessionHistoryModel, models]);
   const sessionActiveEffort = useChatStore((s) =>
     sessionKey ? (s.bySession[sessionKey]?.activeEffort ?? null) : null,
   );
-  const sessionHistoryEffort = useChatStore((s) => {
-    if (!sessionKey) return null;
-    const messages = s.bySession[sessionKey]?.messages;
-    if (!messages) return null;
+  const historyEffort = useMemo(() => memoizeMessageHistory((messages) => {
     for (let i = messages.length - 1; i >= 0; i--) {
       const effort = messages[i].effort;
       if (effort) return effort;
     }
     return null;
-  });
+  }), []);
+  const sessionHistoryEffort = useChatStore((s) =>
+    sessionKey ? historyEffort(s.bySession[sessionKey]?.messages) : null,
+  );
   const tabEffort = useMemo(() => {
     if (!active || active.engine !== activeEngine) return undefined;
     return (
@@ -120,5 +111,5 @@ export function useTabModelDisplay({
         : providers,
     [tabProvider, providers, activeEngine],
   );
-  return { displayModels, displayEfforts, displayProviders };
+  return { displayModels, displayEfforts, displayProviders, contextModel };
 }

@@ -15,7 +15,7 @@ import type { StoreGet, StoreSet } from "./context";
 /**
  * Preference actions: composer permission, service tiers, per-engine
  * model/effort/provider picks, and the small settings-backed toggles
- * (thread limit, send shortcut, thinking auto-collapse).
+ * (thread limit, send shortcut, thinking auto-collapse, 宽幕布).
  */
 
 export interface PreferenceDeps {
@@ -38,6 +38,9 @@ export function createPreferenceActions(
   | "setThreadLimit"
   | "setSendShortcut"
   | "setThinkingAutoCollapse"
+  | "setThinkingDefaultCollapsed"
+  | "setAlwaysShowReplyDetails"
+  | "setWideLayout"
 > {
   const { set, get, stampActiveTab } = deps;
 
@@ -143,7 +146,16 @@ export function createPreferenceActions(
       set({ sendShortcut: shortcut });
     },
     setThinkingAutoCollapse: (autoCollapse) => {
-      set({ thinkingAutoCollapse: autoCollapse });
+      set((s) => ({ thinkingAutoCollapse: autoCollapse, thinkingAutoRevision: s.thinkingAutoRevision + 1 }));
+    },
+    setThinkingDefaultCollapsed: (collapsed) => {
+      set((s) => ({ thinkingDefaultCollapsed: collapsed, thinkingDefaultRevision: s.thinkingDefaultRevision + 1 }));
+    },
+    setAlwaysShowReplyDetails: (alwaysShow) => {
+      set({ alwaysShowReplyDetails: alwaysShow });
+    },
+    setWideLayout: (wide) => {
+      set({ wideLayout: wide });
     },
   };
 }

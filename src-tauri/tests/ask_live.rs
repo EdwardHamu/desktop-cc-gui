@@ -78,6 +78,9 @@ fn build_app(
         opencode_server: Arc::new(
             ccgui_next_lib::engine::opencode_server::OpencodeServerState::default(),
         ),
+        omp_daemon: Arc::new(
+            ccgui_next_lib::engine::omp_daemon::OmpDaemonState::default(),
+        ),
         worktree_creations: ccgui_next_lib::git_worktree::CreationRegistry::default(),
     };
     app.manage(state);
@@ -169,6 +172,8 @@ async fn send(
         workspace.to_string_lossy().to_string(),
         session_id,
         prompt.to_string(),
+        Vec::new(),
+        None,
         None,
         None,
         (engine_id == "kimi").then(|| "medium".to_string()),
@@ -182,6 +187,7 @@ async fn send(
         ),
         None,
         Some(run_id.to_string()),
+        None,
         None,
     )
     .await
@@ -391,9 +397,9 @@ async fn live_interrupt(engine_id: &str) {
     )
     .await;
 
-    let killed = engine::interrupt_session(app.state::<AppState>(), run_id.clone())
+    let killed = engine::interrupt_run(app.state::<AppState>(), run_id.clone())
         .await
-        .unwrap_or_else(|error| panic!("{engine_id}: interrupt_session failed: {error}"));
+        .unwrap_or_else(|error| panic!("{engine_id}: interrupt_run failed: {error}"));
     assert!(killed, "{engine_id}: the run was already gone before Stop");
 
     let seen = wait_for(
@@ -423,12 +429,15 @@ async fn send_with_images(
         workspace.to_string_lossy().to_string(),
         None,
         prompt.to_string(),
+        Vec::new(),
+        None,
         Some(images),
         None,
         None,
         Some("bypass".to_string()),
         None,
         Some(run_id.to_string()),
+        None,
         None,
     )
     .await
@@ -503,12 +512,15 @@ async fn kimi_explicit_k3_256k_medium_official_channel() {
         workspace.to_string_lossy().into(),
         None,
         PROMPT.into(),
+        Vec::new(),
+        None,
         None,
         Some("kimi-code/k3-256k".into()),
         Some("medium".into()),
         Some("auto".into()),
         Some("__local_settings_json__".into()),
         Some("run-kimi-explicit-model".into()),
+        None,
         None,
     )
     .await
@@ -606,12 +618,15 @@ async fn kimi_invalid_model_exposes_the_setup_error() {
         workspace.to_string_lossy().into(),
         None,
         "do not run".into(),
+        Vec::new(),
+        None,
         None,
         Some("ccgui-nonexistent-model".into()),
         None,
         Some("auto".into()),
         Some("__local_settings_json__".into()),
         Some("run-kimi-invalid-model".into()),
+        None,
         None,
     )
     .await
@@ -663,9 +678,9 @@ async fn kimi_stop_settles_a_pending_question() {
     assert_no_error(engine_id, "before Stop on a pending question", &seen);
     assert_eq!(count_kind(&seen, "done"), 0);
 
-    let killed = engine::interrupt_session(app.state::<AppState>(), run_id.to_string())
+    let killed = engine::interrupt_run(app.state::<AppState>(), run_id.to_string())
         .await
-        .unwrap_or_else(|error| panic!("{engine_id}: interrupt_session failed: {error}"));
+        .unwrap_or_else(|error| panic!("{engine_id}: interrupt_run failed: {error}"));
     assert!(killed, "{engine_id}: pending question run was already gone");
 
     let seen = wait_for(

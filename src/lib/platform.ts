@@ -1,5 +1,4 @@
-import { convertFileSrc, invoke as tauriInvoke } from "@tauri-apps/api/core";
-import { getVersion } from "@tauri-apps/api/app";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { isWeb, serverVersion, webToken } from "./transport";
@@ -32,19 +31,31 @@ export function openExternal(url: string) {
 /** App version: bundle metadata natively, bridge hello frame on web. */
 export function getAppVersion(): Promise<string | null> {
   if (isWeb) return serverVersion();
-  return getVersion().catch(() => null);
+  // The native host exposes this through its command surface.  Calling the
+  // optional `plugin:app|version` command requires tauri-plugin-app to be
+  // registered; the host intentionally does not ship that plugin, so use the
+  // always-available host command instead.
+  return tauriInvoke<string>("host_app_version").catch(() => null);
 }
 
 /**
- * Absolute filesystem path → URL loadable by an <img>. Native uses the asset
- * protocol; web mode uses the bridge's scoped /file route (same $HOME scope,
- * see web.rs).
+ * Absolute filesystem path → URL loadable by an <img>. Desktop asks the app's
+ * own `ccgui-asset` protocol (src-tauri/src/scoped_asset.rs); web mode uses the
+ * bridge's /file route. Both read through `files::read_scoped_image`, so the
+ * boundary ($HOME minus the credential dirs, plus the registered workspaces and
+ * granted roots) is identical, re-checked on every request, and limited to
+ * images.
+ *
+ * Not Tauri's asset protocol: its scope is a glob set fixed at launch and it
+ * cannot shrink, so an image whose directory lost its grant kept loading until
+ * the next restart.
  */
 export function fileUrl(path: string): string {
   if (isWeb) {
     return `/file?path=${encodeURIComponent(path)}&token=${encodeURIComponent(webToken ?? "")}`;
   }
-  return convertFileSrc(path);
+  const origin = IS_WINDOWS ? "http://ccgui-asset.localhost" : "ccgui-asset://localhost";
+  return `${origin}/${encodeURIComponent(path)}`;
 }
 
 /** Webview zoom is a no-op on web — browsers have native pinch/⌘± zoom. */
@@ -72,6 +83,23 @@ export async function pickDirectory(title: string): Promise<string | null> {
   const selected = await openDialog({ directory: true, multiple: false, title });
   const path = Array.isArray(selected) ? selected[0] : selected;
   return path ?? null;
+}
+
+/**
+ * Multi-directory picker (「添加工作区」一次选多个目录): native dialog on
+ * desktop; on web there is no filesystem dialog, so fall back to typing one
+ * absolute path (same as pickDirectory). A cancelled dialog resolves to an
+ * empty list.
+ */
+export async function pickDirectories(title: string): Promise<string[]> {
+  if (isWeb) {
+    const entered = window.prompt(title);
+    const trimmed = entered?.trim();
+    return trimmed ? [trimmed] : [];
+  }
+  const selected = await openDialog({ directory: true, multiple: true, title });
+  if (!selected) return [];
+  return Array.isArray(selected) ? selected : [selected];
 }
 
 /**

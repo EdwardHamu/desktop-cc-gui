@@ -1,3 +1,4 @@
+import { memo, useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
 import {
@@ -8,11 +9,12 @@ import {
 } from "@/components/application/ai-chat/ai-chat-sidebar";
 import { cx } from "@/utils/cx";
 import { sessionKey, type ActiveSession } from "./store";
+import { ChatActiveMonitor } from "./ChatActiveMonitor";
 
 /** Left edge: the session sidebar, its full-height resize strip, and the
  * mobile drawer backdrop. Below the md breakpoint the sidebar floats over
  * the chat as a drawer instead of squishing the layout. */
-export function ChatSidebarFrame({
+export const ChatSidebarFrame = memo(function ChatSidebarFrame({
   active,
   collapsed,
   width,
@@ -30,6 +32,7 @@ export function ChatSidebarFrame({
   onRemoveWorkspace,
   onWorkspaceAlias,
   onSetWorkspaceArchived,
+  onSetWorkspacePinned,
   onNewWorktree,
   onDeleteWorktree,
   onNewSessionInWorkspace,
@@ -60,6 +63,7 @@ export function ChatSidebarFrame({
   onRemoveWorkspace: (workspaceId: string) => void;
   onWorkspaceAlias: (workspaceId: string) => void;
   onSetWorkspaceArchived: (workspaceId: string, archived: boolean) => void;
+  onSetWorkspacePinned: (workspaceId: string, pinned: boolean) => void;
   /** 右键菜单/WORKTREES ＋：打开 worktree 创建对话框。 */
   onNewWorktree: (workspaceId: string) => void;
   /** worktree 子行右键菜单：打开删除确认。 */
@@ -82,6 +86,8 @@ export function ChatSidebarFrame({
 }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
+  const handleOpenSettings = useCallback(() => navigate("/settings"), [navigate]);
+  const activeThreadId = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : undefined;
   return (
     <>
       <AiChatSidebar
@@ -99,9 +105,8 @@ export function ChatSidebarFrame({
         )}
         repos={repos}
         sections={sections}
-        activeThreadId={
-          active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : undefined
-        }
+        activeThreadId={activeThreadId}
+        workspaceMonitor={<ChatActiveMonitor activeThreadId={activeThreadId} onThreadSelect={onThreadSelect} />}
         onThreadSelect={onThreadSelect}
         onThreadAction={onThreadAction}
         onCopyThreadId={onCopyThreadId}
@@ -109,6 +114,7 @@ export function ChatSidebarFrame({
         onRemoveWorkspace={onRemoveWorkspace}
         onWorkspaceAlias={onWorkspaceAlias}
         onSetWorkspaceArchived={onSetWorkspaceArchived}
+        onSetWorkspacePinned={onSetWorkspacePinned}
         onNewWorktree={onNewWorktree}
         onDeleteWorktree={onDeleteWorktree}
         archivedRepos={archivedRepos}
@@ -120,7 +126,7 @@ export function ChatSidebarFrame({
         onReorderWorkspaces={onReorderWorkspaces}
         onDropWorkspaceToSection={onDropWorkspaceToSection}
         onCreateGroup={onCreateGroup}
-        onOpenSettings={() => navigate("/settings")}
+        onOpenSettings={handleOpenSettings}
         onClose={onClose}
       />
       {/* Sidebar resize strip: full height, straddling the border. */}
@@ -153,4 +159,4 @@ export function ChatSidebarFrame({
       )}
     </>
   );
-}
+});

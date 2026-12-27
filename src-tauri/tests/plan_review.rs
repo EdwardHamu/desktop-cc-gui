@@ -59,6 +59,9 @@ fn build_app(home: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
         opencode_server: std::sync::Arc::new(
             ccgui_next_lib::engine::opencode_server::OpencodeServerState::default(),
         ),
+        omp_daemon: std::sync::Arc::new(
+            ccgui_next_lib::engine::omp_daemon::OmpDaemonState::default(),
+        ),
         worktree_creations: ccgui_next_lib::git_worktree::CreationRegistry::default(),
     };
     app.manage(state);
@@ -131,10 +134,14 @@ async fn plan_requests_fail_closed_for_unproven_engines() {
             workspace.to_string_lossy().to_string(),
             None,
             "make a plan".to_string(),
+            // 集成测试不经插件回合,没有可注入的贡献。
+            Vec::new(),
+            None,
             None,
             None,
             None,
             Some("plan".to_string()),
+            None,
             None,
             None,
             None,

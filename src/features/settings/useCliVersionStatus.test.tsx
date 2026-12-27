@@ -6,11 +6,19 @@ const mocks = vi.hoisted(() => ({
   cliVersionStatus: vi.fn(),
   cliUpdate: vi.fn(),
 }));
+const terminal = vi.hoisted(() => ({
+  backlog: new Map<string, string>(),
+  open: new Set<string>(),
+}));
 vi.mock("@/lib/ipc", () => ({ ipc: mocks }));
+vi.mock("@/features/terminal/sessions", () => ({
+  terminalBacklog: (id: string) => terminal.backlog.get(id) ?? "",
+  hasTerminalSession: (id: string) => terminal.open.has(id),
+}));
 
 import type { CliVersionStatus } from "@/lib/ipc";
 import type { EngineId } from "./providers";
-import { useCliVersionStatus, type CliVersionStatusView } from "./useCliVersionStatus";
+import { refreshCodexPath, useCliVersionStatus, type CliVersionStatusView } from "./useCliVersionStatus";
 
 // React 18's act() requires this flag to be set by the test environment.
 declare global {
@@ -75,8 +83,8 @@ describe("useCliVersionStatus session store", () => {
   }
 
   it("dedupes concurrent consumers into one probe", async () => {
-    // Never settles: any second probe would also be observable here.
-    mocks.cliVersionStatus.mockReturnValue(Promise.withResolvers<CliVersionStatus>().promise);
+    const pending = Promise.withResolvers<CliVersionStatus>();
+    mocks.cliVersionStatus.mockReturnValue(pending.promise);
     const twoConsumers = createRoot(container);
     root = twoConsumers;
     await act(async () => {
@@ -90,6 +98,20 @@ describe("useCliVersionStatus session store", () => {
     expect(mocks.cliVersionStatus).toHaveBeenCalledTimes(1);
     expect(mocks.cliVersionStatus).toHaveBeenCalledWith("codex");
     expect(latest.loading).toBe(true);
+    await act(async () => pending.resolve(versionStatus("codex")));
+  });
+
+  it("a late result from an old install cannot replace the new Codex executable", async () => {
+    const old = Promise.withResolvers<CliVersionStatus>();
+    const next = versionStatus("codex", { executablePath: "/new/codex.exe" });
+    mocks.cliVersionStatus.mockReturnValueOnce(old.promise).mockResolvedValueOnce(next);
+    await render("codex");
+    await act(async () => refreshCodexPath());
+    expect(mocks.cliVersionStatus).toHaveBeenLastCalledWith("codex", true);
+    expect(latest.status).toBe(next);
+    await act(async () => old.resolve(versionStatus("codex", { executablePath: "/old/codex.exe" })));
+    expect(latest.status).toBe(next);
+    expect(latest.loading).toBe(false);
   });
 
   it("repaints the cached status instantly on remount, soft-refreshing behind it", async () => {
@@ -145,5 +167,63 @@ describe("useCliVersionStatus session store", () => {
     expect(latest.updating).toBe(false);
     // No re-probe after a failed install.
     expect(mocks.cliVersionStatus.mock.calls.length).toBe(probesBefore);
+  });
+
+  it("a terminal install stays updating until its marker, then re-probes", async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.cliVersionStatus.mockResolvedValue(versionStatus("opencode", { localVersion: "0.1.0" }));
+      await render("opencode");
+      terminal.open.add("tab-ok");
+      terminal.backlog.set("tab-ok", '$ curl … | bash; echo "__CCGUI_CLI_DONE__$?"\r\n');
+      const probesBefore = mocks.cliVersionStatus.mock.calls.length;
+
+      await act(async () => latest.watchTerminal("tab-ok"));
+      expect(latest.updating).toBe(true);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      // The echoed command is not a completion.
+      expect(latest.updating).toBe(true);
+      expect(mocks.cliVersionStatus.mock.calls.length).toBe(probesBefore);
+
+      terminal.backlog.set("tab-ok", "…installed\r\n__CCGUI_CLI_DONE__0\r\n$ ");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1100);
+      });
+      expect(latest.updating).toBe(false);
+      expect(latest.error).toBeNull();
+      expect(mocks.cliVersionStatus.mock.calls.length).toBe(probesBefore + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a failed or abandoned terminal install still converges", async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.cliVersionStatus.mockResolvedValue(versionStatus("claude"));
+      await render("claude");
+      terminal.open.add("tab-fail");
+      await act(async () => latest.watchTerminal("tab-fail"));
+      terminal.backlog.set("tab-fail", "boom\r\n__CCGUI_CLI_DONE__1\r\n");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1100);
+      });
+      expect(latest.updating).toBe(false);
+      expect(latest.error).not.toBeNull();
+
+      // Closing the tab (Ctrl+C then close, or a lost PTY) also ends the watch.
+      terminal.open.add("tab-closed");
+      await act(async () => latest.watchTerminal("tab-closed"));
+      expect(latest.updating).toBe(true);
+      terminal.open.delete("tab-closed");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1100);
+      });
+      expect(latest.updating).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

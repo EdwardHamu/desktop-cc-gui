@@ -1,13 +1,107 @@
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
+
+static WRITE_STAMP: AtomicI64 = AtomicI64::new(0);
+
+/// Monotonic write stamp sampled synchronously at the command entry point
+/// before `spawn_blocking`. Even when two calls land in the same millisecond
+/// or their blocking tasks acquire the writer mutex out of call order,
+/// `next_write_stamp()` strictly increases with call order.
+pub fn next_write_stamp() -> i64 {
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+        .saturating_mul(1_000);
+    let mut prev = WRITE_STAMP.load(Ordering::Relaxed);
+    loop {
+        let next = wall.max(prev + 1);
+        match WRITE_STAMP.compare_exchange_weak(prev, next, Ordering::SeqCst, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+/// Raise the stamp counter past every stamp already on disk. The counter
+/// restarts with the process, so a row stamped while the wall clock ran ahead
+/// would otherwise make every later choice look stale (and be dropped by the
+/// `updated_at` guard) until real time caught up.
+fn seed_write_stamp(conn: &Connection) -> rusqlite::Result<()> {
+    let stored: Option<i64> = conn.query_row(
+        "SELECT MAX(updated_at) FROM (
+             SELECT MAX(updated_at) AS updated_at FROM session_models
+             UNION ALL SELECT MAX(updated_at) FROM session_efforts
+             UNION ALL SELECT MAX(updated_at) FROM session_providers
+         )",
+        [],
+        |r| r.get(0),
+    )?;
+    if let Some(stored) = stored {
+        WRITE_STAMP.fetch_max(stored, Ordering::SeqCst);
+    }
+    Ok(())
+}
 
 /// Folded into the scanner's stat signature so a schema/derivation change
-/// still invalidates cached parse results.
-pub const CACHE_VERSION: &str = "2";
+/// still invalidates cached parse results. Version 3 also revalidates the
+/// workspace attribution of unchanged Qoder transcripts.
+pub const CACHE_VERSION: &str = "3";
 
-pub struct Db(pub Mutex<Connection>);
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceMetadata {
+    pub id: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dirty: Option<bool>,
+}
+/// Writer plus a dedicated read-only connection. WAL lets the reader run on
+/// its own snapshot while the writer holds an index transaction; sharing one
+/// connection made every `list_sessions`/`search` wait for a full FTS rebuild.
+pub struct Db(pub Mutex<Connection>, Mutex<Connection>);
+
+/// True when a workspace row's opaque meta says the tree lives on another host.
+///
+/// Today the only such marker is `wsl` (written by `plugin_add_workspace` for
+/// distro paths that do not exist here). Local worktrees carry
+/// `{ worktree: … }` and stay authoritative.
+pub(crate) fn remote_workspace_meta(meta: Option<&str>) -> bool {
+    meta.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .is_some_and(|value| {
+            value
+                .as_object()
+                .is_some_and(|object| object.contains_key("wsl"))
+        })
+}
 
 impl Db {
+    /// Reader for hot query paths. Never use it for INSERT/UPDATE/DELETE:
+    /// the connection runs with `query_only`, which rejects writes.
+    pub fn read(&self) -> parking_lot::MutexGuard<'_, Connection> {
+        self.1.lock()
+    }
+
+    /// Non-blocking passive WAL checkpoint so long-lived reader/writer
+    /// connections do not let `app.db-wal` grow without bound after background
+    /// index passes settle.
+    pub fn wal_checkpoint_passive(&self) -> Result<(i64, i64), String> {
+        let conn = self.0.lock();
+        conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+            Ok((r.get(1)?, r.get(2)?))
+        })
+        .map_err(|e| e.to_string())
+    }
+
     pub fn open() -> rusqlite::Result<Self> {
         Self::open_at(&crate::paths::db_path())
     }
@@ -29,6 +123,13 @@ impl Db {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Cap retained WAL size after checkpoints so a multi-hundred-MB
+        // first-time FTS index does not keep `app.db-wal` bloated forever.
+        conn.pragma_update(None, "journal_size_limit", 16_i64 * 1024 * 1024)?;
+        // The memory MCP child (a separate process the CLI spawns) writes
+        // through its own connection while the app holds one: a busy writer
+        // must wait for the short write lock, not fail the tool call.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         // ON DELETE CASCADE keeps session_messages/messages_fts and
         // fts_state in step with every sessions-row delete path (session
         // delete, stale pruning, workspace removal) without each site
@@ -36,12 +137,23 @@ impl Db {
         // FK, so enabling enforcement changes nothing else.
         conn.pragma_update(None, "foreign_keys", "ON")?;
         migrate(&conn)?;
-        Ok(Self(Mutex::new(conn)))
+        seed_write_stamp(&conn)?;
+        // A separate connection takes its own WAL snapshot. `query_only`
+        // turns an accidental write here into an immediate SQLITE_READONLY
+        // instead of a second writer racing the indexer.
+        let reader = Connection::open(path)?;
+        reader.busy_timeout(std::time::Duration::from_secs(5))?;
+        reader.pragma_update(None, "query_only", true)?;
+        // Fold any WAL left by a previous unclean exit into the main file so
+        // the next write restarts the log and trims it to `journal_size_limit`.
+        // PASSIVE never waits on other connections; failure only skips it.
+        let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+        Ok(Self(Mutex::new(conn), Mutex::new(reader)))
     }
 
     /// All registered workspace roots (session attribution + path confinement).
     pub fn workspace_paths(&self) -> Result<Vec<String>, String> {
-        let conn = self.0.lock();
+        let conn = self.read();
         let mut stmt = conn
             .prepare("SELECT path FROM workspaces")
             .map_err(|e| e.to_string())?;
@@ -58,10 +170,70 @@ impl Db {
         Ok(out)
     }
 
+    /// Workspace roots that live on *this* machine: [`workspace_paths`] minus the
+    /// rows registered from another host. A plugin registers a remote tree with
+    /// `meta = { wsl: { hostId, distro } }` precisely because the path exists
+    /// only there; the same spelling here names a different directory, so a
+    /// remote record must never widen a local read scope.
+    pub fn local_workspace_paths(&self) -> Result<Vec<String>, String> {
+        let conn = self.read();
+        let mut stmt = conn
+            .prepare("SELECT path, meta FROM workspaces")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            match row {
+                Ok((path, meta)) => {
+                    if !remote_workspace_meta(meta.as_deref()) {
+                        out.push(path);
+                    }
+                }
+                Err(e) => eprintln!("[db] skipping undecodable workspace row: {e}"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Return the persistent registration identity for an exact workspace path.
+    pub fn workspace_metadata(&self, path: &str) -> Result<Option<WorkspaceMetadata>, String> {
+        let conn = self.read();
+        let mut metadata = conn
+            .query_row(
+                "SELECT id, path, name FROM workspaces WHERE path=?1",
+                [path],
+                |row| {
+                    Ok(WorkspaceMetadata {
+                        id: row.get(0)?,
+                        path: row.get(1)?,
+                        name: row.get(2)?,
+                        git_branch: None,
+                        git_head: None,
+                        dirty: None,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        drop(conn);
+
+        if let Some(metadata) = metadata.as_mut() {
+            if let Some(vcs) = crate::git::workspace_vcs_metadata(std::path::Path::new(&metadata.path)) {
+                metadata.git_branch = vcs.git_branch;
+                metadata.git_head = vcs.git_head;
+                metadata.dirty = Some(vcs.dirty);
+            }
+        }
+        Ok(metadata)
+    }
     /// Directories the user explicitly granted file access to on top of the
     /// registered workspaces (the on-demand grant flow, files::grant_root).
     pub fn granted_roots(&self) -> Result<Vec<String>, String> {
-        let conn = self.0.lock();
+        let conn = self.read();
         let mut stmt = conn
             .prepare("SELECT path FROM granted_roots ORDER BY granted_at")
             .map_err(|e| e.to_string())?;
@@ -94,10 +266,57 @@ impl Db {
 
     pub fn remove_granted_root(&self, path: &str) -> Result<(), String> {
         let conn = self.0.lock();
-        conn.execute("DELETE FROM granted_roots WHERE path=?1", [path])
+        // Keep a concurrent scan from seeing the grant disappear before the
+        // corresponding revocation time is visible on the WAL reader.
+        #[cfg(any(windows, test))]
+        let conn = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let _removed = conn
+            .execute("DELETE FROM granted_roots WHERE path=?1", [path])
             .map_err(|e| e.to_string())?;
+        // An old AGY summary can name an extra directory that is itself a
+        // registered project. Do not promote it to the owner on revocation.
+        // Only a timestamp on an existing workspace survives, never a grant.
+        #[cfg(any(windows, test))]
+        if _removed > 0 {
+            if let Err(error) = remember_agy_revocation(&conn, path) {
+                // A history hint must never prevent revoking file access.
+                eprintln!("[agy] failed to record workspace grant revocation: {error}");
+            }
+        }
+        #[cfg(any(windows, test))]
+        conn.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    /// The native id can arrive before the first history scan. Only a real
+    /// creation can establish this binding, never a resume or inferred owner.
+    #[cfg(any(windows, test))]
+    pub(crate) fn remember_agy_workspace(
+        &self,
+        session_id: &str,
+        workspace_path: &str,
+    ) -> rusqlite::Result<()> {
+        let conn = self.0.lock();
+        // Keep the registered spelling for the foreign key. If two distinct
+        // registrations fold to one key, accept only an exact match.
+        let matches = matching_agy_workspaces(&conn, workspace_path)?;
+        let registered = match matches.as_slice() {
+            [only] => only,
+            many => {
+                let Some(exact) = many.iter().find(|path| *path == workspace_path) else {
+                    return Ok(());
+                };
+                exact
+            }
+        };
+        conn.execute(
+            "INSERT OR IGNORE INTO session_workspaces(engine, session_id, workspace_path)
+             SELECT 'agy', ?1, ?2 WHERE trim(?1)<>''",
+            [session_id, registered],
+        )?;
+        Ok(())
+    }
+
     /// Per-plugin KV value (plugins::plugin_storage_get). Stored as JSON text;
     /// a corrupt row surfaces as an error instead of a silent `None` so the
     /// plugin host notices instead of losing state quietly.
@@ -105,7 +324,7 @@ impl Db {
     /// being set is what lets a device through: the user approves each new
     /// device in the app before it can see or drive anything.
     pub fn web_devices(&self) -> Result<Vec<crate::web::WebDevice>, String> {
-        let conn = self.0.lock();
+        let conn = self.read();
         let mut stmt = conn
             .prepare(
                 "SELECT id, user_agent, created_at, last_seen_at, approved_at, name
@@ -130,7 +349,7 @@ impl Db {
     }
 
     pub fn web_device_get(&self, id: &str) -> Result<Option<crate::web::WebDevice>, String> {
-        let conn = self.0.lock();
+        let conn = self.read();
         conn.query_row(
             "SELECT id, user_agent, created_at, last_seen_at, approved_at, name
              FROM web_devices WHERE id=?1",
@@ -180,7 +399,9 @@ impl Db {
         conn.execute(
             "INSERT INTO session_models(engine, session_id, model, updated_at)
              VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(engine, session_id) DO UPDATE SET model=excluded.model, updated_at=excluded.updated_at",
+             ON CONFLICT(engine, session_id) DO UPDATE
+                SET model=excluded.model, updated_at=excluded.updated_at
+              WHERE excluded.updated_at >= session_models.updated_at",
             rusqlite::params![engine, session_id, model, now],
         )
         .map_err(|e| e.to_string())?;
@@ -202,7 +423,9 @@ impl Db {
         conn.execute(
             "INSERT INTO session_efforts(engine, session_id, effort, updated_at)
              VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(engine, session_id) DO UPDATE SET effort=excluded.effort, updated_at=excluded.updated_at",
+             ON CONFLICT(engine, session_id) DO UPDATE
+                SET effort=excluded.effort, updated_at=excluded.updated_at
+              WHERE excluded.updated_at >= session_efforts.updated_at",
             rusqlite::params![engine, session_id, effort, now],
         )
         .map_err(|e| e.to_string())?;
@@ -224,7 +447,9 @@ impl Db {
         conn.execute(
             "INSERT INTO session_providers(engine, session_id, provider_id, updated_at)
              VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(engine, session_id) DO UPDATE SET provider_id=excluded.provider_id, updated_at=excluded.updated_at",
+             ON CONFLICT(engine, session_id) DO UPDATE
+                SET provider_id=excluded.provider_id, updated_at=excluded.updated_at
+              WHERE excluded.updated_at >= session_providers.updated_at",
             rusqlite::params![engine, session_id, provider_id, now],
         )
         .map_err(|e| e.to_string())?;
@@ -272,7 +497,7 @@ impl Db {
         plugin_id: &str,
         key: &str,
     ) -> Result<Option<serde_json::Value>, String> {
-        let conn = self.0.lock();
+        let conn = self.read();
         let raw: Option<String> = conn
             .query_row(
                 "SELECT value FROM plugin_kv WHERE plugin_id=?1 AND key=?2",
@@ -327,8 +552,188 @@ impl Db {
         .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    pub fn record_accepted_internal_frame_hash(
+        &self,
+        engine: &str,
+        session_id: &str,
+        frame_hash: &str,
+        workspace_path: &str,
+    ) -> Result<bool, String> {
+        // Search uses a separate WAL reader. It must see the new identity
+        // and the invalidated index stamp in the same snapshot.
+        let mut writer = self.0.lock();
+        let conn = writer.transaction().map_err(|error| error.to_string())?;
+        let changed = conn
+            .execute(
+                "INSERT OR IGNORE INTO accepted_internal_frames(engine, session_id, frame_hash, workspace_path)
+                 VALUES(?1, ?2, ?3, ?4)",
+                rusqlite::params![engine, session_id, frame_hash, workspace_path],
+            )
+            .map_err(|error| error.to_string())?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        // The FTS stamp only tracks file stat + INDEX_VERSION, so a frame the
+        // engine already wrote (and the indexer may already have ingested)
+        // would stay searchable forever. Drop the stamp in this transaction:
+        // PENDING_FROM treats a missing row as pending and the next pass
+        // re-indexes with this identity hidden. Stale session_messages rows
+        // are replaced by that re-index.
+        conn.execute(
+            "DELETE FROM fts_state WHERE engine=?1 AND session_id=?2",
+            rusqlite::params![engine, session_id],
+        )
+        .map_err(|error| error.to_string())?;
+        conn.commit().map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
+    pub fn accepted_internal_frames(
+        &self,
+        engine: &str,
+        session_id: &str,
+    ) -> Result<(HashSet<String>, String), String> {
+        let conn = self.read();
+        accepted_internal_frames_from(&conn, engine, session_id)
+    }
+
+    /// Every recorded identity, grouped `engine -> session -> set`, plus a
+    /// signature over the whole table. The scanner folds the table signature
+    /// into its global stat signature so newly recorded identities re-open a
+    /// scan that no file change would otherwise justify, and compares each
+    /// row's stored per-session signature to decide which files to re-derive.
+    pub fn accepted_internal_frame_index(&self) -> Result<(AcceptedFrameIndex, String), String> {
+        let conn = self.read();
+        let mut stmt = conn
+            .prepare(
+                "SELECT engine, session_id, frame_hash FROM accepted_internal_frames
+                 ORDER BY engine, session_id, frame_hash",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        let mut index: HashMap<String, HashMap<String, HashSet<String>>> = HashMap::new();
+        let mut hasher = Sha256::new();
+        let mut any = false;
+        for row in rows {
+            let (engine, session_id, frame_hash) = row.map_err(|error| error.to_string())?;
+            hasher.update(engine.as_bytes());
+            hasher.update(b"/");
+            hasher.update(session_id.as_bytes());
+            hasher.update(b"/");
+            hasher.update(frame_hash.as_bytes());
+            any = true;
+            index
+                .entry(engine)
+                .or_default()
+                .entry(session_id)
+                .or_default()
+                .insert(frame_hash);
+        }
+        // Per-session signatures are derived once here: the scanner asks for
+        // them per candidate file, and re-hashing a set per candidate would
+        // make a cold scan quadratic in recorded frames.
+        let index = index
+            .into_iter()
+            .map(|(engine, sessions)| {
+                let sessions = sessions
+                    .into_iter()
+                    .map(|(session_id, hashes)| {
+                        let signature = accepted_frame_set_signature(&hashes);
+                        (session_id, AcceptedFrameSet { hashes, signature })
+                    })
+                    .collect();
+                (engine, sessions)
+            })
+            .collect();
+        let signature = if any {
+            format!("{:x}", hasher.finalize())
+        } else {
+            String::new()
+        };
+        Ok((index, signature))
+    }
 }
 
+/// One session's recorded frame identities plus the signature that identifies
+/// the set. An empty set signs as `""`, matching the stored column default so
+/// sessions that never carried an internal frame are never re-derived.
+#[derive(Debug, Default)]
+pub struct AcceptedFrameSet {
+    pub hashes: HashSet<String>,
+    pub signature: String,
+}
+
+/// Recorded frame identities grouped by engine, then native session id.
+pub type AcceptedFrameIndex = HashMap<String, HashMap<String, AcceptedFrameSet>>;
+
+/// Identity set plus its signature, readable through a caller-owned connection.
+/// The indexer re-checks the signature under its write lock (same connection),
+/// so a frame recorded while a file was being parsed cannot be published.
+pub(crate) fn accepted_internal_frames_from(
+    conn: &rusqlite::Connection,
+    engine: &str,
+    session_id: &str,
+) -> Result<(HashSet<String>, String), String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT frame_hash FROM accepted_internal_frames WHERE engine=?1 AND session_id=?2 ORDER BY frame_hash",
+        )
+        .map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map(rusqlite::params![engine, session_id], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(|error| error.to_string())?;
+    let mut hashes = HashSet::new();
+    for row in rows {
+        hashes.insert(row.map_err(|error| error.to_string())?);
+    }
+    let signature = accepted_frame_set_signature(&hashes);
+    Ok((hashes, signature))
+}
+
+/// Identity of one session's accepted-frame set: two sets with the same
+/// members produce the same signature regardless of insertion order.
+pub fn accepted_frame_set_signature(hashes: &HashSet<String>) -> String {
+    if hashes.is_empty() {
+        return String::new();
+    }
+    let mut ordered: Vec<&str> = hashes.iter().map(String::as_str).collect();
+    ordered.sort_unstable();
+    let mut hasher = Sha256::new();
+    for hash in ordered {
+        hasher.update(hash.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
+}
+#[tauri::command]
+pub fn workspace_metadata(
+    db: tauri::State<'_, std::sync::Arc<Db>>,
+    plugin_id: String,
+    workspace_path: String,
+) -> Result<WorkspaceMetadata, String> {
+    let (enabled, quarantined, permissions) = crate::plugins::plugin_access(&plugin_id)?;
+    if !enabled {
+        return Err(format!("{plugin_id}: plugin is disabled"));
+    }
+    if quarantined {
+        return Err(format!("{plugin_id}: plugin is quarantined"));
+    }
+    if !permissions.iter().any(|permission| permission == "workspace.metadata.read") {
+        return Err(format!("{plugin_id}: missing workspace.metadata.read permission"));
+    }
+    db.workspace_metadata(workspace_path.trim())?
+        .ok_or_else(|| format!("workspace is not registered: {}", workspace_path.trim()))
+}
 /// One-time import of the legacy desktop-cc-gui workspace list
 /// (`paths::legacy_workspaces_path`): old users open the upgrade and find
 /// their sidebar intact. Rows already registered (same path) only adopt the
@@ -518,6 +923,35 @@ fn import_legacy_workspaces_from(db: &Db, path: &std::path::Path) -> Result<(), 
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+fn matching_agy_workspaces(conn: &Connection, path: &str) -> rusqlite::Result<Vec<String>> {
+    use crate::history::discovery::agy_path_key;
+    let key = agy_path_key(path.as_ref());
+    let mut stmt = conn.prepare("SELECT path FROM workspaces")?;
+    let mut rows = stmt.query([])?;
+    let mut matches = Vec::new();
+    while let Some(row) = rows.next()? {
+        match row.get::<_, String>(0) {
+            Ok(path) if agy_path_key(path.as_ref()) == key => matches.push(path),
+            Ok(_) => {}
+            Err(e) => eprintln!("[agy] skipping undecodable registered workspace: {e}"),
+        }
+    }
+    Ok(matches)
+}
+
+#[cfg(any(windows, test))]
+fn remember_agy_revocation(conn: &Connection, path: &str) -> rusqlite::Result<()> {
+    for registered in matching_agy_workspaces(conn, path)? {
+        conn.execute(
+            "UPDATE workspaces SET agy_revoked_at=CAST(unixepoch('subsec') * 1000 AS INTEGER)
+             WHERE path=?1",
+            [registered],
+        )?;
+    }
+    Ok(())
+}
+
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "
@@ -526,6 +960,12 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             path TEXT UNIQUE NOT NULL,
             name TEXT NOT NULL,
             last_opened_at INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS pi_workspace_trust(
+            workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+            path TEXT NOT NULL,
+            root TEXT NOT NULL,
+            directory_id TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS sessions(
             engine TEXT NOT NULL,
@@ -566,6 +1006,12 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             path TEXT PRIMARY KEY,
             granted_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS session_workspaces(
+            engine TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            workspace_path TEXT NOT NULL REFERENCES workspaces(path) ON DELETE CASCADE,
+            PRIMARY KEY(engine, session_id)
+        );
         CREATE TABLE IF NOT EXISTS web_devices(
             id TEXT PRIMARY KEY,
             user_agent TEXT NOT NULL DEFAULT '',
@@ -574,26 +1020,22 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             approved_at INTEGER,
             name TEXT
         );
-        CREATE TABLE IF NOT EXISTS usage_ledger(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts INTEGER NOT NULL,
-            engine TEXT NOT NULL,
-            model TEXT NOT NULL DEFAULT '',
-            session_id TEXT,
-            workspace_path TEXT,
-            input_tokens INTEGER NOT NULL DEFAULT 0,
-            output_tokens INTEGER NOT NULL DEFAULT 0,
-            cache_read INTEGER NOT NULL DEFAULT 0,
-            cache_write INTEGER NOT NULL DEFAULT 0,
-            duration_ms INTEGER,
-            reports INTEGER NOT NULL DEFAULT 1
-        );
-        CREATE INDEX IF NOT EXISTS idx_usage_ledger_ts ON usage_ledger(ts);
         CREATE TABLE IF NOT EXISTS plugin_kv(
             plugin_id TEXT NOT NULL,
             key TEXT NOT NULL,
             value TEXT NOT NULL,
             PRIMARY KEY(plugin_id, key)
+        );
+        -- `workspace_path` is the workspace the frame was accepted in. A
+        -- remote session has no `sessions` row, so a purge that joins through
+        -- it can never reach these identities; the column is what lets
+        -- removing a workspace reclaim them.
+        CREATE TABLE IF NOT EXISTS accepted_internal_frames(
+            engine TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            frame_hash TEXT NOT NULL,
+            workspace_path TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(engine, session_id, frame_hash)
         );
         CREATE TABLE IF NOT EXISTS session_models(
             engine TEXT NOT NULL,
@@ -701,22 +1143,42 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_plan_reviews_session
             ON plan_reviews(engine, session_id);
+        -- 持久记忆条目(memory.rs):每个 Bot 一份 MEMORY(target='memory',
+        -- bot_id=Bot id),全局共用一份 USER(target='user', bot_id='')。
+        -- 上限是写入时的闸,不是存储的约束:超限的写入被拒绝而不是截断。
+        CREATE TABLE IF NOT EXISTS memory_entries(
+            id TEXT PRIMARY KEY,
+            target TEXT NOT NULL,
+            bot_id TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL,
+            source TEXT NOT NULL DEFAULT 'user',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_memory_scope
+            ON memory_entries(target, bot_id);
+        -- 待审批写入(memory/pending.rs):开启「写入需要审批」后,模型/复盘的
+        -- 写入先落在这里,用户批准才执行。target_snapshot 是暂存时目标条目的
+        -- 原文,审批时原文已变就拒绝执行(而不是覆盖用户的编辑)。
+        CREATE TABLE IF NOT EXISTS pending_memory_writes(
+            id TEXT PRIMARY KEY,
+            target TEXT NOT NULL,
+            bot_id TEXT NOT NULL DEFAULT '',
+            op TEXT NOT NULL,
+            content TEXT,
+            old_text TEXT,
+            target_entry_id TEXT,
+            target_snapshot TEXT,
+            origin TEXT NOT NULL DEFAULT 'agent',
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pending_memory_scope
+            ON pending_memory_writes(target, bot_id);
         ",
     )?;
     // NB: no `cache_version` meta row — it was written but never read; cache
     // freshness is carried by the scanner's stat signature (see CACHE_VERSION).
-    // Additive migration: usage rows gained a per-turn request count.
-    let has_reports = conn
-        .prepare("PRAGMA table_info(usage_ledger)")?
-        .query_map([], |r| r.get::<_, String>(1))?
-        .filter_map(Result::ok)
-        .any(|name| name == "reports");
-    if !has_reports {
-        conn.execute(
-            "ALTER TABLE usage_ledger ADD COLUMN reports INTEGER NOT NULL DEFAULT 1",
-            [],
-        )?;
-    }
+    retire_usage_ledger(conn)?;
     // Additive migration: a name the user gave a paired device, shown instead
     // of the user-agent summary.
     let has_device_name = conn
@@ -737,6 +1199,22 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !has_sort_order {
         conn.execute("ALTER TABLE workspaces ADD COLUMN sort_order INTEGER", [])?;
     }
+    #[cfg(any(windows, test))]
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspaces') WHERE name='agy_revoked_at')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        conn.execute("ALTER TABLE workspaces ADD COLUMN agy_revoked_at INTEGER", [])?;
+    }
+    let has_pinned = conn
+        .prepare("PRAGMA table_info(workspaces)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .flatten()
+        .any(|name| name == "pinned");
+    if !has_pinned {
+        conn.execute("ALTER TABLE workspaces ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", [])?;
+    }
 
     // Additive migration: sidebar group assignment (工作区分组), matching the
     // legacy app's per-workspace `settings.groupId` in workspaces.json.
@@ -747,6 +1225,38 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         .any(|name| name == "group_id");
     if !has_group_id {
         conn.execute("ALTER TABLE workspaces ADD COLUMN group_id TEXT", [])?;
+    }
+    // Additive migration: history hides only internal frames accepted by a
+    // live validator. The signature participates in scanner reuse decisions.
+    let has_accepted_frames_signature = conn
+        .prepare("PRAGMA table_info(sessions)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .flatten()
+        .any(|name| name == "accepted_frames_signature");
+    if !has_accepted_frames_signature {
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN accepted_frames_signature TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+
+    // 原生标题的上次观测值与 sidecar 签名单独保存，不混入消息帧身份。
+    let mut added_native_title_columns = false;
+    for (name, definition) in [
+        ("native_title", "TEXT"),
+        ("native_title_signature", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        let exists = conn.prepare("PRAGMA table_info(sessions)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .flatten().any(|column| column == name);
+        if !exists {
+            conn.execute(&format!("ALTER TABLE sessions ADD COLUMN {name} {definition}"), [])?;
+            added_native_title_columns = true;
+        }
+    }
+    if added_native_title_columns {
+        // 新列尚无观测值，不能沿用此前的全局扫描缓存。
+        conn.execute("DELETE FROM meta WHERE key='stat_signature'", [])?;
     }
 
     // Additive migration: opaque per-workspace metadata from host-capability
@@ -759,6 +1269,22 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         .any(|name| name == "meta");
     if !has_meta {
         conn.execute("ALTER TABLE workspaces ADD COLUMN meta TEXT", [])?;
+    }
+
+    // Additive migration: recorded frame identities carry the workspace they
+    // were accepted in. Remote sessions never get a `sessions` row, so without
+    // this the workspace purge cannot reach their rows and the table grows
+    // until the global cap rejects every later recording.
+    let has_frame_workspace = conn
+        .prepare("PRAGMA table_info(accepted_internal_frames)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .flatten()
+        .any(|name| name == "workspace_path");
+    if !has_frame_workspace {
+        conn.execute(
+            "ALTER TABLE accepted_internal_frames ADD COLUMN workspace_path TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
     }
 
     // Additive migration: git worktree children hang under their parent
@@ -783,12 +1309,70 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !has_parent_id {
         conn.execute("ALTER TABLE workspaces ADD COLUMN parent_id TEXT", [])?;
     }
+    // Codex tool rows now contribute to sidebar counts and full-text search.
+    // Invalidate the two derived records together; the scanner reads the
+    // native file again and retains user-managed session metadata.
+    let tx = conn.unchecked_transaction()?;
+    if tx.execute(
+        "INSERT OR IGNORE INTO meta(key,value) VALUES('codex_history_tool_rows_v1','1')",
+        [],
+    )? != 0 {
+        tx.execute("UPDATE sessions SET file_mtime_ms=-1 WHERE engine='codex'", [])?;
+        tx.execute("DELETE FROM fts_state WHERE engine='codex'", [])?;
+        tx.execute("DELETE FROM meta WHERE key='stat_signature'", [])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// The old in-app usage ledger (settings 用量) is retired: usage statistics are
+/// now computed read-only from each CLI's own session logs (`usage_stats`,
+/// separate usage-stats.db). Nothing writes or reads the table any more, but
+/// it is renamed rather than dropped: it holds turns of engines the new
+/// scanner does not cover yet and history whose CLI logs were cleaned up, so
+/// the data stays recoverable. A later release can drop the legacy table.
+fn retire_usage_ledger(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let table_exists = |name: &str| -> rusqlite::Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [name],
+            |row| row.get(0),
+        )
+    };
+    if table_exists("usage_ledger")? && !table_exists("usage_ledger_legacy")? {
+        conn.execute_batch(
+            "ALTER TABLE usage_ledger RENAME TO usage_ledger_legacy;
+             DROP INDEX IF EXISTS idx_usage_ledger_ts;",
+        )?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_pin_migration_defaults_to_unpinned() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE workspaces(id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, name TEXT NOT NULL, last_opened_at INTEGER);
+             INSERT INTO workspaces(id, path, name) VALUES('w1', '/ws', 'ws');",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let pinned: i64 = conn
+            .query_row("SELECT pinned FROM workspaces WHERE id='w1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pinned, 0);
+        conn.execute("UPDATE workspaces SET pinned=1 WHERE id='w1'", [])
+            .unwrap();
+        migrate(&conn).unwrap();
+        let pinned: i64 = conn
+            .query_row("SELECT pinned FROM workspaces WHERE id='w1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pinned, 1);
+    }
 
     struct Scratch(std::path::PathBuf);
     impl Scratch {
@@ -839,6 +1423,11 @@ mod tests {
 
         db.remember_session_effort("omp", "s1", "low", 20).unwrap();
         assert_eq!(read().as_deref(), Some("low"), "newest wins");
+
+        // Out-of-order older write (e.g. a slower blocking task from an earlier
+        // plugin/IPC call) must not clobber the newer choice.
+        db.remember_session_effort("omp", "s1", "high", 15).unwrap();
+        assert_eq!(read().as_deref(), Some("low"), "stale stamp is ignored");
     }
 
     #[test]
@@ -875,6 +1464,14 @@ mod tests {
             read().as_deref(),
             Some("__local_settings_json__"),
             "newest wins"
+        );
+
+        db.remember_session_provider("claude", "s1", "stale-chan", 12)
+            .unwrap();
+        assert_eq!(
+            read().as_deref(),
+            Some("__local_settings_json__"),
+            "stale stamp is ignored"
         );
     }
 
@@ -914,6 +1511,104 @@ mod tests {
         db.remember_session_model("omp", "s1", "薄荷/claude-opus-5", 20)
             .unwrap();
         assert_eq!(read().as_deref(), Some("薄荷/claude-opus-5"), "newest wins");
+
+        db.remember_session_model("omp", "s1", "stale/model", 15)
+            .unwrap();
+        assert_eq!(
+            read().as_deref(),
+            Some("薄荷/claude-opus-5"),
+            "stale stamp is ignored"
+        );
+    }
+
+    #[test]
+    fn session_model_survives_reopen_per_engine_and_session_in_any_write_order() {
+        let scratch = Scratch::new();
+        let path = scratch.path("app.db");
+        let db = Db::open_at(&path).unwrap();
+        // Three engines share one session id. OMP changes models, Claude
+        // picks one explicitly, and Codex has no request-side model record.
+        let writes = [
+            ("omp", "old", 10),
+            ("omp", "薄荷", 30),
+            ("claude", "flash-code", 20),
+        ];
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for (i, order) in orders.iter().enumerate() {
+            let id = format!("s{i}");
+            for engine in ["omp", "claude", "codex"] {
+                db.0.lock()
+                    .execute(
+                        "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms)
+                         VALUES(?1, ?2, '/ws', 'f.jsonl', 1, 1)",
+                        [engine, &id],
+                    )
+                    .unwrap();
+            }
+            for &index in order {
+                let (engine, model, stamp) = writes[index];
+                db.remember_session_model(engine, &id, &format!("relay{i}/{model}"), stamp)
+                    .unwrap();
+            }
+        }
+        drop(db);
+
+        let db = Db::open_at(&path).unwrap();
+        for (i, order) in orders.iter().enumerate() {
+            let id = format!("s{i}");
+            for (engine, expected) in [
+                ("omp", Some(format!("relay{i}/薄荷"))),
+                ("claude", Some(format!("relay{i}/flash-code"))),
+                ("codex", None),
+            ] {
+                let session = crate::history::reader::session_meta_by_id(&db, engine, &id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(session.model, expected, "{engine}/{id}, order {order:?}");
+            }
+        }
+    }
+
+    /// The stamp counter restarts with the process. A row stamped while the
+    /// wall clock ran ahead must not make every later choice look stale once
+    /// the clock is corrected and the app reopens the database.
+    #[test]
+    fn write_stamps_resume_above_stamps_already_on_disk() {
+        let scratch = Scratch::new();
+        let path = scratch.path("app.db");
+        let read = |db: &Db| -> Option<String> {
+            db.read()
+                .query_row(
+                    "SELECT model FROM session_models WHERE engine='omp' AND session_id='s1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap()
+        };
+        {
+            let db = Db::open_at(&path).unwrap();
+            let clock_ran_an_hour_ahead = next_write_stamp() + 3_600_000_000;
+            db.remember_session_model("omp", "s1", "fast-clock/model", clock_ran_an_hour_ahead)
+                .unwrap();
+            assert_eq!(read(&db).as_deref(), Some("fast-clock/model"));
+        }
+
+        let db = Db::open_at(&path).unwrap();
+        db.remember_session_model("omp", "s1", "after-restart/model", next_write_stamp())
+            .unwrap();
+        assert_eq!(
+            read(&db).as_deref(),
+            Some("after-restart/model"),
+            "a choice made after reopening wins over the fast-clock row"
+        );
     }
 
     #[test]
@@ -1136,5 +1831,223 @@ mod tests {
             db.plugin_kv_get("p2", "k").unwrap(),
             Some(serde_json::json!(true))
         );
+    }
+
+    #[test]
+    fn record_accepted_internal_frame_hash_invalidates_fts_stamp() {
+        // The FTS stamp tracks only file stat + INDEX_VERSION; a newly
+        // recorded identity must re-pend the session so frame text ingested
+        // before the record is re-indexed hidden.
+        let scratch = Scratch::new();
+        let db = Db::open_at(&scratch.path("app.db")).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, title)
+                 VALUES('claude', 's1', '/ws', 'f.jsonl', 10, 20, 'first message')",
+                [],
+            )
+            .unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO fts_state(engine, session_id, file_size, file_mtime_ms, version, indexed_at)
+                 VALUES('claude', 's1', 10, 20, '1', 30)",
+                [],
+            )
+            .unwrap();
+        assert!(db
+            .record_accepted_internal_frame_hash("claude", "s1", &"a".repeat(64), "C:/repo")
+            .unwrap());
+        let remaining: i64 = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM fts_state WHERE engine='claude' AND session_id='s1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+        // A duplicate record changes nothing and must leave stamps alone.
+        db.0.lock()
+            .execute(
+                "INSERT INTO fts_state(engine, session_id, file_size, file_mtime_ms, version, indexed_at)
+                 VALUES('claude', 's1', 10, 20, '1', 30)",
+                [],
+            )
+            .unwrap();
+        assert!(!db
+            .record_accepted_internal_frame_hash("claude", "s1", &"a".repeat(64), "C:/repo")
+            .unwrap());
+        let remaining: i64 = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM fts_state WHERE engine='claude' AND session_id='s1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 1);
+        // A write failure between registration and invalidation must not
+        // leave a new identity paired with a stale "current" stamp.
+        db.0.lock().execute_batch(
+            "CREATE TEMP TRIGGER block_invalidation BEFORE DELETE ON fts_state
+             BEGIN SELECT RAISE(ABORT, 'simulated stamp failure'); END;",
+        ).unwrap();
+        let next = "b".repeat(64);
+        assert!(db.record_accepted_internal_frame_hash("claude", "s1", &next, "C:/repo").is_err());
+        assert!(!db.accepted_internal_frames("claude", "s1").unwrap().0.contains(&next));
+        db.0.lock().execute_batch("DROP TRIGGER block_invalidation;").unwrap();
+        assert!(db.record_accepted_internal_frame_hash("claude", "s1", &next, "C:/repo").unwrap());
+    }
+
+    #[test]
+    fn accepted_internal_frames_are_deduplicated_and_signed_per_session() {
+        let scratch = Scratch::new();
+        let db = Db::open_at(&scratch.path("app.db")).unwrap();
+        let first = "a".repeat(64);
+        let second = "b".repeat(64);
+
+        assert!(db
+            .record_accepted_internal_frame_hash("claude", "s1", &first, "C:/repo")
+            .unwrap());
+        assert!(!db
+            .record_accepted_internal_frame_hash("claude", "s1", &first, "C:/repo")
+            .unwrap());
+        assert!(db
+            .record_accepted_internal_frame_hash("claude", "s1", &second, "C:/repo")
+            .unwrap());
+
+        let (hashes, signature) = db.accepted_internal_frames("claude", "s1").unwrap();
+        assert_eq!(hashes, HashSet::from([first, second]));
+        assert_eq!(signature, accepted_frame_set_signature(&hashes));
+
+        // The scanner-facing index carries the same members and the same
+        // per-session signature, so a reuse decision and a parse agree.
+        let (index, table_signature) = db.accepted_internal_frame_index().unwrap();
+        let indexed = index
+            .get("claude")
+            .and_then(|sessions| sessions.get("s1"))
+            .expect("indexed session");
+        assert_eq!(indexed.hashes, hashes);
+        assert_eq!(indexed.signature, signature);
+        assert!(!table_signature.is_empty());
+        assert!(index.get("codex").is_none());
+    }
+
+    #[test]
+    fn workspace_metadata_reuses_registered_uuid() {
+        let scratch = Scratch::new();
+        let db = Db::open_at(&scratch.path("app.db")).unwrap();
+        {
+            let conn = db.0.lock();
+            conn.execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('persistent-id', '/ws/project', 'project')",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            db.workspace_metadata("/ws/project").unwrap(),
+            Some(WorkspaceMetadata {
+                id: "persistent-id".into(),
+                path: "/ws/project".into(),
+                name: Some("project".into()),
+                git_branch: None,
+                git_head: None,
+                dirty: None,
+            })
+        );
+        assert_eq!(db.workspace_metadata("/ws/missing").unwrap(), None);
+    }
+
+    #[test]
+    fn workspace_metadata_includes_repository_facts_only_for_repositories() {
+        let scratch = Scratch::new();
+        let db = Db::open_at(&scratch.path("app.db")).unwrap();
+        let repo_path = scratch.path("repo");
+        let repo = git2::Repository::init(&repo_path).unwrap();
+        std::fs::write(repo_path.join("tracked.txt"), "clean\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("tracked.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let signature = git2::Signature::now("test", "test@example.com").unwrap();
+        let head = repo
+            .commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])
+            .unwrap();
+        let plain_path = scratch.path("plain");
+        std::fs::create_dir(&plain_path).unwrap();
+        {
+            let conn = db.0.lock();
+            conn.execute(
+                "INSERT INTO workspaces(id, path, name) VALUES(?1, ?2, ?3)",
+                rusqlite::params!["repo-id", repo_path.to_string_lossy(), "repo"],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO workspaces(id, path, name) VALUES(?1, ?2, ?3)",
+                rusqlite::params!["plain-id", plain_path.to_string_lossy(), "plain"],
+            )
+            .unwrap();
+        }
+
+        let repository = serde_json::to_value(
+            db.workspace_metadata(&repo_path.to_string_lossy())
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(repository["gitBranch"], repo.head().unwrap().shorthand().unwrap());
+        assert_eq!(repository["gitHead"], head.to_string());
+        assert_eq!(repository["dirty"], false);
+
+        let plain = serde_json::to_value(
+            db.workspace_metadata(&plain_path.to_string_lossy())
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(plain.get("gitBranch").is_none());
+        assert!(plain.get("gitHead").is_none());
+        assert!(plain.get("dirty").is_none());
+    }
+
+    #[test]
+    fn next_write_stamp_is_strictly_monotonic_and_wal_checkpoint_succeeds() {
+        let s1 = next_write_stamp();
+        let s2 = next_write_stamp();
+        let s3 = next_write_stamp();
+        assert!(s1 < s2 && s2 < s3, "stamps must strictly increase: {s1}, {s2}, {s3}");
+
+        let scratch = Scratch::new();
+        let db = Db::open_at(&scratch.path("app.db")).unwrap();
+        db.plugin_kv_set("p1", "k", &serde_json::json!(1)).unwrap();
+        let (_log, _checkpointed) = db.wal_checkpoint_passive().unwrap();
+    }
+    #[test]
+    fn retired_usage_ledger_is_renamed_not_dropped() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE usage_ledger(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL);
+             CREATE INDEX idx_usage_ledger_ts ON usage_ledger(ts);
+             INSERT INTO usage_ledger(ts) VALUES (1), (2);",
+        )
+        .unwrap();
+        super::retire_usage_ledger(&conn).unwrap();
+        super::retire_usage_ledger(&conn).unwrap(); // idempotent
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage_ledger_legacy", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 2, "legacy rows stay recoverable");
+        let old: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('usage_ledger', 'idx_usage_ledger_ts')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old, 0);
     }
 }

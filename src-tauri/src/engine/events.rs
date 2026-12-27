@@ -27,6 +27,10 @@ pub enum EngineEvent {
         args: Option<Value>,
         result: Option<Value>,
         patch: bool,
+        /// The engine's own id for this call, when it reports one. A result
+        /// paired to its call by tool name alone mislabels parallel calls of
+        /// the same tool; this is the key the frontend correlates on.
+        tool_call_id: Option<String>,
     },
     /// Native session id became known.
     SessionId(String),
@@ -37,6 +41,20 @@ pub enum EngineEvent {
     /// `reader.rs` folds the spans into the next usage report's `genMs` wire
     /// field, which plugins use to compute generation speed.
     Generation { active: bool },
+    /// Activity marker (never streamed to the UI): a content block of the
+    /// model's response started (`Some(kind)`: "thinking" | "text" |
+    /// "tool_input" | "other") or stopped (`None`). Only the run-activity
+    /// panel reads it — see `engine/activity.rs`.
+    Block { kind: Option<&'static str> },
+    /// Activity marker (never streamed to the UI): a tool call ended with no
+    /// timeline result — claude's error / permission-denied `tool_result`
+    /// blocks, which the timeline leaves to the denial card or the model's
+    /// own narration. Only `engine/activity.rs` reads it, so the run-activity
+    /// panel stops listing the call as running.
+    ToolSettled {
+        name: String,
+        tool_call_id: Option<String>,
+    },
     /// Engine-reported error.
     Error(String),
     /// Non-terminal engine notice (e.g. an upstream 429 the CLI is
@@ -60,11 +78,15 @@ pub enum EngineEvent {
     /// A tool call was denied by the CLI's permission system (headless mode
     /// cannot prompt). `path` is the denied absolute path when the denial
     /// text or tool input carries one — the UI offers a directory grant for
-    /// it; `tool` is the denied tool name when known.
+    /// it; `tool` is the denied tool name when known. `tool_use_id` names
+    /// the denied call: Claude reports a denial mid-turn (tool_result) and
+    /// again on the final result line, and the two copies can disagree on
+    /// path and text, so the frontend matches them by this id.
     PermissionDenied {
         tool: Option<String>,
         path: Option<String>,
         message: String,
+        tool_use_id: Option<String>,
     },
     /// The CLI is asking the user to choose (control protocol: `can_use_tool`
     /// for AskUserQuestion). `input` is the full tool input; the answer
@@ -111,12 +133,28 @@ pub enum EngineEvent {
     /// rpc 长驻进程没有 EOF)。语义等价 EOF 收尾:有未恢复的尝试错误按
     /// Error 落定,否则 Done —— 由 dispatch 侧读 TurnState 决定。
     AgentSettled,
-    /// A control-protocol permission ask for any other tool. This client has
-    /// no approval UI, so the runner denies it in place — the same net
-    /// behavior as before the control protocol (headless cannot prompt).
-    ControlPermissionDeny {
+    /// A control-protocol permission request for a specific tool invocation.
+    ControlPermission {
         request_id: String,
         tool_name: String,
+        tool_use_id: Option<String>,
+        input: Value,
+    },
+    /// An MCP `elicitation` control_request (the MCP server asked the user
+    /// for form input or a confirmation). This client has no elicitation
+    /// form, so the runner declines in place — the MCP tool call settles
+    /// with a declined result instead of parking the turn forever.
+    ElicitationDecline {
+        request_id: String,
+    },
+    /// A control_request whose subtype this client does not implement.
+    /// Every request must get exactly one response or the CLI parks on it
+    /// forever (e.g. an MCP elicitation once hung the whole turn); the
+    /// error reply mirrors the official SDK's fallback for unknown
+    /// subtypes and lets the CLI surface the failure to its caller.
+    ControlRequestError {
+        request_id: String,
+        subtype: String,
     },
     /// Turn finished successfully.
     Done {
@@ -127,6 +165,32 @@ pub enum EngineEvent {
     Model(String),
     /// Reasoning effort level requested at launch, then the level the engine actually reported.
     Effort(String),
+    /// The selection this run was launched with — the model/effort this
+    /// client asked the CLI to use, after channel remap. Dispatched at most
+    /// once per run, before any output, so the response check has an
+    /// unambiguous request side: a `model`/`effort` report is never mistaken
+    /// for it, and vice versa. Absent sides stay `None` rather than echoing
+    /// a default the CLI picked on its own.
+    Launch {
+        /// Some(None) explicitly marks an unresolved alias; None is legacy/direct comparison.
+        comparison_model: Option<Option<String>>,
+        model: Option<String>,
+        effort: Option<String>,
+        /// The stream can report a `Served` side for this run; a run that
+        /// never can keeps the check hidden until evidence arrives.
+        reports_served: bool,
+    },
+    /// What the response itself reported as running: the model named by the
+    /// upstream message (claude's `assistant.message.model`), the serving
+    /// model the runtime recovered from the response (pi's `upstreamModel`,
+    /// a codex `model/rerouted` target), or an effort level echoed by the
+    /// stream. Evidence only — emitted when the stream carries it, and never
+    /// synthesized from the launch request, so an unreported side stays
+    /// unknown instead of reading as a match.
+    Served {
+        model: Option<String>,
+        effort: Option<String>,
+    },
     /// MCP servers the CLI reported as loaded for this session (claude
     /// `system/init`): `(name, status)` pairs plus the session's tool names
     /// (used to attribute `mcp__<server>__<tool>` tools back to their server).
@@ -136,6 +200,16 @@ pub enum EngineEvent {
         servers: Vec<(String, Option<String>)>,
         tools: Vec<String>,
     },
+    /// Slash-command names the Claude CLI advertised in `system/init`
+    /// (`slash_commands`): built-in commands, plugin commands/skills and MCP
+    /// prompts that have no file under the roots the `/` picker scans. Not
+    /// streamed to the chat UI; the catalog merges the snapshot on its next
+    /// `list_slash_commands` call.
+    SlashCommands(Vec<String>),
+    /// Number of background tasks (`run_in_background` Bash/agents) the CLI
+    /// still has running. While non-zero, a `Done` is deferred: the CLI starts
+    /// a follow-up turn on its own when the task finishes. Not streamed.
+    BackgroundTasks { pending: usize },
 }
 /// One todo entry carried to the frontend.
 #[derive(Debug, Clone, Serialize)]
@@ -143,6 +217,10 @@ pub struct TodoItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub content: String,
+    /// Empty only on a patch that leaves the status as it is (a TaskUpdate
+    /// that renames without naming a status); it is then left off the wire
+    /// and the frontend keeps the item's current status.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
@@ -205,8 +283,24 @@ pub(crate) fn parse_tool_args_value(value: &Value) -> Option<Value> {
         other => Some(other.clone()),
     }
 }
+/// Engines spell "no id" two ways: an absent field and an empty string. Both
+/// mean unpaired, and the frontend only correlates on a non-blank id, so
+/// normalize here instead of in every adapter.
+pub(crate) fn tool_call_identity(id: Option<&str>) -> Option<String> {
+    id.map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
 /// Tool-call start: name plus parsed args (path / todos derived from args).
 pub(crate) fn tool_call_message(name: impl Into<String>, args: Option<&Value>) -> EngineEvent {
+    tool_call_message_with_id(name, args, None)
+}
+/// Same as [`tool_call_message`], carrying the engine's id for the call.
+pub(crate) fn tool_call_message_with_id(
+    name: impl Into<String>,
+    args: Option<&Value>,
+    tool_call_id: Option<&str>,
+) -> EngineEvent {
     let name = name.into();
     let args = args.and_then(parse_tool_args_value);
     let todos = args.as_ref().and_then(parse_todo_args);
@@ -218,17 +312,24 @@ pub(crate) fn tool_call_message(name: impl Into<String>, args: Option<&Value>) -
         args,
         result: None,
         patch: false,
+        tool_call_id: tool_call_identity(tool_call_id),
     }
 }
-/// Same as [`tool_call_message`] but patches the matching in-flight tool row.
-pub(crate) fn tool_call_patch(name: impl Into<String>, args: Option<&Value>) -> EngineEvent {
-    match tool_call_message(name, args) {
+/// Patches the matching in-flight tool row, carrying the engine's id for the
+/// call when it reports one.
+pub(crate) fn tool_call_patch_with_id(
+    name: impl Into<String>,
+    args: Option<&Value>,
+    tool_call_id: Option<&str>,
+) -> EngineEvent {
+    match tool_call_message_with_id(name, args, tool_call_id) {
         EngineEvent::Message {
             role,
             text,
             path,
             todos,
             args,
+            tool_call_id,
             ..
         } => EngineEvent::Message {
             role,
@@ -238,24 +339,100 @@ pub(crate) fn tool_call_patch(name: impl Into<String>, args: Option<&Value>) -> 
             args,
             result: None,
             patch: true,
+            tool_call_id,
         },
         other => other,
     }
 }
-/// Todo state echoed by the todo tool's own result (`details.phases`).
+/// The id and subject a task-creation result names, in either shape it
+/// arrives in: the live wire object (`{"task":{"id","subject"}}`) and the
+/// transcript's own line ("Task #1 created successfully: …").
+fn created_task(result: &Value) -> Option<(String, String)> {
+    if let Some(text) = result.as_str() {
+        // The transcript's line is exactly one line; multi-line text is tool
+        // output that merely happens to start the same way.
+        if text.contains('\n') {
+            return None;
+        }
+        let rest = text.trim().strip_prefix("Task #")?;
+        let (id, tail) = rest.split_once(" created successfully")?;
+        let id = id.trim();
+        // The CLI separates subject with ": " (and localizes the colon).
+        let content = tail
+            .trim_start_matches(&[':', '：'][..])
+            .trim();
+        if id.is_empty() || content.is_empty() {
+            return None;
+        }
+        return Some((id.to_string(), content.to_string()));
+    }
+    let task = result.get("task")?;
+    let id = task
+        .get("id")
+        .and_then(|value| match value {
+            Value::String(s) => Some(s.trim().to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .filter(|id| !id.is_empty())?;
+    let content = task
+        .get("subject")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|subject| !subject.is_empty())?;
+    Some((id, content.to_string()))
+}
+
+/// Todo state echoed by the todo tool's own result.
 ///
-/// This is the authoritative snapshot: omp answers every todo call (init,
-/// start, done, block, append, view) with the complete post-op list, where
-/// each phase carries its tasks and their current status. Reading it avoids
-/// two live-path gaps at once — the start event carries no `args` for this
-/// tool, and `done`/`block` may name a PHASE instead of one task, which a
-/// task-keyed patch could never apply. `replace: true` because the payload
-/// is a full list, not a delta.
-pub(crate) fn parse_todo_result(result: &Value) -> Option<TodosPayload> {
-    let phases = result
+/// Two shapes reach here. omp's `details.phases` is the authoritative
+/// snapshot: omp answers every todo call (init, start, done, block, append,
+/// view) with the complete post-op list, where each phase carries its tasks
+/// and their current status. Reading it avoids two live-path gaps at once —
+/// the start event carries no `args` for this tool, and `done`/`block` may
+/// name a PHASE instead of one task, which a task-keyed patch could never
+/// apply. `replace: true` because the payload is a full list, not a delta.
+///
+/// Claude Code's TaskCreate result is the other shape: it names the id the
+/// CLI assigned, and every later TaskUpdate addresses that id. The call's
+/// own args carry no id, so without this the created item can never be
+/// matched by an update patch and the list stays "pending" for the rest of
+/// the session. The payload is a patch (`replace: false`) carrying both the
+/// id and the subject, so it lands on the row the args created. Only
+/// TaskCreate's answer counts: TaskGet answers with the same envelope, and
+/// reading it as a creation reset the task it read back to "pending".
+pub(crate) fn parse_todo_result(tool: &str, result: &Value) -> Option<TodosPayload> {
+    if let Some(phases) = result
         .get("details")
         .and_then(|d| d.get("phases"))
-        .and_then(Value::as_array)?;
+        .and_then(Value::as_array)
+    {
+        return phases_payload(phases);
+    }
+    if !is_task_create(tool) {
+        return None;
+    }
+    created_task(result).map(|(id, content)| TodosPayload {
+        items: vec![TodoItem {
+            id: Some(id),
+            content,
+            status: "pending".to_string(),
+            phase: None,
+            reason: None,
+            detail: None,
+        }],
+        replace: false,
+    })
+}
+
+/// Claude Code's task-creation tool, matched the way the frontend names it.
+fn is_task_create(tool: &str) -> bool {
+    let tool = tool.to_ascii_lowercase();
+    tool.contains("taskcreate") || tool.contains("task_create")
+}
+
+/// omp's per-phase task list flattened into one payload.
+fn phases_payload(phases: &[Value]) -> Option<TodosPayload> {
     let mut items = Vec::new();
     for phase in phases {
         let phase_name = phase
@@ -297,19 +474,35 @@ pub(crate) fn parse_todo_result(result: &Value) -> Option<TodosPayload> {
     })
 }
 /// Patches execution result onto the matching in-flight tool row. A todo
-/// tool's result carries the full list (`details.phases`), so it doubles as
-/// an authoritative todo snapshot — the live path's only reliable source for
-/// this tool (see [`parse_todo_result`]).
+/// tool's result can double as a todo fact — omp answers with the full list,
+/// claude's TaskCreate with the id it assigned (see [`parse_todo_result`]).
 pub(crate) fn tool_result_patch(name: impl Into<String>, result: Option<&Value>) -> EngineEvent {
-    let todos = result.and_then(parse_todo_result);
+    tool_result_patch_with_id(name, result, None)
+}
+/// Same as [`tool_result_patch`], carrying the id of the call it settles.
+pub(crate) fn tool_result_patch_with_id(
+    name: impl Into<String>,
+    result: Option<&Value>,
+    tool_call_id: Option<&str>,
+) -> EngineEvent {
+    let name = name.into();
+    let todos = result.and_then(|result| parse_todo_result(&name, result));
     EngineEvent::Message {
         role: "tool".to_string(),
-        text: name.into(),
+        text: name,
         path: None,
         todos,
         args: None,
         result: result.cloned(),
         patch: true,
+        tool_call_id: tool_call_identity(tool_call_id),
+    }
+}
+/// A call that ended without a timeline result (see [`EngineEvent::ToolSettled`]).
+pub(crate) fn tool_settled(name: impl Into<String>, tool_call_id: Option<&str>) -> EngineEvent {
+    EngineEvent::ToolSettled {
+        name: name.into(),
+        tool_call_id: tool_call_identity(tool_call_id),
     }
 }
 /// Assistant snapshot with no tool metadata.
@@ -322,6 +515,7 @@ pub(crate) fn assistant_message(text: String) -> EngineEvent {
         args: None,
         result: None,
         patch: false,
+        tool_call_id: None,
     }
 }
 /// First path-like argument of a tool call (`read`/`edit`/`write` use
@@ -439,7 +633,10 @@ pub(crate) fn parse_todo_args(args: &Value) -> Option<TodosPayload> {
         }
     }
 
-    // TaskUpdate tool call support: MUST have `taskId`
+    // TaskUpdate tool call support: MUST have `taskId`. Only what the call
+    // names is patched — a status it leaves out stays as it was. TaskGet
+    // (a bare `taskId`) and owner/dependency-only updates change nothing the
+    // list shows, so they are no patch at all.
     if args.get("op").is_none() {
         if let Some(task_id) = args
             .get("taskId")
@@ -453,8 +650,15 @@ pub(crate) fn parse_todo_args(args: &Value) -> Option<TodosPayload> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("");
-            let status = todo_status(args.get("status").and_then(Value::as_str));
+            let status = args
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|raw| todo_status(Some(raw)))
+                .unwrap_or("");
             let detail = args.get("description").or_else(|| args.get("detail")).and_then(Value::as_str).map(str::to_string);
+            if content.is_empty() && status.is_empty() && detail.is_none() {
+                return None;
+            }
             return Some(TodosPayload {
                 items: vec![TodoItem {
                     id: Some(task_id.to_string()),
@@ -581,9 +785,96 @@ mod tool_args_tests {
             }
             _ => panic!("expected tool message"),
         }
-        match tool_call_patch("Read", Some(&json!({"file_path": "src/a.ts"}))) {
+        match tool_call_patch_with_id("Read", Some(&json!({"file_path": "src/a.ts"})), None) {
             EngineEvent::Message { patch, .. } => assert!(patch),
             _ => panic!("expected patch"),
         }
+    }
+
+    /// Claude's TaskCreate answers with the id the CLI assigned; the call's
+    /// args carry no id, so this result is the only place the id exists.
+    #[test]
+    fn created_task_result_carries_the_id_task_update_addresses() {
+        // Live wire shape: the structured object the CLI streams back.
+        let payload = parse_todo_result("TaskCreate", &json!({
+            "task": {"id": "1", "subject": "编写 bili_app.py 网页版"}
+        }))
+        .expect("create envelope is a todo fact");
+        assert!(!payload.replace);
+        assert_eq!(payload.items.len(), 1);
+        assert_eq!(payload.items[0].id.as_deref(), Some("1"));
+        assert_eq!(payload.items[0].content, "编写 bili_app.py 网页版");
+        assert_eq!(payload.items[0].status, "pending");
+
+        // Transcript shape: the same fact as the CLI's own result line.
+        let payload = parse_todo_result("TaskCreate", &json!("Task #12 created successfully: 樱花\"整季选集\"批量下载设计"))
+            .expect("result line is a todo fact");
+        assert_eq!(payload.items[0].id.as_deref(), Some("12"));
+        assert_eq!(payload.items[0].content, "樱花\"整季选集\"批量下载设计");
+    }
+
+    /// Updates and unrelated tool output must not be mistaken for creations:
+    /// a phantom "pending" row per update would inflate the task count.
+    #[test]
+    fn non_create_results_are_not_todos() {
+        assert!(parse_todo_result("TaskUpdate", &json!({
+            "success": true,
+            "taskId": "13",
+            "statusChange": {"from": "pending", "to": "in_progress"}
+        }))
+        .is_none());
+        assert!(parse_todo_result("TaskUpdate", &json!("Updated task #13 status")).is_none());
+        assert!(parse_todo_result("TaskCreate", &json!({"stdout": "Task #1 created successfully: x"})).is_none());
+        assert!(parse_todo_result("TaskCreate", &json!("Task #1 created successfully: x\nextra line")).is_none());
+    }
+
+    /// TaskGet answers with the same `{task:{id,subject}}` envelope as
+    /// TaskCreate (plus the task's status), and its args are a bare `taskId`.
+    /// Reading a task changes nothing, so neither half may become a todo
+    /// patch: as a "creation" it forced the task back to pending.
+    #[test]
+    fn task_get_is_not_a_todo_fact() {
+        let envelope = json!({
+            "task": {"id": "1", "subject": "A", "description": "",
+                     "status": "completed", "blocks": [], "blockedBy": []}
+        });
+        assert!(parse_todo_result("TaskGet", &envelope).is_none());
+        assert!(parse_todo_args(&json!({"taskId": "1"})).is_none());
+        // Only TaskCreate's answer is a creation, whatever text another tool
+        // happens to print.
+        assert!(parse_todo_result("Bash", &json!("Task #1 created successfully: x")).is_none());
+        assert!(parse_todo_result("", &json!({"task": {"id": "1", "subject": "A"}})).is_none());
+    }
+
+    /// A TaskUpdate that does not name a status leaves the status alone:
+    /// renames and description edits patch only what they carry, and
+    /// owner/dependency-only updates have nothing the list shows.
+    #[test]
+    fn status_less_task_update_keeps_the_status() {
+        assert!(parse_todo_args(&json!({"taskId": "3", "addBlockedBy": ["1"]})).is_none());
+        assert!(parse_todo_args(&json!({"taskId": "3", "owner": "researcher"})).is_none());
+
+        let rename = parse_todo_args(&json!({"taskId": "12", "subject": "新标题"})).expect("rename patch");
+        assert_eq!(rename.items[0].id.as_deref(), Some("12"));
+        assert_eq!(rename.items[0].content, "新标题");
+        let wire = serde_json::to_value(&rename).unwrap();
+        assert!(wire["items"][0].get("status").is_none(), "unchanged status stays off the wire: {wire}");
+
+        let done = parse_todo_args(&json!({"taskId": "12", "status": "completed"})).expect("status patch");
+        assert_eq!(done.items[0].status, "complete");
+        let wire = serde_json::to_value(&done).unwrap();
+        assert_eq!(wire["items"][0]["status"], "complete");
+    }
+
+    /// omp still owns the `details.phases` shape; the created-task branch must
+    /// not swallow it.
+    #[test]
+    fn phases_snapshot_still_wins_over_the_create_envelope() {
+        let payload = parse_todo_result("todo", &json!({
+            "details": {"phases": [{"name": "P1", "tasks": [{"content": "Task 1", "status": "completed"}]}]}
+        }))
+        .expect("phases payload");
+        assert!(payload.replace);
+        assert_eq!(payload.items[0].status, "complete");
     }
 }

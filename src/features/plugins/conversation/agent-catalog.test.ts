@@ -11,7 +11,7 @@ const backend = () => ({
   getCliConfig: vi.fn(async () => config),
   listEngineModels: vi.fn(async () => ({ models: [{ id: "model", name: "Model", provider: "hidden", description: "SECRET" }], authoritative: true })),
   cliVersionStatus: vi.fn(async () => ({ engine: "codex", installed: true, localVersion: "codex-cli 0.154.0" as string | null, latestVersion: "99.0.0", updateAvailable: true, updateKind: "npm" as const })),
-  cliUpdatePlan: vi.fn(async () => ({ engine: "codex", action: "update" as const, kind: "npm", command: ["SECRET"], manualCommand: "SECRET", canRun: true, blockers: [], platform: "linux" })),
+  cliUpdatePlan: vi.fn(async () => ({ engine: "codex", action: "update" as const, kind: "npm", command: ["SECRET"], manualCommand: "SECRET", terminalCommand: null, canRun: true, blockers: [], platform: "linux" })),
 });
 
 describe("agent catalog", () => {
@@ -76,9 +76,12 @@ describe("agent catalog", () => {
     const source = backend();
     const result = await buildAgentCatalog(source, "/workspace", (key) => key);
     expect(result.map((entry) => entry.engine)).toEqual(["codex", "pi"]);
+    // provider 随模型一并给出（选择器要按渠道分组）；description 等其余
+    // 字段不进插件目录（下面的 SECRET 断言守住这条边界）。
     expect(result[0]).toEqual({ engine: "codex", label: "settings.engines.codex", available: true, readOnly: false,
       providers: [{ id: "__local_settings_json__", label: "settings.cliOfficial" }, { id: "custom", label: "Display" }],
-      models: [{ id: "model", label: "Model" }] });
+      models: [{ id: "model", label: "Model", provider: "hidden" }],
+      efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] });
     expect(result[1]).toMatchObject({ available: false, readOnly: true, models: [] });
     expect(JSON.stringify(result)).not.toContain("SECRET");
     expect(source.listEngineModels).toHaveBeenCalledExactlyOnceWith("codex", "/workspace");

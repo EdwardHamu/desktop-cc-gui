@@ -46,13 +46,15 @@ vi.mock("@/lib/transport", async (importOriginal) => ({
 }));
 
 import i18n from "@/lib/i18n";
-import { AgentsPromptsSection } from "./agents-prompts/AgentsPromptsSection";
+import { BotsPane } from "./agents-prompts/BotsPane";
+import { PromptsPane } from "./agents-prompts/PromptsPane";
 import { BetaFeaturesSection } from "./BetaFeaturesSection";
 import { builtinSearchEntries } from "./builtin-search";
 import { CliConfigBody } from "./CliConfigBody";
 import { GeneralSection } from "./GeneralSection";
 import { PerformanceDiagnosticsSection } from "./PerformanceDiagnostics";
 import { PetSection } from "./PetSection";
+import { PluginTranslationSection } from "./PluginTranslationSection";
 import { ProxySection } from "./ProxySection";
 import { ENGINE_IDS, type EngineId } from "./providers";
 import type { CliConfigState } from "./useCliConfig";
@@ -66,8 +68,8 @@ import { SkillsSection } from "@/features/skills/SkillsSection";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true;
 
-// jsdom has no ResizeObserver; PillTabList (the Skills / 智能体与提示词 tab
-// strips) measures its selection thumb with one.
+// jsdom has no ResizeObserver; PillTabList (the Skills / 智能体 tab strips)
+// measures its selection thumb with one.
 class ResizeObserverStub {
   observe() {}
   unobserve() {}
@@ -141,9 +143,11 @@ const PAGES: PageSpec[] = [
   { page: "update", render: () => <UpdateSection /> },
   { page: "betaFeatures", render: () => <BetaFeaturesSection /> },
   { page: "diagnostics", render: () => <PerformanceDiagnosticsSection /> },
-  { page: "agentsPrompts", render: () => <AgentsPromptsSection /> },
+  { page: "agents", render: () => <BotsPane /> },
+  { page: "prompts", render: () => <PromptsPane /> },
   { page: "skills", render: () => <SkillsSection /> },
   { page: "workspaces", render: () => <WorkspacesSection /> },
+  { page: "pluginTranslation", render: () => <PluginTranslationSection /> },
   {
     page: "webAccess",
     render: () => <WebAccessSection />,
@@ -231,6 +235,21 @@ async function renderedAnchors(spec: PageSpec): Promise<string[]> {
 }
 
 describe("builtinSearchEntries", () => {
+  it("only indexes the OMP workspace extensions switch on desktop", async () => {
+    expect(builtinSearchEntries.filter((row) => row.anchor === "cliWorkspaceExtensions").map((row) => row.page)).toEqual(["cli:omp"]);
+    vi.resetModules();
+    vi.doMock("@/lib/platform", () => ({ isWeb: true, IS_WINDOWS: false }));
+    try {
+      // The index is built at module load, so import it again in Web mode.
+      const web = await import("./builtin-search");
+      expect(web.builtinSearchEntries.some((row) => row.anchor === "cliWorkspaceExtensions")).toBe(false);
+      expect(web.builtinSearchEntries.some((row) => row.page === "cli:omp")).toBe(true);
+    } finally {
+      vi.doUnmock("@/lib/platform");
+      vi.resetModules();
+    }
+  });
+
   it("covers every page this test knows how to render (and nothing else)", () => {
     const known = new Set(PAGES.map((page) => page.page));
     for (const entry of builtinSearchEntries) {

@@ -32,6 +32,19 @@ export function sessionKey(
     : `new:${engine}:${workspacePath}`;
 }
 
+/** 还没有任何标签页时的草稿归属（`sessionKey` 在 `active === null` 时返回的
+ *  空串）。输入框此时仍可输入，字就落在这个键上——它属于用户接下来的第一个
+ *  会话，`startNewChat` 会把这份草稿搬过去并删掉本键（见 store/tabs.ts）。 */
+export const UNBOUND_DRAFT_KEY = "";
+
+/** `sessionKey` 待发键的逆：插件轮次（ctx.sessions.startRun）不占标签页，
+ *  会话事件里的工作区只能从路由键取（见 engine-events onSession）。非待发
+ *  键返回 ""，调用方继续走原来的回落。 */
+export function pendingWorkspaceOfKey(engine: string, key: string): string {
+  const prefix = `new:${engine}:`;
+  return key.startsWith(prefix) ? key.slice(prefix.length) : "";
+}
+
 /** Inverse of `sessionKey` for pending (never-sent) tabs. */
 export function parseDraftSessionKey(
   key: string,
@@ -77,13 +90,17 @@ export function dedupeTabs(tabs: ActiveSession[]): ActiveSession[] {
   return out;
 }
 
+export function persistActiveTab(active: ActiveSession | null) {
+  if (active) writeStored(ACTIVE_SESSION_KEY, JSON.stringify(active));
+  else localStorage.removeItem(ACTIVE_SESSION_KEY);
+}
+
 export function persistTabs(
   openTabs: ActiveSession[],
   active: ActiveSession | null,
 ) {
   writeStored(OPEN_TABS_KEY, JSON.stringify(openTabs));
-  if (active) writeStored(ACTIVE_SESSION_KEY, JSON.stringify(active));
-  else localStorage.removeItem(ACTIVE_SESSION_KEY);
+  persistActiveTab(active);
 }
 
 /** Read a persisted JSON value, migrating the pre-versioned key on first read. */

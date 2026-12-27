@@ -23,6 +23,12 @@ const BASE_LABELS: Record<string, string> = {
   "host:session": "hostSession",
   "host:workspace": "hostWorkspace",
   "host:workspace:remote": "hostWorkspaceRemote",
+  "host:worktree": "hostWorktree",
+  "host:window": "hostWindow",
+  "host:models": "hostModels",
+  "mcp:tool": "mcpTool",
+  "usage.read": "usageRead",
+  "limits.read": "limitsRead",
   "network:none": "networkNone",
 };
 
@@ -38,9 +44,11 @@ const UI_LABELS: Record<string, string> = {
   "ui:page": "uiPage",
   "ui:timeline-row": "uiTimelineRow",
   "ui:session-menu": "uiSessionMenu",
+  "ui:file-link-menu": "uiFileLinkMenu",
   "ui:sidebar-entry": "uiSidebarEntry",
   "ui:center-tab": "uiCenterTab",
   "ui:conversation-mode": "uiConversationMode",
+  "ui:worktree-badge": "uiWorktreeBadge",
 };
 
 export function describePermission(permission: string): PermissionDescription {

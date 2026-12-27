@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use git2::{Repository, StatusOptions};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -39,6 +40,32 @@ pub struct RepositorySummary {
     pub branch: String,
     pub changed: usize,
     pub untracked: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceVcsMetadata {
+    pub git_branch: Option<String>,
+    pub git_head: Option<String>,
+    pub dirty: bool,
+}
+
+/// Small read-only VCS summary used by the generic workspace metadata API.
+pub fn workspace_vcs_metadata(path: &Path) -> Option<WorkspaceVcsMetadata> {
+    let repo = Repository::discover(path).ok()?;
+    let head = repo.head().ok();
+    // A detached HEAD's shorthand is the literal "HEAD" — that is not a
+    // branch name, and plugins key per-branch state off this field.
+    let git_branch = head
+        .as_ref()
+        .filter(|_| !repo.head_detached().unwrap_or(false))
+        .and_then(|head| head.shorthand().map(str::to_owned));
+    let git_head = head.as_ref().and_then(|head| head.target()).map(|oid| oid.to_string());
+    let mut opts = StatusOptions::new();
+    opts.include_untracked(true).recurse_untracked_dirs(true);
+    // Unknown is not clean: a failed status read must not report a spotless
+    // worktree. Conservative dirty=true only makes a plugin refresh more.
+    let dirty = repo.statuses(Some(&mut opts)).map(|statuses| !statuses.is_empty()).unwrap_or(true);
+    Some(WorkspaceVcsMetadata { git_branch, git_head, dirty })
 }
 
 /// Open `path` only when that directory is itself a worktree root. Standard
@@ -107,6 +134,40 @@ pub async fn git_repository_summaries(paths: Vec<String>) -> Vec<RepositorySumma
         .await
         .unwrap_or_default()
 }
+
+/// Sidebar row icon source: the GitHub account behind a workspace's `origin`
+/// remote. Only github.com remotes resolve — a local-only repo, a GitLab /
+/// Gitee remote, or a missing origin is omitted so the row keeps its folder
+/// icon instead of showing a guessed avatar.
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceOwner {
+    pub path: String,
+    pub login: String,
+}
+
+/// Sync body of `git_workspace_owners`. `Repository::discover` matches
+/// `git_status`: a workspace opened on a repo subdirectory still counts.
+fn workspace_owners_blocking(paths: Vec<String>) -> Vec<WorkspaceOwner> {
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let repo = Repository::discover(&path).ok()?;
+            let url = repo.find_remote("origin").ok()?.url()?.to_string();
+            let slug = crate::git_worktree::github_owner_repo(&url)?;
+            let login = slug.split('/').next()?.to_string();
+            Some(WorkspaceOwner { path, login })
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub async fn git_workspace_owners(paths: Vec<String>) -> Vec<WorkspaceOwner> {
+    tauri::async_runtime::spawn_blocking(move || workspace_owners_blocking(paths))
+        .await
+        .unwrap_or_default()
+}
+
 /// Bulk colors for one loaded tree level. Two sources, merged:
 /// 1. The repo *containing* the listed directory (any depth — the workspace
 ///    root itself, an ancestor, or none). Status paths are repo-relative, so
@@ -327,7 +388,29 @@ pub async fn git_tree_status(levels: Vec<GitTreeLevel>) -> Result<GitTreeStatus,
 }
 
 pub(crate) fn open_repo(path: &str) -> Result<Repository, String> {
-    Repository::discover(path).map_err(|_| "NOT_A_REPO".to_string())
+    Repository::discover(path).map_err(map_open_repo_error)
+}
+
+/// libgit2 打开仓库失败的分类。
+///
+/// 旧实现把**所有**错误都报成 `NOT_A_REPO`：Windows 上常见的「所有权不受
+/// 信任」（仓库由其它用户/管理员创建）、路径过长、仓库损坏、无权限等，
+/// 在界面上全部被误报成「不是 Git 仓库」，用户无法判断真正原因。
+/// 这里按错误类型分流：确实不是仓库才给 `NOT_A_REPO`（前端据此显示空态），
+/// 其余错误保留可操作的具体信息。
+fn map_open_repo_error(error: git2::Error) -> String {
+    if error.code() == git2::ErrorCode::NotFound {
+        return "NOT_A_REPO".to_string();
+    }
+    let message = error.message().trim().to_string();
+    // libgit2 的属主校验以 GIT_EOWNER 失败（git2 的 `ErrorCode::Owner`）；
+    // 提示语只作兜底，措辞变了也不会退回成通用失败。
+    if error.code() == git2::ErrorCode::Owner
+        || message.to_lowercase().contains("not owned by current user")
+    {
+        return format!("GIT_UNSAFE_REPO:{message}");
+    }
+    format!("GIT_OPEN_FAILED:{message}")
 }
 
 fn status_label(status: git2::Status) -> &'static str {
@@ -569,22 +652,58 @@ fn ahead_behind(repo: &Repository) -> Option<(usize, usize)> {
     repo.graph_ahead_behind(local_oid, upstream_oid).ok()
 }
 
+/// Branch label for the status header. An unborn HEAD (fresh `git init`, no
+/// commit yet) fails `repo.head()` but still points at its branch
+/// symbolically — show that name rather than a bare "HEAD".
+fn head_branch_label(repo: &Repository) -> String {
+    if let Some(name) = repo.head().ok().and_then(|h| h.shorthand().map(str::to_string)) {
+        return name;
+    }
+    repo.find_reference("HEAD")
+        .ok()
+        .and_then(|head| {
+            head.symbolic_target()
+                .and_then(|target| target.strip_prefix("refs/heads/"))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "HEAD".to_string())
+}
+
 /// Sync body of `git_status` — libgit2 walks can touch thousands of files,
 /// far too heavy for the IPC main thread.
 fn git_status_blocking(path: &str) -> Result<GitStatus, String> {
     let repo = open_repo(path)?;
-    let branch = repo
-        .head()
-        .ok()
-        .and_then(|h| h.shorthand().map(str::to_string))
-        .unwrap_or_else(|| "HEAD".to_string());
+    let mut status = repository_status(&repo, false)?;
+    fill_line_stats(
+        &repo,
+        &mut status.staged,
+        &mut status.unstaged,
+        &mut status.untracked,
+    );
+    Ok(status)
+}
+
+pub(crate) fn repository_status(
+    repo: &Repository,
+    require_complete: bool,
+) -> Result<GitStatus, String> {
+    let branch = head_branch_label(repo);
     let mut opts = StatusOptions::new();
     opts.include_untracked(true).recurse_untracked_dirs(true);
     let index = repo.index().map_err(|e| e.to_string())?;
     let statuses = repo.statuses(Some(&mut opts)).map_err(|e| e.to_string())?;
-    let (mut staged, mut unstaged, mut untracked) = collect_status_entries(&index, &statuses);
-    fill_line_stats(&repo, &mut staged, &mut unstaged, &mut untracked);
-    let (ahead, behind) = ahead_behind(&repo).unzip();
+    // The ordinary status view can skip paths it cannot display. Never
+    // authorize discarding edits from a partial list.
+    if require_complete
+        && (index.has_conflicts()
+            || statuses.iter().any(|entry| {
+                entry.path().is_none_or(str::is_empty) || entry.status().is_conflicted()
+            }))
+    {
+        return Err("WORKTREE_CHANGED".into());
+    }
+    let (staged, unstaged, untracked) = collect_status_entries(&index, &statuses);
+    let (ahead, behind) = ahead_behind(repo).unzip();
     Ok(GitStatus {
         branch,
         staged,
@@ -669,11 +788,138 @@ pub async fn git_diff(path: String, file: String, staged: bool) -> Result<String
         .map_err(|e| e.to_string())?
 }
 
+/// Both sides of an image change as base64 data URLs. A `None` side means the
+/// file does not exist in that revision (added / deleted). Patch text is
+/// useless for images — libgit2 only emits "Binary files … differ" — so the
+/// diff view renders these instead.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitImageDiff {
+    pub old: Option<String>,
+    pub new: Option<String>,
+}
+
+fn image_data_url(file: &str, bytes: &[u8]) -> String {
+    format!(
+        "data:{};base64,{}",
+        crate::files::image_mime(Path::new(file)),
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+/// The 5 MiB preview cap is applied before copying blob/worktree bytes, so a
+/// huge asset never gets duplicated into memory just to be rejected.
+fn ensure_image_size(size: usize) -> Result<(), String> {
+    if size > crate::files::MAX_IMAGE_BYTES {
+        return Err("image exceeds 5MB preview limit".to_string());
+    }
+    Ok(())
+}
+
+/// `file` in the HEAD tree; `None` for an unborn HEAD (no commits yet) or a
+/// path absent from that revision.
+fn head_blob_bytes(repo: &Repository, file: &str) -> Result<Option<Vec<u8>>, String> {
+    let Ok(head) = repo.head() else {
+        return Ok(None);
+    };
+    let tree = head.peel_to_tree().map_err(|e| e.to_string())?;
+    let Ok(entry) = tree.get_path(Path::new(file)) else {
+        return Ok(None);
+    };
+    let object = entry.to_object(repo).map_err(|e| e.to_string())?;
+    let Some(blob) = object.as_blob() else {
+        return Ok(None);
+    };
+    ensure_image_size(blob.size())?;
+    Ok(Some(blob.content().to_vec()))
+}
+
+/// `file` in the index; `None` when the path is not staged (untracked or
+/// removed from the index).
+fn index_blob_bytes(repo: &Repository, file: &str) -> Result<Option<Vec<u8>>, String> {
+    let index = repo.index().map_err(|e| e.to_string())?;
+    let Some(entry) = index.get_path(Path::new(file), 0) else {
+        return Ok(None);
+    };
+    let blob = repo.find_blob(entry.id).map_err(|e| e.to_string())?;
+    ensure_image_size(blob.size())?;
+    Ok(Some(blob.content().to_vec()))
+}
+
+/// Current worktree bytes, confined to the repository directory so a crafted
+/// path (`../…` or a symlink pointing outside) cannot turn this into an
+/// arbitrary file read.
+fn worktree_image_bytes(repo: &Repository, file: &str) -> Result<Option<Vec<u8>>, String> {
+    let Some(workdir) = repo.workdir() else {
+        return Ok(None);
+    };
+    let candidate = workdir.join(file);
+    if !candidate.is_file() {
+        return Ok(None);
+    }
+    let root = std::fs::canonicalize(workdir).map_err(|e| e.to_string())?;
+    let real = std::fs::canonicalize(&candidate).map_err(|e| e.to_string())?;
+    if !real.starts_with(&root) {
+        return Err(format!("path escapes repository: {file}"));
+    }
+    let size = std::fs::metadata(&real).map_err(|e| e.to_string())?.len();
+    ensure_image_size(size as usize)?;
+    std::fs::read(&real)
+        .map(Some)
+        .map_err(|e| format!("read {file}: {e}"))
+}
+
+fn git_diff_images_blocking(
+    path: &str,
+    file: &str,
+    staged: bool,
+) -> Result<GitImageDiff, String> {
+    if !crate::files::is_image(Path::new(file)) {
+        return Err(format!("not an image file: {file}"));
+    }
+    let repo = open_repo(path)?;
+    let (old, new) = if staged {
+        (head_blob_bytes(&repo, file)?, index_blob_bytes(&repo, file)?)
+    } else {
+        (index_blob_bytes(&repo, file)?, worktree_image_bytes(&repo, file)?)
+    };
+    Ok(GitImageDiff {
+        old: old.map(|bytes| image_data_url(file, &bytes)),
+        new: new.map(|bytes| image_data_url(file, &bytes)),
+    })
+}
+
 #[tauri::command]
-pub fn git_stage(path: String, files: Vec<String>) -> Result<(), String> {
-    let repo = open_repo(&path)?;
+pub async fn git_diff_images(
+    path: String,
+    file: String,
+    staged: bool,
+) -> Result<GitImageDiff, String> {
+    tauri::async_runtime::spawn_blocking(move || git_diff_images_blocking(&path, &file, staged))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Index and ref writers used to queue on the IPC main thread. Off it, two
+/// clicks in the changes panel (stage while an unstage is in flight) overlap,
+/// and libgit2 fails the loser with "the index is locked". One gate per
+/// repository path queues them instead; separate worktrees keep separate
+/// gates because each has its own index.
+fn repo_write_gate(path: &str) -> std::sync::Arc<parking_lot::Mutex<()>> {
+    static GATES: std::sync::OnceLock<
+        parking_lot::Mutex<HashMap<std::path::PathBuf, std::sync::Arc<parking_lot::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path));
+    let mut gates = GATES.get_or_init(Default::default).lock();
+    std::sync::Arc::clone(gates.entry(key).or_default())
+}
+
+fn git_stage_blocking(path: &str, files: &[String]) -> Result<(), String> {
+    let gate = repo_write_gate(path);
+    let _queued = gate.lock();
+    let repo = open_repo(path)?;
     let mut index = repo.index().map_err(|e| e.to_string())?;
-    for file in &files {
+    for file in files {
         let file_path = std::path::Path::new(file);
         if repo
             .workdir()
@@ -690,14 +936,22 @@ pub fn git_stage(path: String, files: Vec<String>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn git_unstage(path: String, files: Vec<String>) -> Result<(), String> {
-    let repo = open_repo(&path)?;
+pub async fn git_stage(path: String, files: Vec<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || git_stage_blocking(&path, &files))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn git_unstage_blocking(path: &str, files: &[String]) -> Result<(), String> {
+    let gate = repo_write_gate(path);
+    let _queued = gate.lock();
+    let repo = open_repo(path)?;
     let head = repo.head().and_then(|h| h.peel_to_commit());
     let mut index = repo.index().map_err(|e| e.to_string())?;
     match head {
         Ok(commit) => {
             let tree = commit.tree().map_err(|e| e.to_string())?;
-            for file in &files {
+            for file in files {
                 let file_path = std::path::Path::new(file);
                 match tree.get_path(file_path) {
                     Ok(entry) => {
@@ -727,7 +981,7 @@ pub fn git_unstage(path: String, files: Vec<String>) -> Result<(), String> {
         }
         Err(_) => {
             // No HEAD yet: clearing the index for these files un-stages them.
-            for file in &files {
+            for file in files {
                 let _ = index.remove_path(std::path::Path::new(file));
             }
         }
@@ -735,19 +989,27 @@ pub fn git_unstage(path: String, files: Vec<String>) -> Result<(), String> {
     index.write().map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+pub async fn git_unstage(path: String, files: Vec<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || git_unstage_blocking(&path, &files))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// Discard worktree changes (the panel's 撤销更改), matching
 /// `git restore --worktree` + `git clean -f`: a path present in the index
 /// restores from the index — so hunks already staged survive — while an
 /// untracked path is deleted from disk. Staged deletions (in HEAD, removed
 /// from the index) are not offered discard in the UI; here they are a no-op.
-#[tauri::command]
-pub fn git_discard(path: String, files: Vec<String>) -> Result<(), String> {
-    let repo = open_repo(&path)?;
+pub(crate) fn git_discard_blocking(path: &str, files: &[String]) -> Result<(), String> {
+    let gate = repo_write_gate(path);
+    let _queued = gate.lock();
+    let repo = open_repo(path)?;
     let workdir = repo
         .workdir()
         .ok_or_else(|| "bare repository".to_string())?;
     let mut index = repo.index().map_err(|e| e.to_string())?;
-    for file in &files {
+    for file in files {
         let file_path = Path::new(file);
         if index.get_path(file_path, 0).is_some() {
             let mut checkout = git2::build::CheckoutBuilder::new();
@@ -767,12 +1029,20 @@ pub fn git_discard(path: String, files: Vec<String>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn git_commit(path: String, message: String) -> Result<String, String> {
+pub async fn git_discard(path: String, files: Vec<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || git_discard_blocking(&path, &files))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn git_commit_blocking(path: &str, message: &str) -> Result<String, String> {
+    let gate = repo_write_gate(path);
+    let _queued = gate.lock();
     let trimmed = message.trim();
     if trimmed.is_empty() {
         return Err("empty commit message".to_string());
     }
-    let repo = open_repo(&path)?;
+    let repo = open_repo(path)?;
     let mut index = repo.index().map_err(|e| e.to_string())?;
     let tree_id = index.write_tree().map_err(|e| e.to_string())?;
     let tree = repo.find_tree(tree_id).map_err(|e| e.to_string())?;
@@ -787,6 +1057,12 @@ pub fn git_commit(path: String, message: String) -> Result<String, String> {
     Ok(oid.to_string())
 }
 
+#[tauri::command]
+pub async fn git_commit(path: String, message: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || git_commit_blocking(&path, &message))
+        .await
+        .map_err(|e| e.to_string())?
+}
 /// Push/pull run over the network; credential failures should read as
 /// actionable guidance, not a libgit2 error dump.
 fn map_remote_error(e: git2::Error) -> String {
@@ -858,6 +1134,84 @@ fn remote_config(repo: &Repository) -> Result<git2::Config, String> {
     Ok(config)
 }
 
+/// Return the canonical `.git`-suffixed form of an http(s) remote URL.
+///
+/// GitLab and Gitea serve a `.git`-less `<host>/<owner>/<repo>` http URL with a
+/// 301 to the `.git` path. The git CLI follows that transparently, but libgit2
+/// (1.9.x) does not: it re-requests the original URL until GIT_HTTP_REPLAY_MAX
+/// and then fails with "too many redirects or authentication replays" — before
+/// any credential callback runs. Spelled with `.git` there is no redirect and
+/// the request authenticates normally. Returns `None` for anything already
+/// canonical, non-http(s), or ambiguous (trailing slash, query, fragment).
+fn add_dot_git(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    // Only a bare path is safe to rewrite; a query or fragment means this is
+    // not a plain repository URL.
+    if rest.contains('?') || rest.contains('#') {
+        return None;
+    }
+    // Split the authority from the path at the first '/'. The GitLab/Gitea
+    // repository path is `<owner>/<repo>` (nested groups add more segments),
+    // so the path must contain a slash; a bare `<host>/<repo>` is ambiguous.
+    let (authority, path) = rest.trim_end_matches('/').split_once('/')?;
+    if authority.is_empty() || !path.contains('/') || path.ends_with(".git") {
+        return None;
+    }
+    Some(format!("{scheme}://{authority}/{path}.git"))
+}
+
+/// Temporarily rewrites the `origin` remote's http(s) URL(s) to their canonical
+/// `.git` form for the duration of one network operation, restoring the
+/// originals on drop. See [`add_dot_git`] for why. Scoped to a single
+/// fetch/push so a pull or push that fails mid-way still leaves the user's
+/// config untouched.
+struct CanonicalRemoteUrl {
+    /// `<repo>/.git/config`, reopened on drop because `git2::Config` is not
+    /// `Clone` and the fetch path consumes its own config handle.
+    config_path: std::path::PathBuf,
+    /// `(key, original value)` pairs to put back verbatim.
+    saved: Vec<(String, String)>,
+}
+
+impl CanonicalRemoteUrl {
+    fn new(repo: &Repository) -> Result<Self, String> {
+        let mut config = repo.config().map_err(|e| e.to_string())?;
+        let mut saved = Vec::new();
+        for key in ["remote.origin.url", "remote.origin.pushurl"] {
+            let Ok(original) = config.get_string(key) else {
+                continue;
+            };
+            let Some(fixed) = add_dot_git(&original) else {
+                continue;
+            };
+            if config.set_str(key, &fixed).is_ok() {
+                saved.push((key.to_string(), original));
+            }
+        }
+        Ok(Self {
+            config_path: repo.path().join("config"),
+            saved,
+        })
+    }
+}
+
+impl Drop for CanonicalRemoteUrl {
+    fn drop(&mut self) {
+        if self.saved.is_empty() {
+            return;
+        }
+        let Ok(mut config) = git2::Config::open(&self.config_path) else {
+            return;
+        };
+        for (key, original) in &self.saved {
+            let _ = config.set_str(key, original);
+        }
+    }
+}
+
 fn push_options(config: git2::Config) -> git2::PushOptions<'static> {
     let mut opts = git2::PushOptions::new();
     opts.remote_callbacks(remote_callbacks(config));
@@ -875,6 +1229,9 @@ pub async fn git_push(path: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let repo = open_repo(&path)?;
         let branch = current_branch_name(&repo)?;
+        // Rewrite a `.git`-less http remote to its canonical form before the
+        // remote handle caches the URL; the guard restores it on drop.
+        let _canonical = CanonicalRemoteUrl::new(&repo)?;
         let mut remote = repo
             .find_remote("origin")
             .map_err(|e| format!("no origin remote: {e}"))?;
@@ -937,6 +1294,9 @@ fn ff_conflicting_files(repo: &Repository, target: git2::Oid) -> Vec<String> {
 fn git_pull_blocking(path: &str) -> Result<(), String> {
     let repo = open_repo(path)?;
     let branch = current_branch_name(&repo)?;
+    // See git_push: normalize a `.git`-less http remote before find_remote
+    // caches the URL; the guard restores the original on drop.
+    let _canonical = CanonicalRemoteUrl::new(&repo)?;
     let mut remote = repo
         .find_remote("origin")
         .map_err(|e| format!("no origin remote: {e}"))?;
@@ -1012,9 +1372,8 @@ pub struct BranchInfo {
     pub is_remote: bool,
 }
 
-#[tauri::command]
-pub fn git_branches(path: String) -> Result<Vec<BranchInfo>, String> {
-    let repo = open_repo(&path)?;
+pub(crate) fn git_branches_blocking(path: &str) -> Result<Vec<BranchInfo>, String> {
+    let repo = open_repo(path)?;
     // No is_current flag: consumers compare against the live status branch —
     // a cached flag here goes stale on external (CLI) checkouts.
     let mut out = Vec::new();
@@ -1044,6 +1403,12 @@ pub fn git_branches(path: String) -> Result<Vec<BranchInfo>, String> {
     Ok(out)
 }
 
+#[tauri::command]
+pub async fn git_branches(path: String) -> Result<Vec<BranchInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || git_branches_blocking(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
 /// Local branch name git creates for `origin/release/1.0`: the remote name
 /// (the longest configured one that prefix-matches — remote names may contain
 /// slashes) is stripped, the rest is the local name.
@@ -1112,19 +1477,20 @@ fn checkout_remote_branch(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub fn git_checkout(path: String, branch: String) -> Result<(), String> {
-    let repo = open_repo(&path)?;
+pub(crate) fn git_checkout_blocking(path: &str, branch: &str) -> Result<(), String> {
+    let gate = repo_write_gate(path);
+    let _queued = gate.lock();
+    let repo = open_repo(path)?;
     // A remote-tracking branch never receives HEAD directly (that would
     // detach it): it is materialized as a local tracking branch instead.
     // A same-named local branch wins, matching `git checkout` resolution.
-    if repo.find_branch(&branch, git2::BranchType::Local).is_err() {
-        if let Ok(remote) = repo.find_branch(&branch, git2::BranchType::Remote) {
-            return checkout_remote_branch(&repo, &branch, &remote);
+    if repo.find_branch(branch, git2::BranchType::Local).is_err() {
+        if let Ok(remote) = repo.find_branch(branch, git2::BranchType::Remote) {
+            return checkout_remote_branch(&repo, branch, &remote);
         }
     }
     let (object, reference) = repo
-        .revparse_ext(&branch)
+        .revparse_ext(branch)
         .map_err(|e| format!("unknown branch {branch}: {e}"))?;
     repo.checkout_tree(&object, None)
         .map_err(|e| e.to_string())?;
@@ -1138,13 +1504,56 @@ pub fn git_checkout(path: String, branch: String) -> Result<(), String> {
     }
 }
 
+/// `git init` for a workspace the changes panel reported as NOT_A_REPO. The
+/// initial branch follows the user's `init.defaultBranch`, like the CLI.
+/// Unlike the other git commands this creates a repository where none
+/// exists, so it keeps to the registered workspaces like the file tree's
+/// create commands — the remote bridge routes here too.
 #[tauri::command]
-pub fn git_create_branch(path: String, name: String) -> Result<(), String> {
+pub fn git_init(
+    db: tauri::State<'_, std::sync::Arc<crate::db::Db>>,
+    path: String,
+) -> Result<(), String> {
+    crate::files::ensure_allowed(&path, &db)?;
+    init_repository(&path)
+}
+
+fn init_repository(path: &str) -> Result<(), String> {
+    let dir = Path::new(path);
+    if !dir.is_dir() {
+        return Err(format!("not a directory: {path}"));
+    }
+    match Repository::discover(dir) {
+        // The panel's NOT_A_REPO can be stale (`git init` ran in a terminal
+        // meanwhile); a nested repository would hide the outer one's changes.
+        Ok(_) => return Ok(()),
+        // Anything but "none found" — e.g. libgit2's ownership check on a
+        // repository cloned by another account — may hide one above us.
+        Err(e) if e.code() != git2::ErrorCode::NotFound => return Err(e.message().to_string()),
+        Err(_) => {}
+    }
+    let mut opts = git2::RepositoryInitOptions::new();
+    opts.mkdir(false).mkpath(false).no_reinit(true);
+    Repository::init_opts(dir, &opts)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn git_checkout(path: String, branch: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || git_checkout_blocking(&path, &branch))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn git_create_branch_blocking(path: &str, name: &str) -> Result<(), String> {
+    let gate = repo_write_gate(path);
+    let _queued = gate.lock();
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Err("empty branch name".to_string());
     }
-    let repo = open_repo(&path)?;
+    let repo = open_repo(path)?;
     let head = repo
         .head()
         .and_then(|h| h.peel_to_commit())
@@ -1160,6 +1569,13 @@ pub fn git_create_branch(path: String, name: String) -> Result<(), String> {
     repo.checkout_tree(&object, None)
         .map_err(|e| e.to_string())?;
     repo.set_head(&refname).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn git_create_branch(path: String, name: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || git_create_branch_blocking(&path, &name))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
@@ -1182,6 +1598,88 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn add_dot_git_canonicalizes_bare_http_paths() {
+        assert_eq!(
+            add_dot_git("http://host:8000/owner/repo").as_deref(),
+            Some("http://host:8000/owner/repo.git")
+        );
+        assert_eq!(
+            add_dot_git("https://host/owner/repo/").as_deref(),
+            Some("https://host/owner/repo.git")
+        );
+    }
+
+    #[test]
+    fn add_dot_git_leaves_other_urls_untouched() {
+        // Already canonical, non-http, scp-like, or not a repo path.
+        for url in [
+            "http://host/owner/repo.git",
+            "git@host:owner/repo.git",
+            "ssh://host/owner/repo",
+            "http://host/repo",
+            "http://host/owner/repo?x=1",
+            "http://host/owner/repo#frag",
+        ] {
+            assert_eq!(add_dot_git(url), None, "should not rewrite {url}");
+        }
+    }
+
+    #[test]
+    fn canonical_remote_url_rewrites_and_restores() {
+        let scratch = Scratch::new();
+        let repo = Repository::init(&scratch.0).unwrap();
+        repo.remote("origin", "http://host:8000/owner/repo").unwrap();
+
+        {
+            let _guard = CanonicalRemoteUrl::new(&repo).unwrap();
+            // The handle must observe the canonicalized URL for the fetch/push.
+            let remote = repo.find_remote("origin").unwrap();
+            assert_eq!(remote.url(), Some("http://host:8000/owner/repo.git"));
+        } // guard drops here
+
+        // Drop restores the user's configured URL verbatim.
+        let remote = repo.find_remote("origin").unwrap();
+        assert_eq!(remote.url(), Some("http://host:8000/owner/repo"));
+    }
+
+    #[test]
+    fn workspace_owners_resolve_github_origin_from_repo_subdirs() {
+        let scratch = Scratch::new();
+        let repo = Repository::init(&scratch.0).unwrap();
+        repo.remote("origin", "git@github.com:owner/repo.git").unwrap();
+        let subdir = scratch.0.join("src");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let path = subdir.to_string_lossy().into_owned();
+
+        let owners = workspace_owners_blocking(vec![path.clone()]);
+
+        assert_eq!(owners, vec![WorkspaceOwner { path, login: "owner".to_string() }]);
+    }
+
+    #[test]
+    fn workspace_owners_skip_non_github_and_non_repo_paths() {
+        let scratch = Scratch::new();
+        let gitlab = scratch.0.join("gitlab");
+        let plain = scratch.0.join("plain");
+        std::fs::create_dir_all(&gitlab).unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        let repo = Repository::init(&gitlab).unwrap();
+        repo.remote("origin", "https://gitlab.com/owner/repo.git").unwrap();
+        let no_origin = scratch.0.join("no-origin");
+        Repository::init(&no_origin).unwrap();
+
+        // No origin, non-GitHub origin, and a plain directory all stay
+        // unlabeled — the sidebar keeps its folder icon for each.
+        let owners = workspace_owners_blocking(vec![
+            no_origin.to_string_lossy().into_owned(),
+            gitlab.to_string_lossy().into_owned(),
+            plain.to_string_lossy().into_owned(),
+        ]);
+
+        assert!(owners.is_empty());
     }
 
     #[test]
@@ -1528,6 +2026,65 @@ mod tests {
     }
 
     #[test]
+    fn image_diff_returns_both_sides_for_worktree_changes() {
+        let scratch = Scratch::new();
+        let repo = Repository::init(&scratch.0).unwrap();
+        commit_file(&repo, "logo.png", "v1");
+        std::fs::write(scratch.0.join("logo.png"), "v2").unwrap();
+        let diff = git_diff_images_blocking(scratch.0.to_str().unwrap(), "logo.png", false)
+            .expect("both sides load");
+        assert_eq!(diff.old.as_deref(), Some("data:image/png;base64,djE="));
+        assert_eq!(diff.new.as_deref(), Some("data:image/png;base64,djI="));
+    }
+
+    #[test]
+    fn image_diff_marks_added_and_deleted_sides() {
+        let scratch = Scratch::new();
+        let path = scratch.0.to_str().unwrap();
+        let repo = Repository::init(&scratch.0).unwrap();
+        commit_file(&repo, "keep.txt", "keep\n");
+        std::fs::write(scratch.0.join("added.webp"), "webp").unwrap();
+
+        // Untracked: the index has no entry, the worktree does.
+        let untracked = git_diff_images_blocking(path, "added.webp", false).unwrap();
+        assert!(untracked.old.is_none());
+        assert!(untracked.new.is_some());
+
+        git_stage_blocking(path, &["added.webp".to_string()]).unwrap();
+        let added = git_diff_images_blocking(path, "added.webp", true).unwrap();
+        assert!(added.old.is_none(), "added image has no HEAD side");
+        assert!(added
+            .new
+            .as_deref()
+            .unwrap()
+            .starts_with("data:image/webp;base64,"));
+
+        // Commit it first so the staged deletion has a HEAD side to show.
+        commit_file(&repo, "added.webp", "webp");
+        std::fs::remove_file(scratch.0.join("added.webp")).unwrap();
+        git_stage_blocking(path, &["added.webp".to_string()]).unwrap();
+        let deleted = git_diff_images_blocking(path, "added.webp", true).unwrap();
+        assert!(deleted.old.is_some(), "staged deletion keeps HEAD side");
+        assert!(deleted.new.is_none(), "staged deletion drops index side");
+    }
+
+    #[test]
+    fn image_diff_rejects_oversized_assets_and_non_images() {
+        let scratch = Scratch::new();
+        let path = scratch.0.to_str().unwrap();
+        let repo = Repository::init(&scratch.0).unwrap();
+        commit_file(&repo, "keep.txt", "keep\n");
+        std::fs::write(
+            scratch.0.join("big.png"),
+            vec![0u8; crate::files::MAX_IMAGE_BYTES + 1],
+        )
+        .unwrap();
+        let error = git_diff_images_blocking(path, "big.png", false).unwrap_err();
+        assert!(error.contains("5MB"), "size cap reported: {error}");
+        assert!(git_diff_images_blocking(path, "keep.txt", false).is_err());
+    }
+
+    #[test]
     fn diff_is_capped_with_explicit_truncation_marker() {
         let scratch = Scratch::new();
         Repository::init(&scratch.0).unwrap();
@@ -1573,6 +2130,74 @@ mod tests {
         .unwrap();
     }
 
+    /// Index writes used to queue on the IPC main thread. Off it, two clicks
+    /// in the changes panel (stage while an unstage is in flight) overlap,
+    /// and libgit2 fails the loser with "the index is locked". Both must land.
+    #[test]
+    fn overlapping_index_writes_on_one_repo_both_land() {
+        let scratch = Scratch::new();
+        let repo = Repository::init(&scratch.0).unwrap();
+        {
+            // A larger index widens the read-modify-write window.
+            let mut index = repo.index().unwrap();
+            for i in 0..2000 {
+                let relative = format!("f{i}.txt");
+                std::fs::write(scratch.0.join(&relative), format!("{i}\n")).unwrap();
+                index.add_path(Path::new(&relative)).unwrap();
+            }
+            index.write().unwrap();
+        }
+        commit_file(&repo, "a.txt", "base\n");
+        commit_file(&repo, "b.txt", "base\n");
+        let path = scratch.0.to_string_lossy().into_owned();
+
+        for round in 0..10 {
+            std::fs::write(scratch.0.join("a.txt"), format!("a{round}\n")).unwrap();
+            std::fs::write(scratch.0.join("b.txt"), format!("b{round}\n")).unwrap();
+            let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let stage = |file: &'static str| {
+                let path = path.clone();
+                let start = std::sync::Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    git_stage_blocking(&path, &[file.to_string()])
+                })
+            };
+            let (a, b) = (stage("a.txt"), stage("b.txt"));
+            a.join().unwrap().expect("staging a.txt");
+            b.join().unwrap().expect("staging b.txt");
+
+            let index = Repository::open(&scratch.0).unwrap().index().unwrap();
+            let head = repo.head().unwrap().peel_to_tree().unwrap();
+            for file in ["a.txt", "b.txt"] {
+                assert_ne!(
+                    index.get_path(Path::new(file), 0).unwrap().id,
+                    head.get_path(Path::new(file)).unwrap().id(),
+                    "{file} staged in round {round}"
+                );
+            }
+            git_unstage_blocking(&path, &["a.txt".to_string(), "b.txt".to_string()]).unwrap();
+        }
+    }
+
+    /// Clone with the initial checkout skipped, pin `core.autocrlf=false`, then
+    /// check out. The CI Windows runner's global `core.autocrlf=true` otherwise
+    /// rewrites the LF blobs to CRLF during clone, so a never-touched file reads
+    /// dirty against its LF blob — which blocks the fast-forward that must
+    /// preserve unrelated local edits.
+    fn clone_lf(origin_url: &str, into: &Path) -> Repository {
+        let mut builder = git2::build::RepoBuilder::new();
+        // Empty CheckoutBuilder = GIT_CHECKOUT_NONE: no worktree bytes are
+        // written until autocrlf is pinned off just below.
+        builder.with_checkout(git2::build::CheckoutBuilder::new());
+        let repo = builder.clone(origin_url, into).unwrap();
+        repo.config().unwrap().set_bool("core.autocrlf", false).unwrap();
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force();
+        repo.checkout_head(Some(&mut checkout)).unwrap();
+        repo
+    }
+
     #[test]
     fn pull_conflict_preserves_head_index_and_worktree() {
         for staged in [false, true] {
@@ -1581,12 +2206,7 @@ mod tests {
             let origin = Repository::init(&origin_path).unwrap();
             commit_file(&origin, "shared.txt", "base\n");
             let local_path = scratch.0.join("local");
-            let local = Repository::clone(origin_path.to_str().unwrap(), &local_path).unwrap();
-            local
-                .config()
-                .unwrap()
-                .set_bool("core.autocrlf", false)
-                .unwrap();
+            let local = clone_lf(origin_path.to_str().unwrap(), &local_path);
             let old_head = local.head().unwrap().target().unwrap();
             std::fs::write(local_path.join("shared.txt"), "local\n").unwrap();
             if staged {
@@ -1635,21 +2255,7 @@ mod tests {
         commit_file(&origin, "shared.txt", "base\n");
         commit_file(&origin, "local.txt", "base\n");
         let local_path = scratch.0.join("local");
-        let local = Repository::clone(origin_path.to_str().unwrap(), &local_path).unwrap();
-        local
-            .config()
-            .unwrap()
-            .set_bool("core.autocrlf", false)
-            .unwrap();
-        // Windows CI clones with global core.autocrlf=true, so the worktree
-        // lands CRLF while the index stays LF — shared.txt then reads dirty and
-        // the fast-forward refuses. Re-checkout under autocrlf=false so the
-        // files match the index before we stage the unrelated local edits.
-        {
-            let mut checkout = git2::build::CheckoutBuilder::new();
-            checkout.force();
-            local.checkout_head(Some(&mut checkout)).unwrap();
-        }
+        let local = clone_lf(origin_path.to_str().unwrap(), &local_path);
         std::fs::write(local_path.join("local.txt"), "staged\n").unwrap();
         let mut index = local.index().unwrap();
         index.add_path(Path::new("local.txt")).unwrap();
@@ -1917,6 +2523,63 @@ mod tests {
     }
 
     #[test]
+    fn init_turns_a_plain_directory_into_a_repository() {
+        let scratch = Scratch::new();
+        std::fs::write(scratch.0.join("a.txt"), "a\n").unwrap();
+        let path = scratch.0.to_string_lossy().into_owned();
+        assert_eq!(git_status_blocking(&path).unwrap_err(), "NOT_A_REPO");
+
+        init_repository(&path).unwrap();
+
+        let status = git_status_blocking(&path).unwrap();
+        let untracked: Vec<_> = status.untracked.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(untracked, vec!["a.txt"]);
+    }
+
+    #[test]
+    fn status_names_the_unborn_branch_of_a_fresh_repository() {
+        let scratch = Scratch::new();
+        let repo = Repository::init(&scratch.0).unwrap();
+        // Whatever init.defaultBranch the machine has, the label must be
+        // that branch rather than the bare "HEAD" an unborn head reads as.
+        let expected = repo
+            .find_reference("HEAD")
+            .unwrap()
+            .symbolic_target()
+            .and_then(|target| target.strip_prefix("refs/heads/"))
+            .unwrap()
+            .to_string();
+
+        let status = git_status_blocking(scratch.0.to_str().unwrap()).unwrap();
+
+        assert_eq!(status.branch, expected);
+        assert_ne!(status.branch, "HEAD");
+    }
+
+    #[test]
+    fn init_inside_an_existing_repository_leaves_it_alone() {
+        let scratch = Scratch::new();
+        Repository::init(&scratch.0).unwrap();
+        let nested = scratch.0.join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        init_repository(nested.to_str().unwrap()).unwrap();
+
+        // A stale NOT_A_REPO must not nest a second repository that would
+        // hide the outer one's changes under `sub/`.
+        assert!(!nested.join(".git").exists());
+    }
+
+    #[test]
+    fn init_never_creates_a_missing_directory() {
+        let scratch = Scratch::new();
+        let missing = scratch.0.join("gone");
+
+        assert!(init_repository(missing.to_str().unwrap()).is_err());
+        assert!(!missing.exists());
+    }
+
+    #[test]
     fn branches_list_locals_then_remote_tracking_skipping_origin_head() {
         let scratch = Scratch::new();
         let origin_path = scratch.0.join("origin");
@@ -1937,7 +2600,7 @@ mod tests {
             .reference_symbolic("refs/remotes/origin/HEAD", &remote_head, true, "test")
             .unwrap();
 
-        let branches = git_branches(local_path.to_string_lossy().into_owned()).unwrap();
+        let branches = git_branches_blocking(local_path.to_str().unwrap()).unwrap();
         let names: Vec<&str> = branches.iter().map(|b| b.name.as_str()).collect();
         assert!(names.contains(&"origin/v1.0.9"), "names={names:?}");
         assert!(!names.contains(&"origin/HEAD"), "names={names:?}");
@@ -1965,11 +2628,7 @@ mod tests {
         let local_path = scratch.0.join("local");
         let local = Repository::clone(origin_path.to_str().unwrap(), &local_path).unwrap();
 
-        git_checkout(
-            local_path.to_string_lossy().into_owned(),
-            "origin/v1.0.9".to_string(),
-        )
-        .unwrap();
+        git_checkout_blocking(local_path.to_str().unwrap(), "origin/v1.0.9").unwrap();
 
         let head_ref = local.head().unwrap();
         assert_eq!(head_ref.shorthand(), Some("v1.0.9"));
@@ -2009,11 +2668,7 @@ mod tests {
         let local_tip = local.head().unwrap().target().unwrap();
         assert_ne!(local_tip, base.id());
 
-        git_checkout(
-            local_path.to_string_lossy().into_owned(),
-            "origin/feature".to_string(),
-        )
-        .unwrap();
+        git_checkout_blocking(local_path.to_str().unwrap(), "origin/feature").unwrap();
 
         assert_eq!(local.head().unwrap().target(), Some(local_tip));
         assert!(local_path.join("local.txt").exists());
@@ -2047,11 +2702,7 @@ mod tests {
                 .id;
             std::fs::write(scratch.0.join("a.txt"), "unstaged\n").unwrap();
 
-            git_discard(
-                scratch.0.to_string_lossy().into_owned(),
-                vec!["a.txt".to_string()],
-            )
-            .unwrap();
+            git_discard_blocking(scratch.0.to_str().unwrap(), &["a.txt".to_string()]).unwrap();
 
             assert_eq!(
                 std::fs::read_to_string(scratch.0.join("a.txt")).unwrap(),
@@ -2083,11 +2734,7 @@ mod tests {
             let staged_tree = repo.index().unwrap().write_tree().unwrap();
             std::fs::remove_file(scratch.0.join("a.txt")).unwrap();
 
-            git_discard(
-                scratch.0.to_string_lossy().into_owned(),
-                vec!["a.txt".to_string()],
-            )
-            .unwrap();
+            git_discard_blocking(scratch.0.to_str().unwrap(), &["a.txt".to_string()]).unwrap();
 
             assert_eq!(
                 std::fs::read_to_string(scratch.0.join("a.txt")).unwrap(),
@@ -2116,11 +2763,7 @@ mod tests {
             }
             let staged_tree = repo.index().unwrap().write_tree().unwrap();
 
-            git_discard(
-                scratch.0.to_string_lossy().into_owned(),
-                vec!["new.txt".to_string()],
-            )
-            .unwrap();
+            git_discard_blocking(scratch.0.to_str().unwrap(), &["new.txt".to_string()]).unwrap();
 
             assert_eq!(
                 std::fs::read_to_string(scratch.0.join("new.txt")).unwrap(),
@@ -2138,16 +2781,70 @@ mod tests {
         std::fs::create_dir_all(scratch.0.join("sub")).unwrap();
         std::fs::write(scratch.0.join("sub/new.txt"), "x\n").unwrap();
 
-        git_discard(
-            scratch.0.to_string_lossy().into_owned(),
-            vec!["sub/new.txt".to_string()],
-        )
-        .unwrap();
+        git_discard_blocking(scratch.0.to_str().unwrap(), &["sub/new.txt".to_string()]).unwrap();
 
         assert!(!scratch.0.join("sub/new.txt").exists());
         assert_eq!(
             std::fs::read_to_string(scratch.0.join("a.txt")).unwrap(),
             "a\n"
         );
+    }
+    #[test]
+    fn open_repo_error_mapping_keeps_real_causes() {
+        assert_eq!(
+            map_open_repo_error(git2::Error::new(
+                git2::ErrorCode::NotFound,
+                git2::ErrorClass::Repository,
+                "could not find repository"
+            )),
+            "NOT_A_REPO"
+        );
+        // libgit2 的属主校验失败：GIT_EOWNER + GIT_ERROR_CONFIG（repository.c
+        // validate_ownership）。按错误码判定，不依赖提示语措辞。
+        assert_eq!(
+            map_open_repo_error(git2::Error::new(
+                git2::ErrorCode::Owner,
+                git2::ErrorClass::Config,
+                "repository path 'C:/x' is owned by someone else"
+            )),
+            "GIT_UNSAFE_REPO:repository path 'C:/x' is owned by someone else"
+        );
+        // 错误码丢失时（例如经过别的包装）仍按 libgit2 的提示语兜底。
+        assert!(
+            map_open_repo_error(git2::Error::new(
+                git2::ErrorCode::GenericError,
+                git2::ErrorClass::Os,
+                "repository path 'C:/x' is not owned by current user"
+            ))
+            .starts_with("GIT_UNSAFE_REPO:")
+        );
+        assert!(
+            map_open_repo_error(git2::Error::new(
+                git2::ErrorCode::GenericError,
+                git2::ErrorClass::Os,
+                "path too long"
+            ))
+            .starts_with("GIT_OPEN_FAILED:")
+        );
+    }
+
+    #[test]
+    fn open_repo_non_repo_is_not_a_repo() {
+        let scratch = Scratch::new();
+        match open_repo(scratch.0.to_str().unwrap()) {
+            Err(error) => assert_eq!(error, "NOT_A_REPO"),
+            Ok(_) => panic!("plain directory should not open as a repository"),
+        }
+    }
+
+    /// 中文/空格路径不应被误判为「不是仓库」。
+    #[test]
+    fn open_repo_supports_unicode_paths() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("中文 目录");
+        let repo = Repository::init(&path).unwrap();
+        commit_file(&repo, "a.txt", "a\n");
+        let opened = open_repo(path.to_str().unwrap()).expect("unicode path opens");
+        assert!(opened.workdir().is_some());
     }
 }

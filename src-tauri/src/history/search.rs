@@ -18,14 +18,20 @@
 
 use rusqlite::OptionalExtension;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::{parse_session_file, parse_ts_ms_str};
+use super::parse_ts_ms_str;
+#[cfg(test)]
+use super::parse_session_file;
 
-/// Bump when index derivation changes (what text is indexed, tokenizer) so
-/// every session re-indexes exactly once on upgrade.
-const INDEX_VERSION: &str = "1";
+/// v2 added Pi/OMP compaction rows. v3 also reclassifies Codex summaries
+/// and filters accepted internal frames from summaries. v4 corrects Codex
+/// summary/answer pairing across turn boundaries. v5 restores Codex
+/// function/custom tool calls, whose rows the old extractor dropped.
+/// Old stamps stay valid for unaffected sessions (see PENDING_FROM).
+pub(super) const INDEX_VERSION: &str = "5";
 
 /// Stamp written when a session's file cannot be parsed. Bound to
 /// INDEX_VERSION, so an index-format upgrade retries every failure once;
@@ -98,7 +104,16 @@ const PENDING_FROM: &str = "
     FROM sessions s
     LEFT JOIN fts_state f ON f.engine = s.engine AND f.session_id = s.session_id
     WHERE f.version IS NULL
-       OR (f.version != ?1 AND f.version != ?2)
+       OR (f.version NOT IN (?1, ?2) AND CASE
+              WHEN f.version IN ('4', 'failed:4') THEN s.engine='codex'
+              WHEN f.version IN ('3', 'failed:3') THEN s.engine='codex'
+              WHEN f.version IN ('1', 'failed:1', '2', 'failed:2') THEN
+                  s.engine IN ('pi', 'omp', 'codex')
+                  OR (s.engine='claude' AND EXISTS (
+                      SELECT 1 FROM accepted_internal_frames a
+                      WHERE a.engine=s.engine AND a.session_id=s.session_id
+                  ))
+              ELSE 1 END)
        OR f.file_size != s.file_size
        OR f.file_mtime_ms != s.file_mtime_ms";
 
@@ -113,7 +128,7 @@ struct PendingSession {
 
 /// All sessions awaiting (re)indexing, in one snapshot.
 fn pending_batch(db: &crate::db::Db) -> Result<Vec<PendingSession>, String> {
-    let conn = db.0.lock();
+    let conn = db.read();
     let mut stmt = conn
         .prepare(&format!(
             "SELECT s.engine, s.session_id, s.file_path, s.file_size, s.file_mtime_ms, s.message_count
@@ -138,7 +153,7 @@ fn pending_batch(db: &crate::db::Db) -> Result<Vec<PendingSession>, String> {
 }
 
 fn pending_count(db: &crate::db::Db) -> Result<i64, String> {
-    let conn = db.0.lock();
+    let conn = db.read();
     conn.query_row(
         &format!("SELECT COUNT(*) {PENDING_FROM}"),
         rusqlite::params![INDEX_VERSION, failed_version()],
@@ -150,7 +165,7 @@ fn pending_count(db: &crate::db::Db) -> Result<i64, String> {
 /// Messages currently in the content index: the corpus a query runs
 /// against, reported next to the search duration.
 fn message_count(db: &crate::db::Db) -> Result<i64, String> {
-    let conn = db.0.lock();
+    let conn = db.read();
     conn.query_row("SELECT COUNT(*) FROM session_messages", [], |r| r.get(0))
         .map_err(|e| e.to_string())
 }
@@ -220,8 +235,26 @@ fn stamp_failure(db: &crate::db::Db, row: &PendingSession) -> Result<(), String>
 /// (e.g. deleted transcript) neither retries nor counts as pending until
 /// its stat moves.
 fn index_one(db: &crate::db::Db, row: &PendingSession) -> Result<bool, String> {
-    let parsed = if row.message_count > 0 {
-        match parse_session_file(&row.engine, Path::new(&row.file_path)) {
+    // Until the scanner can identify this rollout, a damaged header could
+    // parse as an empty session and erase the last good index. Its real
+    // mtime will requeue the session as soon as a scan succeeds.
+    if row.engine == "codex" && row.file_mtime_ms == -1 {
+        stamp_failure(db, row)?;
+        return Ok(false);
+    }
+    // Index the same text the reader shows: parse with this session's accepted
+    // internal frames, so hidden frames stay out of the index (an empty set
+    // would re-reveal every frame the capture validator hid). The signature
+    // rides along so `write_index` can prove, while holding the write lock,
+    // that no identity was recorded after this read.
+    let (accepted_frames, accepted_signature) =
+        db.accepted_internal_frames(&row.engine, &row.session_id)?;
+    // `message_count` is the scan's count, possibly written by an older
+    // release. A count of zero must not veto a newly searchable compaction
+    // summary (#1618). Other engines keep the cheap empty-session guard.
+    let parse_file = row.message_count > 0 || matches!(row.engine.as_str(), "pi" | "omp" | "codex");
+    let parsed = if parse_file {
+        match super::extract::parse_for_index(&row.engine, Path::new(&row.file_path), &accepted_frames) {
             Ok(parsed) => parsed,
             Err(error) => {
                 eprintln!(
@@ -236,6 +269,20 @@ fn index_one(db: &crate::db::Db, row: &PendingSession) -> Result<bool, String> {
         super::ParsedSession { messages: vec![] }
     };
 
+    write_index(db, row, &parsed, &accepted_signature)
+}
+
+/// Publish one parsed session. The identity-set re-check runs under the same
+/// db lock as the record path: a frame recorded while this file was parsed
+/// must not be published as visible text, and the stamp must not mark that
+/// stale content as current. A changed set returns `false` without writing,
+/// leaving the session pending; `spawn_index` re-drains after a raced request.
+fn write_index(
+    db: &crate::db::Db,
+    row: &PendingSession,
+    parsed: &super::ParsedSession,
+    accepted_signature: &str,
+) -> Result<bool, String> {
     // Deletion paths hold SCAN_LOCK, so under it the sessions row cannot
     // vanish mid-write; the stat re-check keeps a file rewritten mid-parse
     // from being stamped as indexed at the new stat.
@@ -245,22 +292,47 @@ fn index_one(db: &crate::db::Db, row: &PendingSession) -> Result<bool, String> {
     if !stat_unchanged(&tx, row)? {
         return Ok(false);
     }
-    tx.execute(
-        "DELETE FROM session_messages WHERE engine=?1 AND session_id=?2",
-        rusqlite::params![row.engine, row.session_id],
-    )
-    .map_err(|e| e.to_string())?;
+    let (_, current_signature) =
+        crate::db::accepted_internal_frames_from(&tx, &row.engine, &row.session_id)?;
+    if current_signature != accepted_signature {
+        return Ok(false);
+    }
+    // Replace-then-insert made every turn rebuild the whole session's FTS
+    // index (41 s for a 10k-message transcript). Transcripts are append-mostly,
+    // so update only rows whose text/role/timestamp actually changed: the
+    // upsert's WHERE suppresses the UPDATE trigger (and its FTS re-tokenize)
+    // for identical rows. Deletes are limited to seqs that disappeared.
+    let existing: Vec<i64> = {
+        let mut stmt = tx
+            .prepare("SELECT seq FROM session_messages WHERE engine=?1 AND session_id=?2")
+            .map_err(|e| e.to_string())?;
+        let seqs = stmt
+            .query_map(rusqlite::params![row.engine, row.session_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        seqs
+    };
+    let mut incoming = HashSet::with_capacity(parsed.messages.len());
     {
         let mut stmt = tx
             .prepare(
                 "INSERT INTO session_messages(engine, session_id, seq, role, text, ts_ms)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(engine, session_id, seq) DO UPDATE SET
+                    role=excluded.role,
+                    text=excluded.text,
+                    ts_ms=excluded.ts_ms
+                 WHERE session_messages.role IS NOT excluded.role
+                    OR session_messages.text IS NOT excluded.text
+                    OR session_messages.ts_ms IS NOT excluded.ts_ms",
             )
             .map_err(|e| e.to_string())?;
         for message in &parsed.messages {
             if message.text.trim().is_empty() {
                 continue;
             }
+            incoming.insert(message.seq);
             let ts_ms = message.ts.as_deref().and_then(parse_ts_ms_str);
             stmt.execute(rusqlite::params![
                 row.engine,
@@ -271,6 +343,20 @@ fn index_one(db: &crate::db::Db, row: &PendingSession) -> Result<bool, String> {
                 ts_ms,
             ])
             .map_err(|e| e.to_string())?;
+        }
+    }
+    {
+        let mut stmt = tx
+            .prepare(
+                "DELETE FROM session_messages
+                 WHERE engine=?1 AND session_id=?2 AND seq=?3",
+            )
+            .map_err(|e| e.to_string())?;
+        for seq in existing {
+            if !incoming.contains(&seq) {
+                stmt.execute(rusqlite::params![row.engine, row.session_id, seq])
+                    .map_err(|e| e.to_string())?;
+            }
         }
     }
     upsert_stamp(&tx, row, INDEX_VERSION)?;
@@ -303,14 +389,20 @@ pub fn index_pending(db: &crate::db::Db) -> Result<usize, String> {
 }
 
 /// Background index pass, collapse-safe like spawn_scan: a pass already in
-/// flight makes the new call a no-op (its pending loop sees the new work).
+/// flight makes the new call a no-op — but it must not lose the request. A
+/// pass takes its pending snapshot up front, and work created after that
+/// snapshot (a recorded frame deleting an fts stamp) would otherwise wait for
+/// the next unrelated scan; a raced request therefore asks the running pass to
+/// drain once more before it exits.
 pub fn spawn_index(db: Arc<crate::db::Db>) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static INDEX_RUNNING: AtomicBool = AtomicBool::new(false);
+    static INDEX_RERUN: AtomicBool = AtomicBool::new(false);
     if INDEX_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
+        INDEX_RERUN.store(true, Ordering::SeqCst);
         return;
     }
     tauri::async_runtime::spawn_blocking(move || {
@@ -321,8 +413,33 @@ pub fn spawn_index(db: Arc<crate::db::Db>) {
             }
         }
         let _guard = ResetOnDrop;
-        if let Err(error) = index_pending(&db) {
-            eprintln!("[search] index pass failed: {error}");
+        loop {
+            // Reset before draining: a request landing during this drain sets
+            // the flag and is caught by the check below.
+            INDEX_RERUN.store(false, Ordering::SeqCst);
+            if let Err(error) = index_pending(&db) {
+                eprintln!("[search] index pass failed: {error}");
+            }
+            if INDEX_RERUN.swap(false, Ordering::SeqCst) {
+                continue;
+            }
+            // Release the slot, then re-check so a request that observed
+            // RUNNING=true and could not start a pass is never dropped: either
+            // this loop reclaims the slot, or the requester's CAS wins and its
+            // own pass drains the work.
+            INDEX_RUNNING.store(false, Ordering::SeqCst);
+            if !INDEX_RERUN.swap(false, Ordering::SeqCst) {
+                if matches!(pending_count(&db), Ok(0)) {
+                    let _ = db.wal_checkpoint_passive();
+                }
+                break;
+            }
+            if INDEX_RUNNING
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                break;
+            }
         }
     });
 }
@@ -493,6 +610,25 @@ struct RawHit {
     updated_at: Option<i64>,
 }
 
+/// Registration invalidates the stamp before the background indexer can
+/// replace the text. A failed read also leaves the old text in place. In
+/// either window, withhold marker-bearing rows from recorded sessions before
+/// ranking or creating snippets. Only the parser can verify the exact hashes.
+/// Successful v1/v2 stamps already filtered assistant text, but not summaries.
+const VISIBLE_INDEXED_ROW: &str = "(
+    m.role NOT IN ('__compact_summary__', 'assistant')
+    OR NOT EXISTS (
+        SELECT 1 FROM accepted_internal_frames a
+        WHERE a.engine=m.engine AND a.session_id=m.session_id
+    )
+    OR EXISTS (
+        SELECT 1 FROM fts_state f
+        WHERE f.engine=m.engine AND f.session_id=m.session_id
+          AND (f.version=?1 OR (f.version IN ('3', '4') AND m.engine!='codex') OR (m.role='assistant' AND f.version IN ('1', '2')))
+    )
+    OR instr(m.text, '<CCGUI_INTERNAL_')=0
+)";
+
 fn fts_search(
     db: &crate::db::Db,
     tokens: &[&str],
@@ -502,7 +638,7 @@ fn fts_search(
     let sql = format!(
         "WITH matched AS (
              SELECT rowid, bm25(messages_fts) AS rank
-             FROM messages_fts WHERE messages_fts MATCH ?1
+             FROM messages_fts WHERE messages_fts MATCH ?2
          ),
          best AS (
              SELECT m.id, m.engine, m.session_id, m.role, k.rank,
@@ -511,23 +647,24 @@ fn fts_search(
                         ORDER BY k.rank, m.seq
                     ) AS rn
              FROM matched k JOIN session_messages m ON m.id = k.rowid
+             WHERE {VISIBLE_INDEXED_ROW}
          )
          SELECT b.engine, b.session_id, b.role,
                 snippet(messages_fts, 0, char(1), char(2), '…', 24),
                 s.workspace_path, w.name, s.title, s.custom_title, s.updated_at
          FROM best b
-         JOIN messages_fts ON messages_fts.rowid = b.id AND messages_fts MATCH ?1
+         JOIN messages_fts ON messages_fts.rowid = b.id AND messages_fts MATCH ?2
          JOIN sessions s ON s.engine = b.engine AND s.session_id = b.session_id
          LEFT JOIN workspaces w ON w.path = s.workspace_path
          WHERE b.rn = 1
          ORDER BY b.rank ASC, s.updated_at DESC, b.engine, b.session_id
-         LIMIT ?2 OFFSET ?3"
+         LIMIT ?3 OFFSET ?4"
     );
-    let conn = db.0.lock();
+    let conn = db.read();
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(
-            rusqlite::params![fts_query(tokens), limit as i64 + 1, offset as i64],
+            rusqlite::params![INDEX_VERSION, fts_query(tokens), limit as i64 + 1, offset as i64],
             |r| {
                 Ok(RawHit {
                     engine: r.get(0)?,
@@ -556,32 +693,34 @@ fn like_search(
     offset: u32,
 ) -> Result<Vec<RawHit>, String> {
     let likes = (0..tokens.len())
-        .map(|i| format!("m2.text LIKE ?{} ESCAPE '\\'", i + 1))
+        .map(|i| format!("m.text LIKE ?{} ESCAPE '\\'", i + 2))
         .collect::<Vec<_>>()
         .join(" AND ");
     let sql = format!(
         "SELECT m.engine, m.session_id, m.role, m.text,
                 s.workspace_path, w.name, s.title, s.custom_title, s.updated_at
          FROM (
-             SELECT m2.*, ROW_NUMBER() OVER (
-                 PARTITION BY m2.engine, m2.session_id ORDER BY m2.seq
+             SELECT m.*, ROW_NUMBER() OVER (
+                 PARTITION BY m.engine, m.session_id ORDER BY m.seq
              ) AS rn
-             FROM session_messages m2
-             WHERE {likes}
+             FROM session_messages m
+             WHERE {likes} AND {VISIBLE_INDEXED_ROW}
          ) m
          JOIN sessions s ON s.engine = m.engine AND s.session_id = m.session_id
          LEFT JOIN workspaces w ON w.path = s.workspace_path
          WHERE m.rn = 1
          ORDER BY s.updated_at DESC, m.engine, m.session_id
          LIMIT ?{} OFFSET ?{}",
-        tokens.len() + 1,
         tokens.len() + 2,
+        tokens.len() + 3,
     );
-    let mut params: Vec<rusqlite::types::Value> =
-        tokens.iter().map(|t| like_pattern(t).into()).collect();
+    let mut params: Vec<rusqlite::types::Value> = std::iter::once(INDEX_VERSION.to_owned())
+        .chain(tokens.iter().map(|t| like_pattern(t)))
+        .map(Into::into)
+        .collect();
     params.push((limit as i64 + 1).into());
     params.push((offset as i64).into());
-    let conn = db.0.lock();
+    let conn = db.read();
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(rusqlite::params_from_iter(params), |r| {
@@ -825,6 +964,15 @@ mod tests {
         .to_string()
     }
 
+    fn claude_assistant_line(text: &str) -> String {
+        serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-09-20T10:00:01.000Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}
+        })
+        .to_string()
+    }
+
     fn write_session_file(scratch: &Scratch, name: &str, lines: &[String]) -> std::path::PathBuf {
         let path = scratch.0.join(name);
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
@@ -843,6 +991,270 @@ mod tests {
                 rusqlite::params![session_id, path.to_string_lossy().as_ref(), size, mtime_ms],
             )
             .unwrap();
+    }
+
+    /// Issue #1618 review: an index built before pi compaction rows were
+    /// parsed cannot contain their summary text, and the file stat never
+    /// moves — so without a version bump the session would stay "indexed"
+    /// forever and the summary would be unsearchable.
+    #[test]
+    fn a_stale_index_version_reindexes_without_the_file_changing() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let lines = [
+            serde_json::json!({
+                "type": "message", "timestamp": "2026-12-11T02:09:09.900Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": "第一轮提问"}]}
+            }),
+            serde_json::json!({
+                "type": "compaction", "id": "c1", "parentId": "u1",
+                "timestamp": "2026-12-11T02:09:31.484Z",
+                "summary": "## 目标\n压缩独有标记在这里",
+                "firstKeptEntryId": "c0", "tokensBefore": 6310, "fromHook": false
+            }),
+            serde_json::json!({
+                "type": "message", "timestamp": "2026-12-11T02:09:32.000Z",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "第一轮回答"}]}
+            }),
+        ];
+        let path = write_session_file(
+            &scratch,
+            "pi.jsonl",
+            &lines.iter().map(|line| line.to_string()).collect::<Vec<_>>(),
+        );
+        let (size, mtime_ms) = super::super::stat_signature(&path).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, message_count)
+                 VALUES('pi', 'p1', '/ws', ?1, ?2, ?3, 3)",
+                rusqlite::params![path.to_string_lossy().as_ref(), size, mtime_ms],
+            )
+            .unwrap();
+        // What the previous release stored: the compaction entry was dropped,
+        // so only the two messages exist — stamped at the stat the file still
+        // has. `1` is the INDEX_VERSION that release shipped.
+        db.0.lock()
+            .execute(
+                "INSERT INTO session_messages(engine, session_id, seq, role, text) VALUES
+                    ('pi', 'p1', 1, 'user', '第一轮提问'),
+                    ('pi', 'p1', 2, 'assistant', '第一轮回答')",
+                [],
+            )
+            .unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO fts_state(engine, session_id, file_size, file_mtime_ms, version, indexed_at)
+                 VALUES('pi', 'p1', ?1, ?2, '1', 0)",
+                rusqlite::params![size, mtime_ms],
+            )
+            .unwrap();
+
+        assert!(search(&db, "压缩独有标记", None, None).unwrap().hits.is_empty());
+        assert_eq!(pending_count(&db).unwrap(), 1, "stale version re-pends the session");
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        let page = search(&db, "压缩独有标记", None, None).unwrap();
+        assert_eq!(page.hits.len(), 1, "the compaction summary is searchable");
+        assert!(marked_text(&page.hits[0]).contains("压缩独有标记"));
+        // The pass settles: the same stat re-indexes exactly once.
+        assert_eq!(pending_count(&db).unwrap(), 0);
+        assert_eq!(index_pending(&db).unwrap(), 0);
+    }
+
+    /// Issue #1618 review: an older scan could store `message_count = 0` for a
+    /// pi transcript it read as "no messages" (an image-only turn plus a
+    /// compaction summary). `index_one` trusted that count, published an empty
+    /// index and stamped it current, so the summary stayed unsearchable until
+    /// the file itself changed. The rebuild the version stamp asked for must
+    /// actually read the file.
+    #[test]
+    fn a_zero_message_count_pi_session_still_parses_on_upgrade() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let lines = [
+            serde_json::json!({
+                "type": "message", "timestamp": "2026-12-12T03:00:00.000Z",
+                "message": {"role": "user", "content": [
+                    {"type": "image", "data": "aGk=", "mimeType": "image/png"}
+                ]}
+            }),
+            serde_json::json!({
+                "type": "compaction", "id": "c1", "parentId": "u1",
+                "timestamp": "2026-12-12T03:00:05.000Z",
+                "summary": "## 目标\n只有图片和摘要的会话",
+                "firstKeptEntryId": "c0", "tokensBefore": 6310, "fromHook": false
+            }),
+        ];
+        let path = write_session_file(
+            &scratch,
+            "pi-images.jsonl",
+            &lines.iter().map(|line| line.to_string()).collect::<Vec<_>>(),
+        );
+        let (size, mtime_ms) = super::super::stat_signature(&path).unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, message_count)
+                 VALUES('pi', 'p0', '/ws', ?1, ?2, ?3, 0)",
+                rusqlite::params![path.to_string_lossy().as_ref(), size, mtime_ms],
+            )
+            .unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO fts_state(engine, session_id, file_size, file_mtime_ms, version, indexed_at)
+                 VALUES('pi', 'p0', ?1, ?2, '1', 0)",
+                rusqlite::params![size, mtime_ms],
+            )
+            .unwrap();
+
+        assert_eq!(pending_count(&db).unwrap(), 1);
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        let page = search(&db, "只有图片和摘要", None, None).unwrap();
+        assert_eq!(page.hits.len(), 1, "a zero count must not skip the rebuild");
+        assert_eq!(pending_count(&db).unwrap(), 0);
+    }
+
+    #[test]
+    fn compaction_upgrade_rechecks_claude_summaries_only_with_accepted_frames() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let frame = r#"<CCGUI_INTERNAL_abc>{"note":"quotedframe保密"}</CCGUI_INTERNAL_abc>"#;
+        let line = serde_json::json!({
+            "type":"user", "isCompactSummary":true,
+            "message":{"role":"user", "content":format!("context {frame}")},
+        });
+        for id in ["recorded", "unrecorded"] {
+            let path = write_session_file(&scratch, &format!("{id}.jsonl"), &[line.to_string()]);
+            register_file_session(&db, id, &path);
+        }
+        assert_eq!(index_pending(&db).unwrap(), 2);
+        db.0.lock().execute(
+            "INSERT INTO accepted_internal_frames(engine, session_id, frame_hash, workspace_path)
+             VALUES('claude','recorded',?1,'/ws')",
+            [super::super::internal_frame_hash(frame)],
+        ).unwrap();
+        db.0.lock().execute("UPDATE fts_state SET version='1'", []).unwrap();
+        assert_eq!(pending_count(&db).unwrap(), 1);
+        for term in ["quotedframe", "保密"] {
+            let page = search(&db, term, None, None).unwrap();
+            assert_eq!(page.hits.len(), 1, "stale summaries must not leak via {term}");
+            assert_eq!(page.hits[0].session_id, "unrecorded");
+        }
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        let page = search(&db, "quotedframe", None, None).unwrap();
+        assert_eq!(page.hits.len(), 1);
+        assert_eq!(page.hits[0].session_id, "unrecorded");
+        assert_eq!(page.pending, 0);
+    }
+
+    #[test]
+    fn compact_summary_reindex_drops_only_accepted_internal_frames() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let accepted = r#"<CCGUI_INTERNAL_a>{"note":"hiddenphrase保密"}</CCGUI_INTERNAL_a>"#;
+        let ordinary = r#"<CCGUI_INTERNAL_b>{"note":"visiblephrase"}</CCGUI_INTERNAL_b>"#;
+        let line = serde_json::json!({
+            "type": "compaction", "fromHook": true,
+            "summary": format!("ordinary summary {accepted} {ordinary}")
+        });
+        let user = serde_json::json!({
+            "type":"message", "message":{"role":"user", "content":"other safe message"}
+        });
+        let path = write_session_file(&scratch, "pi-hook.jsonl", &[line.to_string(), user.to_string()]);
+        let (size, mtime) = super::super::stat_signature(&path).unwrap();
+        db.0.lock().execute(
+            "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, message_count)
+             VALUES('pi', 'hook', '/ws', ?1, ?2, ?3, 2)",
+            rusqlite::params![path.to_string_lossy(), size, mtime],
+        ).unwrap();
+        // Simulate the earlier parser indexing the whole summary before a
+        // validator accepted the first frame. Old text must also be removed.
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        assert_eq!(search(&db, "hiddenphrase", None, None).unwrap().hits.len(), 1);
+        db.record_accepted_internal_frame_hash(
+            "pi", "hook", &super::super::internal_frame_hash(accepted), "/ws",
+        ).unwrap();
+        let check_stale = || {
+            for term in ["hiddenphrase", "保密"] {
+                assert!(search(&db, term, None, None).unwrap().hits.is_empty());
+            }
+            assert_eq!(search(&db, "safe", None, None).unwrap().hits.len(), 1);
+        };
+        check_stale();
+        // Failure keeps last-known-good text in the database. Until a new
+        // successful index, neither matching nor snippets may expose it.
+        let offline = path.with_extension("offline");
+        std::fs::rename(&path, &offline).unwrap();
+        assert_eq!(index_pending(&db).unwrap(), 0);
+        assert_eq!(pending_count(&db).unwrap(), 0);
+        check_stale();
+        std::fs::rename(offline, &path).unwrap();
+        db.0.lock().execute("UPDATE sessions SET file_mtime_ms=file_mtime_ms+1", []).unwrap();
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        assert!(search(&db, "hiddenphrase", None, None).unwrap().hits.is_empty());
+        for term in ["ordinary", "visiblephrase"] {
+            let page = search(&db, term, None, None).unwrap();
+            assert_eq!(page.hits.len(), 1);
+            assert_eq!(page.hits[0].role, "__compact_summary__");
+        }
+    }
+
+    /// #1631 review: a frame registered as hidden must not come back through the
+    /// compaction summary that only exists to draw the grey line. Codex writes the
+    /// same body into the summary turn and into `compacted.payload.message`, and
+    /// both have to lose it on the way to the index.
+    #[test]
+    fn codex_compacted_summary_drops_only_accepted_internal_frames() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let accepted = r#"<CCGUI_INTERNAL_a>{"note":"hiddenphrase保密"}</CCGUI_INTERNAL_a>"#;
+        let ordinary = r#"<CCGUI_INTERNAL_b>{"note":"visiblephrase"}</CCGUI_INTERNAL_b>"#;
+        let body = format!("summary {accepted} {ordinary}");
+        let lines = vec![
+            serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"b"}}).to_string(),
+            serde_json::json!({"type":"response_item","payload":{
+                "type":"message","id":"m2","role":"assistant",
+                "content":[{"type":"output_text","text":body}],
+                "internal_chat_message_metadata_passthrough":{"turn_id":"b"}}}).to_string(),
+            serde_json::json!({"type":"token_usage_record","payload":{"turn_id":"b","response_id":"r2"}}).to_string(),
+            serde_json::json!({"type":"event_msg","payload":{"type":"token_count",
+                "info":{"last_token_usage":{"total_tokens":4200}}}}).to_string(),
+            serde_json::json!({"type":"compacted","payload":{
+                "compaction_response_id":"r2",
+                "message":format!("CLI prefix\n{body}"),
+                "latest_token_usage_record":{"turn_id":"b","response_id":"r2"}}}).to_string(),
+            serde_json::json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"b"}}).to_string(),
+        ];
+        let path = write_session_file(&scratch, "codex-compacted.jsonl", &lines);
+        let (size, mtime) = super::super::stat_signature(&path).unwrap();
+        db.0.lock().execute(
+            "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, message_count)
+             VALUES('codex', 'compacted', '/ws', ?1, ?2, ?3, 1)",
+            rusqlite::params![path.to_string_lossy(), size, mtime],
+        ).unwrap();
+        // Nothing recorded yet: the summary is ordinary text and is searchable.
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        assert_eq!(search(&db, "hiddenphrase", None, None).unwrap().hits.len(), 1);
+        db.record_accepted_internal_frame_hash(
+            "codex",
+            "compacted",
+            &super::super::internal_frame_hash(accepted),
+            "/ws",
+        ).unwrap();
+        // Registration alone invalidates the index. Even before it is rebuilt,
+        // the old content must not be searchable through either search path.
+        for term in ["hiddenphrase", "保密"] {
+            assert!(search(&db, term, None, None).unwrap().hits.is_empty(), "{term}");
+        }
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        for term in ["hiddenphrase", "保密"] {
+            assert!(search(&db, term, None, None).unwrap().hits.is_empty(), "{term}");
+        }
+        // The unregistered frame and the summary that carries it stay
+        // searchable, so the filter drops the recorded frame only.
+        for term in ["summary", "visiblephrase"] {
+            let page = search(&db, term, None, None).unwrap();
+            assert_eq!(page.hits.len(), 1, "{term}");
+            assert_eq!(page.hits[0].role, "__compact_summary__", "{term}");
+        }
     }
 
     #[test]
@@ -879,6 +1291,200 @@ mod tests {
                 .query_row("SELECT COUNT(*) FROM session_messages", [], |r| r.get(0))
                 .unwrap();
         assert_eq!(count, 2);
+    }
+
+    /// The index only needs text. Parsing for it must not copy a session's
+    /// inline images into the app-home image store: that ran for every
+    /// session after every scan, including ones the user never opened.
+    #[test]
+    fn indexing_does_not_copy_session_images_into_the_store() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let seed = uuid::Uuid::new_v4();
+        let image = image::RgbImage::from_fn(64, 64, |x, y| {
+            image::Rgb([seed.as_bytes()[(x % 16) as usize], y as u8, 9])
+        });
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let stored = std::env::temp_dir()
+            .join("ccgui-next-session-images-test")
+            .join(format!("{:x}.png", sha2::Sha256::digest(&png)));
+        let line = serde_json::json!({
+            "type": "user",
+            "timestamp": "2026-11-30T10:00:00.000Z",
+            "message": {"role": "user", "content": [
+                {"type": "text", "text": "索引里的图片会话"},
+                {"type": "image", "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": base64::engine::general_purpose::STANDARD.encode(&png)
+                }}
+            ]}
+        })
+        .to_string();
+        let path = write_session_file(&scratch, "img.jsonl", &[line]);
+        register_file_session(&db, "img", &path);
+
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        assert_eq!(search(&db, "索引里的图片", None, None).unwrap().hits.len(), 1);
+        assert!(!stored.exists(), "indexing wrote {}", stored.display());
+    }
+
+    #[test]
+    fn reindexing_unchanged_messages_keeps_their_rows_and_ids() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let path = write_session_file(
+            &scratch,
+            "stable.jsonl",
+            &[claude_user_line("保持不变的内容"), claude_assistant_line("回复不变")],
+        );
+        register_file_session(&db, "stable", &path);
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        let ids_before: Vec<i64> = {
+            let conn = db.0.lock();
+            let mut stmt = conn
+                .prepare("SELECT id FROM session_messages ORDER BY seq")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<Vec<_>, _>>().unwrap()
+        };
+
+        // Force a pass over the same content: a replace-then-insert would
+        // allocate new ids (and retokenize every message in the FTS index).
+        db.0.lock()
+            .execute("DELETE FROM fts_state", [])
+            .unwrap();
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        let ids_after: Vec<i64> = {
+            let conn = db.0.lock();
+            let mut stmt = conn
+                .prepare("SELECT id FROM session_messages ORDER BY seq")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        assert_eq!(ids_after, ids_before, "unchanged rows must not be rewritten");
+    }
+
+    #[test]
+    fn incremental_reindex_updates_changed_text_and_drops_removed_seqs() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let path = write_session_file(
+            &scratch,
+            "edit.jsonl",
+            &[
+                claude_user_line("第一段保持"),
+                claude_assistant_line("旧内容要消失"),
+                claude_user_line("最后一段保持"),
+            ],
+        );
+        register_file_session(&db, "edit", &path);
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        assert_eq!(search(&db, "旧内容", None, None).unwrap().hits.len(), 1);
+
+        // Edit the middle message in place (same seq) and remove nothing yet.
+        std::fs::write(
+            &path,
+            [
+                claude_user_line("第一段保持"),
+                claude_assistant_line("新内容可以搜到"),
+                claude_user_line("最后一段保持"),
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        register_file_session(&db, "edit", &path);
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        assert!(search(&db, "旧内容", None, None).unwrap().hits.is_empty());
+        assert_eq!(search(&db, "新内容", None, None).unwrap().hits.len(), 1);
+        assert_eq!(search(&db, "第一段保持", None, None).unwrap().hits.len(), 1);
+        assert_eq!(search(&db, "最后一段保持", None, None).unwrap().hits.len(), 1);
+
+        // Drop the middle message: its index row must not survive a pass.
+        std::fs::write(
+            &path,
+            [claude_user_line("第一段保持"), claude_user_line("最后一段保持")].join("\n") + "\n",
+        )
+        .unwrap();
+        register_file_session(&db, "edit", &path);
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        assert!(search(&db, "新内容", None, None).unwrap().hits.is_empty());
+        assert_eq!(search(&db, "第一段保持", None, None).unwrap().hits.len(), 1);
+        assert_eq!(search(&db, "最后一段保持", None, None).unwrap().hits.len(), 1);
+        let count: i64 = db
+            .read()
+            .query_row("SELECT COUNT(*) FROM session_messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2, "only the two remaining user rows");
+    }
+
+    #[test]
+    fn a_frame_recorded_mid_parse_never_gets_indexed_as_visible() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let frame =
+            "<CCGUI_INTERNAL_race-1>{\"note\":\"racehidden\"}</CCGUI_INTERNAL_race-1>".to_string();
+        let path = write_session_file(
+            &scratch,
+            "race.jsonl",
+            &[
+                claude_user_line("可见的提问"),
+                claude_assistant_line(&format!("可见的回复 {frame}")),
+            ],
+        );
+        register_file_session(&db, "race", &path);
+
+        // index_one's first step: the identity set this parse is derived from.
+        let (accepted_frames, accepted_signature) =
+            db.accepted_internal_frames("claude", "race").unwrap();
+        assert!(accepted_frames.is_empty());
+        let parsed = parse_session_file("claude", &path, &accepted_frames).unwrap();
+        // The frame is visible in this parse — exactly the content that must
+        // not be published if an identity is recorded before the write.
+        assert!(parsed
+            .messages
+            .iter()
+            .any(|message| message.text.contains("racehidden")));
+        let (file_size, file_mtime_ms) = super::super::stat_signature(&path).unwrap();
+        let row = PendingSession {
+            engine: "claude".into(),
+            session_id: "race".into(),
+            file_path: path.to_string_lossy().into_owned(),
+            file_size,
+            file_mtime_ms,
+            message_count: 2,
+        };
+
+        // The capture validator records the frame while that parse is running:
+        // insert identity + drop the fts stamp (the record path's own sequence).
+        let hash = crate::history::recordable_internal_frame_hash(&frame).unwrap();
+        assert!(db
+            .record_accepted_internal_frame_hash("claude", "race", &hash, "/ws")
+            .unwrap());
+
+        // The stale parse is refused: nothing is published, nothing is stamped.
+        assert!(!write_index(&db, &row, &parsed, &accepted_signature).unwrap());
+        assert!(search(&db, "racehidden", None, None)
+            .unwrap()
+            .hits
+            .is_empty());
+        assert_eq!(pending_count(&db).unwrap(), 1, "the session stays pending");
+
+        // The fresh pass reads the enlarged identity set and hides the frame.
+        assert_eq!(index_pending(&db).unwrap(), 1);
+        assert_eq!(pending_count(&db).unwrap(), 0);
+        assert!(search(&db, "racehidden", None, None)
+            .unwrap()
+            .hits
+            .is_empty());
+        assert_eq!(search(&db, "可见的回复", None, None).unwrap().hits.len(), 1);
     }
 
     #[test]

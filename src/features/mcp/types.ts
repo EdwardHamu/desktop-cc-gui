@@ -15,6 +15,7 @@ export type McpEngineId =
   | "qoder"
   | "qoder-cn"
   | "dsh"
+  | "codebuddy"
   | "pi";
 
 /** Backend source ids; the UI only renders them (`mcp.source.<id>`). */
@@ -41,6 +42,9 @@ export type McpConfigSource =
   | "qoder_cn_user"
   | "qoder_cn_local"
   | "qoder_cn_project"
+  | "codebuddy_user"
+  | "codebuddy_local"
+  | "codebuddy_project"
   | "dsh_profile";
 
 /** native（原生支持）/ plugin（由插件提供）/ none（不内置 MCP）。 */
@@ -51,6 +55,17 @@ export interface McpSourceInfo {
   source: McpConfigSource;
   path: string;
   exists: boolean;
+  /** Can this source accept new servers through the app (create)? */
+  creatable?: boolean;
+  crudForm?: McpCrudForm;
+  /** Localizable reason for unavailable configuration operations. */
+  crudReasonCode?: string | null;
+}
+
+export interface McpCrudForm {
+  transports: McpServerInput["transport"][];
+  enabledOnCreate: boolean;
+  workingDirectory: boolean;
 }
 
 export interface McpConfigEntry {
@@ -60,6 +75,11 @@ export interface McpConfigEntry {
   name: string;
   source: McpConfigSource;
   scope: "user" | "project";
+  /** The config file lives inside the workspace directory, so a cloned repo
+   *  can ship it: never auto-probed, and a manual probe asks first
+   *  (probe-confirm.ts). `claude_local` is project-scoped but sits in the
+   *  user's own ~/.claude.json, so it is false there. */
+  workspaceFile: boolean;
   path: string;
   format: "json" | "toml" | "yaml";
   enabled: boolean;
@@ -77,7 +97,41 @@ export interface McpConfigEntry {
   readonlyReasonCode?: string | null;
   /** Content hash at read time; a mismatch on write means an external edit. */
   version: string;
+  /** 启动方式：随会话启动（默认）/ 首次调用时才启动（`--mcp-lazy` 代理）。
+   *  只存 ccgui 自己的设置，不写 CLI 配置。 */
+  launchMode?: McpLaunchMode;
+  /** 不能按需启动的原因码（`mcp.launch.unsupported.<code>`）；null = 可选。 */
+  launchModeUnsupported?: string | null;
+  /** 能否通过本应用编辑（update）。 */
+  updatable?: boolean;
+  /** 能否通过本应用删除（delete）。 */
+  deletable?: boolean;
+  /** 不能编辑/删除的原因码（`mcp.crudReason.<code>`）。 */
+  crudReasonCode?: string | null;
+  /** 这一条服务定义本身的版本；增删改用它比对，文件别处的改动不算冲突。 */
+  entryVersion?: string;
 }
+
+/** 编辑表单的输入：与后端 `McpServerInput` 同形（camelCase）。 */
+export interface McpServerKeyValue {
+  key: string;
+  value: string;
+}
+
+export interface McpServerInput {
+  name: string;
+  transport: "stdio" | "http" | "sse";
+  command: string;
+  args: string[];
+  cwd: string;
+  env: McpServerKeyValue[];
+  url: string;
+  headers: McpServerKeyValue[];
+  /** 仅 create 生效；update 忽略（启停走 setEnabled）。 */
+  enabled: boolean;
+}
+
+export type McpLaunchMode = "eager" | "onDemand";
 
 export interface McpSourceError {
   source: string;
@@ -131,21 +185,42 @@ export interface McpInventory {
 }
 
 export type McpErrorCode =
+  | "consent_required"
   | "readonly"
   | "conflict"
   | "not_found"
   | "format"
   | "permission"
   | "invalid_input"
+  | "unsupported"
   | "internal";
 
 /** 「本应用检测」的连接结果：与 CLI 会话上报的运行时状态分开表达。 */
 export type McpProbeStatus = "connected" | "needs_auth" | "failed" | "unsupported";
 
+/** What a probe would run (`mcp_probe_plan`), shown before probing a
+ *  workspace server. Env / header values are never included, only keys; the
+ *  URL is redacted and `${ENV}` is left unexpanded. */
+export interface McpProbePlan {
+  kind: "stdio" | "http" | "unknown";
+  command: string | null;
+  args: string[];
+  cwd: string | null;
+  envKeys: string[];
+  url: string | null;
+  headerKeys: string[];
+  /** Hash of the full target; the backend runs a workspace server only
+   *  when the probe carries the fingerprint of the plan the user saw. */
+  fingerprint: string;
+}
+
 export interface McpProbeResult {
   status: McpProbeStatus;
   message: string | null;
+  /** 工具名（最多 40 个，详情列表用）。 */
   tools: string[];
+  /** `tools/list` 声明的工具总数：数量展示用它，不受列表截断影响。 */
+  toolCount: number;
   serverName: string | null;
   protocolVersion: string | null;
   elapsedMs: number;

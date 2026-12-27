@@ -10,14 +10,17 @@ import {
   type PrPreview,
   type Workspace,
   type WorktreeCreateArgs,
+  type WorktreeInfo,
 } from "@/lib/ipc";
 import { useGitStore } from "@/features/git/store";
 import { useWorktreeStore } from "./store";
+import { useWorktreeList } from "./use-worktree-list";
 import {
   defaultBaseRef,
   defaultWorktreePath,
   isPlausibleBranchName,
   parsePrInput,
+  randomBranchSuffix,
   suggestPrBranch,
 } from "./pr-input";
 import {
@@ -51,6 +54,15 @@ function usePrPreview({
   const [resolveError, setResolveError] = useState<"notGitHub" | "invalidPrInput" | null>(null);
   const resolveSeq = useRef(0);
   const lastResolveKey = useRef("");
+  // 建议分支带三位随机后缀（本地同名分支残留会让创建反复失败）。后缀按 PR
+  // 号换一次：同一 PR 内保持稳定，否则 resolve key 每次渲染都变、解析打转。
+  // 随机值不可派生，所以在渲染期重置（React 文档的 sanctioned 模式）：本次
+  // 渲染会被立即丢弃并用新后缀重跑，不会带着旧值提交。
+  const [suffix, setSuffix] = useState(() => ({ pr: prNumber, value: randomBranchSuffix() }));
+  if (suffix.pr !== prNumber) {
+    setSuffix({ pr: prNumber, value: randomBranchSuffix() });
+  }
+  const branchSuffix = suffix.value;
   useEffect(() => {
     if (tab !== "pr") return;
     if (!prNumber) {
@@ -65,7 +77,7 @@ function usePrPreview({
     setResolveError(null);
     const timer = setTimeout(() => {
       // preview?.title 参与派生分支名，必须跟踪；title 晚到时再跑一轮。
-      const suggested = suggestPrBranch(prNumber, preview?.title);
+      const suggested = suggestPrBranch(prNumber, preview?.title, branchSuffix);
       const dir = locationTouched
         ? location.trim()
         : defaultWorktreePath(parentPath, suggested);
@@ -91,9 +103,11 @@ function usePrPreview({
     }, 400);
     return () => clearTimeout(timer);
     // 依赖 preview?.title：标题晚到时重跑并复查冲突；key guard 防死循环。
-  }, [prInput, prNumber, preview?.title, location, locationTouched, parentPath, tab]);
+  }, [prInput, prNumber, preview?.title, location, locationTouched, parentPath, tab, branchSuffix]);
 
-  const suggestedBranch = prNumber ? suggestPrBranch(prNumber, preview?.title) : "";
+  const suggestedBranch = prNumber
+    ? suggestPrBranch(prNumber, preview?.title, branchSuffix)
+    : "";
   return { preview, resolving, resolveError, suggestedBranch };
 }
 
@@ -109,7 +123,7 @@ interface CreateSubmitState {
   newBranchClash: boolean;
   base: string | null;
   existing: string | null;
-  occupied: Set<string>;
+  occupied: Map<string, WorktreeInfo>;
 }
 
 /** Whether the current tab's pick is complete enough to submit. */
@@ -178,7 +192,14 @@ function useWorktreeCreateForm(parent: Workspace, onClose: () => void) {
   const currentBranch = useGitStore((s) => s.statusByWorkspace[parent.path]?.branch);
 
   const [tab, setTab] = useState<SourceTab>("new");
-  const [occupied, setOccupied] = useState<Set<string>>(new Set());
+  const checkouts = useWorktreeList(parent.id, parent.path);
+  const occupied = useMemo(() => {
+    const byBranch = new Map<string, WorktreeInfo>();
+    for (const entry of checkouts?.entries ?? []) {
+      if (entry.branch && !byBranch.has(entry.branch)) byBranch.set(entry.branch, entry);
+    }
+    return byBranch;
+  }, [checkouts]);
 
   // PR tab
   const [prInput, setPrInput] = useState("");
@@ -207,20 +228,12 @@ function useWorktreeCreateForm(parent: Workspace, onClose: () => void) {
     parentPath: parent.path,
   });
 
-  // Branch list + occupancy (existing-branch flow blocks checked-out names).
+  // Branch list and the default base for new branches.
   useEffect(() => {
     const git = useGitStore.getState();
     void git.loadBranches(parent.path);
     // 默认 base 取自当前分支，status 也要拉（30s TTL / 在途去重在 git store）。
     void git.refresh(parent.path).catch(() => undefined);
-    void ipc
-      .gitWorktreeList(parent.path)
-      .then((list) => {
-        setOccupied(
-          new Set(list.map((w) => w.branch).filter((b): b is string => b != null)),
-        );
-      })
-      .catch(() => undefined);
   }, [parent.path]);
 
   // Default base: 当前分支（main/master 除外，规则与理由见 defaultBaseRef）。
@@ -252,7 +265,7 @@ function useWorktreeCreateForm(parent: Workspace, onClose: () => void) {
     tab === "new" && branchName.trim() !== "" && !isPlausibleBranchName(branchName.trim());
   const newBranchClash = tab === "new" && localBranchNames.has(branchName.trim());
 
-  const canSubmit = canSubmitCreate({
+  const canSubmit = (tab !== "existing" || (!!checkouts && !checkouts.error)) && canSubmitCreate({
     submitting,
     effectiveBranch,
     location,
@@ -313,6 +326,7 @@ function useWorktreeCreateForm(parent: Workspace, onClose: () => void) {
     setPickedBase,
     branches: branches ?? [],
     occupied,
+    checkouts,
     existing,
     setExisting,
     location,
@@ -393,14 +407,20 @@ export function WorktreeCreateDialog({
           />
         )}
 
-        {form.tab === "existing" && (
+        {form.tab === "existing" && (!form.checkouts ? (
+          <span role="status" className="text-body-medium text-text-tertiary">{t("common.loading")}</span>
+        ) : form.checkouts.error ? (
+          <div role="alert" className="break-words text-body-medium text-text-error-primary">
+            {t("worktree.checkoutsUnavailable", { message: form.checkouts.error })}
+          </div>
+        ) : (
           <ExistingBranchFields
             existing={form.existing}
             branches={form.branches}
             occupied={form.occupied}
             onExistingSelect={form.setExisting}
           />
-        )}
+        ))}
 
         <Input
           size="small"

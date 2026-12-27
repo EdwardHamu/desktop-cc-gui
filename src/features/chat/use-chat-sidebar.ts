@@ -1,21 +1,37 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
 import { useBrowserStore } from "@/features/browser/store";
+import { useFilesStore } from "@/features/files/store";
 import { useMissionStore } from "@/features/mission/store";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/ai-chat-sidebar";
 import { ARCHIVED_SECTION_ID } from "@/components/application/ai-chat/use-sidebar-state";
-import { worktreeMetaOf, type SessionMeta, type Workspace } from "@/lib/ipc";
-import { isWeb, pickDirectory } from "@/lib/platform";
+import { copyText } from "@/lib/clipboard";
+import { errorText } from "@/lib/errors";
+import { isCompressedCodexSession } from "@/lib/session-file";
+import { ipc, worktreeMetaOf, type SessionMeta, type Workspace } from "@/lib/ipc";
+import { isWeb, pickDirectories } from "@/lib/platform";
 import { recentPointerAnchor } from "@/lib/pointer-anchor";
+import { sessionTitle } from "@/lib/session-title";
 import { parseDraftSessionKey, sessionKey, useChatStore, sortedWorkspaceGroups } from "./store";
-import { dismissCenterSurfaces } from "./center-surfaces";
+import { claudeResumeCommand } from "./claude-resume-command";
+import { captureCenterSelection, dismissCenterSurfaces } from "./center-surfaces";
 import { focusComposerWhenVisible } from "./focus-composer";
+import { sessionFromThreadId } from "./split/store";
 import { relativeTime } from "./time";
 import { useWorkspaceUIHooks, workspaceLabelSuffix } from "./workspace-ui-bridge";
 import type { ChatPageDialog } from "./ChatPageDialogs";
+
+/** Absolute path of the file holding a session's history. Remote rows give
+ *  the path inside their environment; OpenCode db rows carry a virtual
+ *  `<db>\u001f<sessionId>` address (Rust `opencode_db_session_path`) whose
+ *  real file is the shared database. */
+export function sessionFileLocation(session: SessionMeta): string {
+  if (session.remote) return session.remotePath ?? "";
+  return session.filePath.split("\u001f")[0] ?? "";
+}
 
 /** Sidebar data and actions: the workspace/thread repo list plus thread
  * selection, pin/rename/delete dispatch, workspace add/remove/reorder, and
@@ -50,13 +66,15 @@ export function useChatSidebar({
     })),
   );
   // Store actions are stable references — one shallow subscription for all.
-  const { selectSession, startNewChat, addWorkspace, reorderWorkspaces, pinSession, archiveSession, setWorkspaceArchived, assignWorkspaceGroup, createWorkspaceGroup, focusTab, closeTab } =
+  const { selectSession, reloadSession, startNewChat, addWorkspaces, reorderWorkspaces, setWorkspacePinned, pinSession, archiveSession, setWorkspaceArchived, assignWorkspaceGroup, createWorkspaceGroup, focusTab, closeTab } =
     useChatStore(
       useShallow((s) => ({
         selectSession: s.selectSession,
+        reloadSession: s.reloadSession,
         startNewChat: s.startNewChat,
-        addWorkspace: s.addWorkspace,
+        addWorkspaces: s.addWorkspaces,
         reorderWorkspaces: s.reorderWorkspaces,
+        setWorkspacePinned: s.setWorkspacePinned,
         pinSession: s.pinSession,
         archiveSession: s.archiveSession,
         setWorkspaceArchived: s.setWorkspaceArchived,
@@ -91,11 +109,59 @@ export function useChatSidebar({
         parents.push(w);
       }
     }
-    return { parentWorkspaces: parents, childrenByParent: children };
+    return {
+      parentWorkspaces: [...parents.filter((w) => w.pinned), ...parents.filter((w) => !w.pinned)],
+      childrenByParent: children,
+    };
   }, [visibleWorkspaces]);
 
+  // Sidebar repos only render pending (sessionId === null) tabs from openTabs.
+  // Key them by a primitive string so opening, reordering, or switching real
+  // session tabs never invalidates the sidebar's repo/session tree memo.
+  const draftTabsKey = useMemo(
+    () =>
+      openTabs
+        .filter((tab) => tab.sessionId === null)
+        .map((tab) => `${tab.engine}\0${tab.workspacePath}`)
+        .join("\n"),
+    [openTabs],
+  );
+  const draftTabs = useMemo(
+    () =>
+      draftTabsKey
+        ? draftTabsKey.split("\n").map((entry) => {
+            const sep = entry.indexOf("\0");
+            return { engine: entry.slice(0, sep), workspacePath: entry.slice(sep + 1) };
+          })
+        : [],
+    [draftTabsKey],
+  );
+  // A scan can see just the transcript header before the first turn lands.
+  // Remote sources don't report counts. Keep named forks and pinned entries.
+  const emptyKeys = useMemo(() => new Set(
+    sessions
+      .filter((s) => !s.remote && s.messageCount === 0 && !s.pinned && !sessionTitle(s, "") && !s.preview?.trim())
+      .map((s) => sessionKey(s.engine, s.sessionId, s.workspacePath)),
+  ), [sessions]);
+  // Check only cached conversations on stream updates. Changes to the message
+  // text must not invalidate the whole sidebar.
+  const populatedKeys = useChatStore(useShallow((state) =>
+    emptyKeys.size === 0 ? [] : Object.keys(state.bySession).filter(
+      (key) => emptyKeys.has(key) && state.bySession[key].messages.length > 0,
+    ),
+  ));
   const repos: AiChatRepo[] = useMemo(() => {
-    const sorted = [...sessions].sort((a, b) => {
+    const groups = sortedWorkspaceGroups(workspaceGroups);
+    const groupIds = new Set(groups.map((group) => group.id));
+    const firstWorkspace = parentWorkspaces.find((w) => !w.groupId || !groupIds.has(w.groupId))
+      ?? groups.map((group) => parentWorkspaces.find((w) => w.groupId === group.id)).find(Boolean)
+      ?? parentWorkspaces[0];
+    const untitled = t("chat.untitledSession");
+    const hidden = new Set(emptyKeys);
+    for (const key of populatedKeys) hidden.delete(key);
+    const sorted = sessions.filter((s, i) =>
+      threadStreaming[i] || threadRetrying[i] || !hidden.has(sessionKey(s.engine, s.sessionId, s.workspacePath)),
+    ).sort((a, b) => {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
       return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
     });
@@ -114,6 +180,7 @@ export function useChatSidebar({
       const children = childrenByParent.get(w.id);
       return {
         id: w.id,
+        pinned: w.pinned,
         path: w.path,
         // Worktree 子行的主名是分支名（mockup 场景 1），目录名进 tooltip。
         label: alias || (meta?.branch ?? w.name),
@@ -121,11 +188,15 @@ export function useChatSidebar({
         labelSuffix: suffix ?? undefined,
         defaultOpen,
         threadLimit,
-        worktree: meta ? { branch: meta.branch, prNumber: meta.prNumber ?? undefined } : undefined,
+        worktree: meta ? {
+          branch: meta.branch,
+          prNumber: meta.prNumber ?? undefined,
+          prTitle: typeof meta.prTitle === "string" ? meta.prTitle.trim() : undefined,
+        } : undefined,
         worktrees: children?.map((c) => buildRepo(c, false)),
         threads: [
-          ...openTabs.flatMap((tab) => {
-            if (tab.sessionId !== null || tab.workspacePath !== w.path) return [];
+          ...draftTabs.flatMap((tab) => {
+            if (tab.workspacePath !== w.path) return [];
             return [
               {
                 id: sessionKey(tab.engine, null, tab.workspacePath),
@@ -141,7 +212,7 @@ export function useChatSidebar({
             return [
               {
                 id: `${s.engine}/${s.sessionId}`,
-                label: s.customTitle || s.title || s.sessionId.slice(0, 8),
+                label: sessionTitle(s, untitled),
                 engine: s.engine,
                 time: relativeTime(s.updatedAt),
                 pinned: s.pinned,
@@ -154,8 +225,8 @@ export function useChatSidebar({
         ],
       };
     };
-    return parentWorkspaces.map((w, index) => buildRepo(w, index === 0));
-  }, [parentWorkspaces, childrenByParent, workspaceAliases, sessions, openTabs, threadLimit, threadStreaming, threadRetrying, unseen, i18n.language, uiHooks, t]);
+    return parentWorkspaces.map((w) => buildRepo(w, w.id === firstWorkspace?.id));
+  }, [parentWorkspaces, childrenByParent, workspaceGroups, workspaceAliases, sessions, emptyKeys, populatedKeys, draftTabs, threadLimit, threadStreaming, threadRetrying, unseen, i18n.language, uiHooks, t]);
   // 工作区二级分类: bucket repos by their workspace's group assignment.
   // Ungrouped repos come first (no header), then groups in settings order.
   // Empty groups stay in the tree — the sidebar renders them like populated
@@ -179,9 +250,10 @@ export function useChatSidebar({
       }
     });
     const result: AiChatRepoSection[] = [];
-    if (ungrouped.length > 0) result.push({ id: null, name: "", repos: ungrouped });
+    const pinnedFirst = (items: AiChatRepo[]) => [...items.filter((r) => r.pinned), ...items.filter((r) => !r.pinned)];
+    if (ungrouped.length > 0) result.push({ id: null, name: "", repos: pinnedFirst(ungrouped) });
     groups.forEach((group) => {
-      result.push({ id: group.id, name: group.name, repos: byGroup.get(group.id) ?? [] });
+      result.push({ id: group.id, name: group.name, repos: pinnedFirst(byGroup.get(group.id) ?? []) });
     });
     return result.some((s) => s.id !== null) ? result : undefined;
   }, [repos, parentWorkspaces, workspaceGroups]);
@@ -204,32 +276,43 @@ export function useChatSidebar({
     return result;
   }, [workspaces, archivedIds, workspaceAliases]);
 
-  const handleAddWorkspace = useCallback(() => {
+  /** 「添加工作区」：选目录并登记（对话框支持一次多选多个文件夹，逐个登记，
+   *  单个失败不影响其余）。返回首个登记成功的路径（取消 / web 模式 / 全部失败
+   *  返回 null），调用方据此接下一步——「新建会话」在没有工作区时要接着把会话
+   *  开出来，否则用户点的是新会话，拿到的只有一次选目录。登记失败时 store 已经
+   *  把错误放进错误条，这里只负责不继续往下走。 */
+  const handleAddWorkspace = useCallback(async (): Promise<string | null> => {
     // 移动端/网页访问模式没有目录选择器，侧栏也不渲染添加入口。
-    if (isWeb) return;
-    void pickDirectory(t("chat.addWorkspace"))
-      .then((path) => {
-        if (path) void addWorkspace(path);
-      })
-      .catch(() => {});
-  }, [t, addWorkspace]);
+    if (isWeb) return null;
+    try {
+      const paths = await pickDirectories(t("chat.addWorkspace"));
+      if (paths.length === 0) return null;
+      const added = await addWorkspaces(paths);
+      return added[0] ?? null;
+    } catch {
+      return null;
+    }
+  }, [t, addWorkspaces]);
 
+  // A later selection or refresh supersedes a pending sidebar jump. The
+  // requested history can still refresh in the background.
+  const navigation = useRef(0);
+  useEffect(() => () => { navigation.current++; }, []);
   const handleThreadSelect = useCallback(
     (id: string) => {
+      navigation.current++;
       // Selecting a conversation brings the chat surface back; other center
       // surfaces step aside (their tabs stay in the strip).
       dismissCenterSurfaces();
-      const session = sessionById.get(id);
-      if (session) {
+      const session = sessionById.get(id) ?? sessionFromThreadId(id) ??
+        useChatStore.getState().pendingPlanReviewsByKey[id]?.[0];
+      if (!session) return;
+      if (session.sessionId === null) {
+        focusTab(session.engine, null, session.workspacePath);
+      } else {
         void selectSession(session.engine, session.sessionId, session.workspacePath);
-        collapseSidebarOnMobile();
-        return;
       }
-      const draft = parseDraftSessionKey(id);
-      if (draft) {
-        focusTab(draft.engine, null, draft.workspacePath);
-        collapseSidebarOnMobile();
-      }
+      collapseSidebarOnMobile();
     },
     [sessionById, selectSession, focusTab, collapseSidebarOnMobile],
   );
@@ -242,6 +325,51 @@ export function useChatSidebar({
           void pinSession(session.engine, session.sessionId, !session.pinned);
         } else if (action === "rename") {
           setDialog({ kind: "rename", session });
+        } else if (action === "copyClaudeResume") {
+          const command = claudeResumeCommand(session.engine, session.sessionId);
+          if (command) {
+            void copyText(command).then((copied) => {
+              if (!copied) useChatStore.setState({ actionError: t("chat.copyClaudeResumeFailed") });
+            });
+          }
+        } else if (action === "copyPath") {
+          void copyText(sessionFileLocation(session));
+        } else if (action === "reveal") {
+          if (session.remote) {
+            useChatStore.setState({ actionError: t("chat.sessionRevealRemote") });
+            return;
+          }
+          ipc.revealInFileManager(sessionFileLocation(session)).catch((error: unknown) => {
+            useChatStore.setState({ actionError: t("chat.sessionRevealFailed", { error: errorText(error) }) });
+          });
+        } else if (action === "edit") {
+          if (session.engine === "agy") return;
+          if (isCompressedCodexSession(session)) {
+            useChatStore.setState({ actionError: t("chat.sessionEditCompressed") });
+            return;
+          }
+          const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
+          const state = useChatStore.getState();
+          if (state.streamingByKey[key] || state.bySession[key]?.streaming) {
+            useChatStore.setState({ actionError: t("chat.sessionEditRunning") });
+            return;
+          }
+          void useFilesStore.getState().openSessionFile(session);
+        } else if (action === "refresh") {
+          // reloadSession refuses a session the host still runs, and settles
+          // one whose run is already gone before it re-reads the history.
+          // Leave the current view (and B's unread marker) alone until the
+          // refresh is accepted: a refused or failed check must not switch.
+          const request = ++navigation.current;
+          const selected = useChatStore.getState().active;
+          const sameSurface = captureCenterSelection();
+          void reloadSession(session, {
+            onAccepted: () => {
+              if (request !== navigation.current || useChatStore.getState().active !== selected || !sameSurface()) return;
+              dismissCenterSurfaces();
+              void selectSession(session.engine, session.sessionId, session.workspacePath);
+            },
+          });
         } else if (action === "archive") {
           void archiveSession(session);
         } else if (action === "delete") {
@@ -254,7 +382,7 @@ export function useChatSidebar({
         closeTab(draft.engine, null, draft.workspacePath);
       }
     },
-    [sessionById, pinSession, archiveSession, setDialog, closeTab],
+    [sessionById, pinSession, archiveSession, reloadSession, selectSession, setDialog, closeTab, t],
   );
   // 右键菜单「复制 ID」:写入原生会话 uuid(CLI --resume 可用的那个),与
   // 文件树「复制路径」一致——静默写剪贴板,失败不打扰。
@@ -262,7 +390,7 @@ export function useChatSidebar({
     (id: string) => {
       const session = sessionById.get(id);
       if (!session) return;
-      void navigator.clipboard.writeText(session.sessionId).catch(() => {});
+      void copyText(session.sessionId);
     },
     [sessionById],
   );
@@ -293,6 +421,12 @@ export function useChatSidebar({
     },
     [workspaces, setWorkspaceArchived, setDialog],
   );
+  const handleSetWorkspacePinned = useCallback(
+    (workspaceId: string, pinned: boolean) => {
+      void setWorkspacePinned(workspaceId, pinned);
+    },
+    [setWorkspacePinned],
+  );
   // 右键菜单/WORKTREES 分组 ＋：打开创建对话框（目标是该工作区所在仓库——
   // worktree 行上触发时落到它的父工作区）。
   const handleNewWorktree = useCallback(
@@ -313,16 +447,19 @@ export function useChatSidebar({
   // Sidebar 新建会话 nav entry: new chat in the active workspace (fallback:
   // first visible workspace; archived ones never pick up new chats, and no
   // workspace yet → add one first).
-  const handleNewSession = useCallback(() => {
+  const handleNewSession = useCallback(async () => {
     const workspace =
       workspaces.find((w) => w.path === active?.workspacePath && !archivedIds.has(w.id)) ??
       visibleWorkspaces[0];
-    if (!workspace) {
-      handleAddWorkspace();
-      return;
-    }
-    dismissCenterSurfaces();
-    startNewChat(workspace.path);
+    // 还没有任何工作区：先登记目录（「新建会话」的前置步骤），再照常把会话
+    // 开出来。用户点的是「新建会话」，只弹一次目录选择器会让他以为没生效——
+    // 输入框依旧是灰的，还得再点一次同一个按钮。登记失败/取消 → null，不建
+    // 任何标签页。范式与 worktree 创建完成后的做法一致
+    // （worktree/store.ts: refreshWorkspaces().then(startNewChat)）。
+    const targetPath = workspace?.path ?? (await handleAddWorkspace());
+    if (!targetPath) return;
+    // Surfaces clear only once the chat opens; cancelling the engine dialog keeps them.
+    startNewChat(targetPath, undefined, dismissCenterSurfaces);
     // 中心面可能刚从别处（插件中心/浏览器）切回来，那时直接 focus() 会被
     // 浏览器忽略（隐藏元素），交给等可见的助手。
     focusComposerWhenVisible(composerInputRef);
@@ -335,8 +472,7 @@ export function useChatSidebar({
     (workspaceId: string) => {
       const workspace = workspaces.find((w) => w.id === workspaceId);
       if (!workspace) return;
-      dismissCenterSurfaces();
-      startNewChat(workspace.path);
+      startNewChat(workspace.path, undefined, dismissCenterSurfaces);
       focusComposerWhenVisible(composerInputRef);
       collapseSidebarOnMobile();
     },
@@ -374,12 +510,12 @@ export function useChatSidebar({
   const handleDropWorkspaceToSection = useCallback(
     (workspaceId: string, targetSectionId: string | null) => {
       if (targetSectionId === ARCHIVED_SECTION_ID) {
-        void setWorkspaceArchived(workspaceId, true);
+        handleSetWorkspaceArchived(workspaceId, true);
       } else {
         void assignWorkspaceGroup(workspaceId, targetSectionId);
       }
     },
-    [setWorkspaceArchived, assignWorkspaceGroup],
+    [handleSetWorkspaceArchived, assignWorkspaceGroup],
   );
 
   // Sidebar blank-area menu「新建分组」: validate like the settings page
@@ -414,6 +550,7 @@ export function useChatSidebar({
     handleRemoveWorkspace,
     handleWorkspaceAlias,
     handleSetWorkspaceArchived,
+    handleSetWorkspacePinned,
     handleNewSession,
     handleNewSessionInWorkspace,
     handleNewBrowser,

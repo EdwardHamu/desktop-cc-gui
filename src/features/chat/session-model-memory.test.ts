@@ -9,13 +9,12 @@ vi.mock("@/lib/ipc", () => ({
   ipc: {
     sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
     loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
+    listPlanReviews: vi.fn(async () => []),
     rememberSessionModel: vi.fn(async () => {}),
     rememberSessionEffort: vi.fn(async () => {}),
     listSessions: vi.fn(async () => []),
     listArchivedSessions: vi.fn(async () => []),
-    listPlanReviews: vi.fn(async () => []),
     rescanSessions: vi.fn(async () => {}),
-    usageRecord: vi.fn(async () => {}),
   },
 }));
 vi.mock("@/lib/events", () => ({
@@ -101,7 +100,7 @@ describe("a session's provider and model memory", () => {
       sessions: [meta(SENT)],
       active: tab,
       openTabs: [tab],
-      bySession: { [KEY]: { ...EMPTY_SESSION, activeModel: SENT } },
+      bySession: { [KEY]: { ...EMPTY_SESSION, activeModel: SENT, requestedModel: SENT } },
     });
 
     await useChatStore.getState().send("继续", []);
@@ -224,6 +223,24 @@ describe("a session's provider and model memory", () => {
     expect(vi.mocked(ipc.sendMessage)).toHaveBeenCalledWith(
       expect.objectContaining({ effort: "low" }),
     );
+  });
+
+  it("keeps a running Claude model when session refresh returns its saved alias", async () => {
+    const tab = { engine: "claude", sessionId: SID, workspacePath: WS, model: "haiku" };
+    const key = sessionKey(tab.engine, SID, WS);
+    const model = "gpt-6-astra-cc-format[1m]";
+    useChatStore.setState({
+      active: tab,
+      openTabs: [tab],
+      engines: [],
+      bySession: { [key]: { ...EMPTY_SESSION, activeModel: model, streaming: true } },
+    });
+    vi.mocked(ipc.listSessions).mockResolvedValueOnce([{ ...meta("haiku"), engine: "claude" }]);
+
+    await useChatStore.getState().refreshSessions();
+
+    expect(useChatStore.getState().bySession[key]!.activeModel).toBe(model);
+    expect(useChatStore.getState().openTabs[0].model).toBe("haiku");
   });
 
   it("falls back to the engine default when the session never recorded a level", async () => {

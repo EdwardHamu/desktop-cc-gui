@@ -1,10 +1,13 @@
 import { ipc, type WorkspaceGroup } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
+import i18n from "@/lib/i18n";
 import { newId } from "@/lib/id";
 import { pruneMentionIndex } from "@/components/application/ai-chat/mention-files";
 import { pruneSlashCommands } from "@/components/application/ai-chat/slash-commands";
-import { persistTabs, sessionKey, type ActiveSession } from "./persistence";
+import { parseDraftSessionKey, persistTabs, sessionKey, type ActiveSession } from "./persistence";
 import { persistSettings } from "./settings-persist";
+import { dropComposerState } from "./attachments";
+import { withoutPendingPlanReviews } from "./plan-review";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
 
@@ -25,14 +28,16 @@ export function createWorkspaceActions(
 ): Pick<
   ChatStore,
   | "refreshWorkspaces"
-  | "addWorkspace"
+  | "addWorkspaces"
   | "reorderWorkspaces"
+  | "setWorkspacePinned"
   | "removeWorkspace"
   | "createWorkspaceGroup"
   | "renameWorkspaceGroup"
   | "reorderWorkspaceGroups"
   | "deleteWorkspaceGroup"
   | "assignWorkspaceGroup"
+  | "setWorkspaceDefaultEngine"
   | "setWorkspaceAlias"
   | "setWorkspaceArchived"
 > {
@@ -44,14 +49,30 @@ export function createWorkspaceActions(
       if (workspaces) set({ workspaces });
     },
 
-    addWorkspace: async (path, meta) => {
-      try {
-        await ipc.addWorkspace(path, meta);
-        await get().refreshWorkspaces();
-        set({ actionError: null });
-      } catch (error) {
-        set({ actionError: errorText(error) });
+    addWorkspaces: async (paths) => {
+      // 「添加工作区」支持一次多选多个目录：逐个 upsert，成功后只重读一次列表
+      // （N 次 refreshWorkspaces 会让侧栏逐条闪出来）。单个目录失败不阻断其余
+      // 目录——用户选的是 N 个，成功 N-1 个仍是进步；失败原因汇总进 actionError
+      // （ErrorBanner 是 whitespace-pre-wrap，多条按行显示）。返回真正登记成功的
+      // 路径，调用方据此决定要不要接着开会话——失败只留 actionError、路径列表为
+      // 空，零工作区的「新建会话」就不会开出一个指向未登记目录的待发会话。
+      const unique = [
+        ...new Set(paths.map((path) => path.trim()).filter(Boolean)),
+      ];
+      if (unique.length === 0) return [];
+      const added: string[] = [];
+      const failures: string[] = [];
+      for (const path of unique) {
+        try {
+          await ipc.addWorkspace(path);
+          added.push(path);
+        } catch (error) {
+          failures.push(errorText(error));
+        }
       }
+      if (added.length > 0) await get().refreshWorkspaces();
+      set({ actionError: failures.length > 0 ? failures.join("\n") : null });
+      return added;
     },
 
     reorderWorkspaces: async (ids) => {
@@ -69,6 +90,23 @@ export function createWorkspaceActions(
         await ipc.reorderWorkspaces(ids);
       } catch {
         await get().refreshWorkspaces();
+      }
+    },
+
+    setWorkspacePinned: async (id, pinned) => {
+      const previous = get().workspaces.find((w) => w.id === id)?.pinned ?? false;
+      set((s) => ({
+        workspaces: s.workspaces.map((w) => w.id === id ? { ...w, pinned } : w),
+      }));
+      try {
+        await ipc.setWorkspacePinned(id, pinned);
+        set({ actionError: null });
+      } catch (error) {
+        set((s) => ({
+          workspaces: s.workspaces.map((w) => w.id === id ? { ...w, pinned: previous } : w),
+        }));
+        await get().refreshWorkspaces();
+        set({ actionError: i18n.t("chat.pinWorkspaceFailed", { message: errorText(error) }) });
       }
     },
 
@@ -92,13 +130,28 @@ export function createWorkspaceActions(
           }
         }
         const current = get();
+        for (const tab of current.openTabs) {
+          if (tab.workspacePath === removedPath) dead.add(sessionKey(tab.engine, tab.sessionId, removedPath));
+        }
+        for (const [key, reviews] of Object.entries(current.pendingPlanReviewsByKey)) {
+          if (reviews.some((review) => review.workspacePath === removedPath)) dead.add(key);
+        }
         for (const key of [
           ...Object.keys(current.bySession),
           ...Object.keys(current.drafts),
           ...Object.keys(current.unseen),
+          // A pending chat may hold only pictures: no draft, no session yet.
+          ...Object.keys(current.composerAttachments),
         ]) {
-          if (key.startsWith("new:") && key.endsWith(`:${removedPath}`)) {
+          if (parseDraftSessionKey(key)?.workspacePath === removedPath) {
             dead.add(key);
+          }
+        }
+        // A native session key omits the path. Keep shared state while a
+        // second workspace still has the same conversation open.
+        for (const tab of current.openTabs) {
+          if (tab.workspacePath !== removedPath) {
+            dead.delete(sessionKey(tab.engine, tab.sessionId, tab.workspacePath));
           }
         }
         if (dead.size > 0) {
@@ -112,8 +165,17 @@ export function createWorkspaceActions(
               delete drafts[key];
               delete unseen[key];
             }
-            return { bySession, drafts, unseen };
+            return {
+              bySession,
+              pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, dead),
+              drafts,
+              unseen,
+              ...dropComposerState(s, dead, removedPath),
+            };
           });
+        } else {
+          // A closed, still-empty draft may have a picker or import in flight.
+          set((s) => dropComposerState(s, dead, removedPath));
         }
         const openTabs = get().openTabs.filter(
           (t) => t.workspacePath !== removedPath,
@@ -221,6 +283,10 @@ export function createWorkspaceActions(
         throw error;
       }
     },
+    setWorkspaceDefaultEngine: async (workspaceId, engine) => {
+      const workspaceDefaultEngines = await ipc.setWorkspaceDefaultEngine(workspaceId, engine);
+      set({ workspaceDefaultEngines });
+    },
     setWorkspaceAlias: async (workspaceId, alias) => {
       // An alias equal to the folder name is no alias at all — same rule the
       // sidebar display applies — so it clears the entry instead of storing.
@@ -238,22 +304,22 @@ export function createWorkspaceActions(
         return { workspaceAliases: next };
       });
     },
-    setWorkspaceArchived: async (workspaceId, archived) => {
-      const current = get().archivedWorkspaces;
-      const archivedWorkspaces = archived
-        ? current.includes(workspaceId)
-          ? current
-          : [...current, workspaceId]
-        : current.filter((id) => id !== workspaceId);
-      if (archivedWorkspaces === current) return;
-      set({ archivedWorkspaces });
-      await persistSettings((settings) => {
-        const next = (settings.archivedWorkspaces ?? []).filter(
-          (id) => id !== workspaceId,
-        );
-        if (archived) next.push(workspaceId);
-        return { archivedWorkspaces: next };
+    setWorkspaceArchived: async (workspaceIds, archived) => {
+      const ids = typeof workspaceIds === "string" ? [workspaceIds] : workspaceIds;
+      const result = await persistSettings((settings) => {
+        const next = new Set(settings.archivedWorkspaces);
+        const previousSize = next.size;
+        for (const id of ids) {
+          if (archived) next.add(id);
+          else next.delete(id);
+        }
+        return next.size === previousSize ? null : { archivedWorkspaces: [...next] };
       });
+      if (result.ok) {
+        set({ archivedWorkspaces: result.settings.archivedWorkspaces ?? [], actionError: null });
+      } else {
+        set({ actionError: i18n.t("chat.archiveWorkspaceFailed", { message: errorText(result.error) }) });
+      }
     },
   };
 }

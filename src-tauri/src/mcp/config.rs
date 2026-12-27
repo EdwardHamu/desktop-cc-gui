@@ -15,55 +15,62 @@
 use super::probe::ProbeTarget;
 use super::sources::{
     probe_target_from_json, probe_target_from_toml, source_spec, SourceSpec, CLAUDE_FIELDS,
+    CODEX_FIELDS,
     SOURCE_CLAUDE_LOCAL, SOURCE_CLAUDE_PROJECT, SOURCE_CLAUDE_USER, SOURCE_CODEX_PROJECT,
     SOURCE_CODEX_USER, REASON_NEEDS_WORKSPACE,
 };
+use super::write_target::project_toggle_file;
 use super::{parse_json, McpConfigEntry, McpConfigSection, McpError, McpSourceError, WRITE_LOCK};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use toml_edit::{value as toml_value, DocumentMut};
 
-pub(super) fn file_hash(bytes: &[u8]) -> String {
+pub(crate) fn file_hash(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     format!("{:x}", hasher.finalize())
+}
+
+/// 单个 JSON 服务定义的版本（与 `McpConfigEntry::entry_version` 同一算法）。
+pub(crate) fn json_entry_version(spec: &Map<String, Value>) -> String {
+    file_hash(serde_json::to_string(spec).unwrap_or_default().as_bytes())
+}
+
+/// 单个 TOML 服务表的版本（与 `McpConfigEntry::entry_version` 同一算法）。
+pub(crate) fn toml_entry_version(item: &toml_edit::Item) -> String {
+    file_hash(item.to_string().as_bytes())
 }
 
 fn read_bytes(path: &Path) -> Result<Vec<u8>, McpError> {
     std::fs::read(path).map_err(|error| McpError::from_io(error, path))
 }
 
-pub(super) fn read_text(path: &Path) -> Result<String, McpError> {
+pub(crate) fn read_text(path: &Path) -> Result<String, McpError> {
     let bytes = read_bytes(path)?;
     String::from_utf8(bytes)
         .map_err(|error| McpError::format(format!("{}: invalid UTF-8: {error}", path.display())))
 }
 
-/// 用户级 Claude 配置：默认 `~/.claude.json`；设置了 `CLAUDE_CONFIG_DIR`
-/// 且该目录下存在 `.claude.json` 时优先使用自定义目录（两者都是 CLI
-/// 实际会读取的位置，按存在性回退）。
-pub(super) fn claude_user_config_path() -> PathBuf {
+/// 用户级 Claude 配置：`CLAUDE_CONFIG_DIR` 覆盖默认目录，包括首次创建。
+pub(crate) fn claude_user_config_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|value| !value.is_empty()) {
-        let candidate = PathBuf::from(dir).join(".claude.json");
-        if candidate.is_file() {
-            return candidate;
-        }
+        return PathBuf::from(dir).join(".claude.json");
     }
     crate::paths::home_dir().join(".claude.json")
 }
 
-pub(super) fn codex_user_config_path() -> PathBuf {
+pub(crate) fn codex_user_config_path() -> PathBuf {
     crate::engine::codex_home().join("config.toml")
 }
 
-fn claude_project_config_path(workspace: &Path) -> PathBuf {
+pub(crate) fn claude_project_config_path(workspace: &Path) -> PathBuf {
     workspace.join(".mcp.json")
 }
-fn claude_project_settings_path(workspace: &Path) -> PathBuf {
+pub(super) fn claude_project_settings_path(workspace: &Path) -> PathBuf {
     workspace.join(".claude").join("settings.local.json")
 }
-fn codex_project_config_path(workspace: &Path) -> PathBuf {
+pub(crate) fn codex_project_config_path(workspace: &Path) -> PathBuf {
     workspace.join(".codex").join("config.toml")
 }
 
@@ -74,10 +81,8 @@ pub(super) fn engine_source_infos(
     engine: &str,
     workspace: Option<&str>,
 ) -> Vec<super::McpSourceInfo> {
-    let info = |source: &str, path: PathBuf| super::McpSourceInfo {
-        source: source.to_string(),
-        exists: path.is_file(),
-        path: path.to_string_lossy().into_owned(),
+    let info = |source: &str, path: PathBuf| {
+        super::crud::source_info(source, &path, workspace)
     };
     match engine {
         "claude" => {
@@ -113,6 +118,8 @@ pub(super) fn probe_target(
     source: &str,
     name: &str,
     workspace: Option<&str>,
+    // 连接检测需包含 Codex 的环境变量请求头，按需启动使用静态定义。
+    env_headers: bool,
 ) -> Result<ProbeTarget, McpError> {
     let missing = || McpError::not_found(format!("配置文件中不存在 MCP 服务「{name}」"));
     match source {
@@ -166,13 +173,17 @@ pub(super) fn probe_target(
                 .and_then(|servers| servers.get(name))
                 .and_then(|item| item.as_table_like())
                 .ok_or_else(missing)?;
-            Ok(probe_target_from_toml(table, CLAUDE_FIELDS))
+            let mut target = probe_target_from_toml(table, CODEX_FIELDS);
+            if env_headers {
+                target.headers = codex_http_headers(table);
+            }
+            Ok(target)
         }
         _ => super::sources::probe_target(source, name, workspace),
     }
 }
 
-pub(super) fn read_config_entries(workspace: Option<&str>) -> McpConfigSection {
+pub(crate) fn read_config_entries(workspace: Option<&str>) -> McpConfigSection {
     let mut section = McpConfigSection {
         entries: Vec::new(),
         errors: Vec::new(),
@@ -180,7 +191,7 @@ pub(super) fn read_config_entries(workspace: Option<&str>) -> McpConfigSection {
 
     let claude_user_path = claude_user_config_path();
     if claude_user_path.is_file() {
-        match read_claude_json(&claude_user_path, SOURCE_CLAUDE_USER, workspace) {
+        match read_claude_json(&claude_user_path, workspace) {
             Ok(mut entries) => section.entries.append(&mut entries),
             Err(error) => section.errors.push(McpSourceError {
                 source: SOURCE_CLAUDE_USER.to_string(),
@@ -237,9 +248,8 @@ pub(super) fn read_config_entries(workspace: Option<&str>) -> McpConfigSection {
 /// `~/.claude.json`：顶层 user 服务 + 当前工作区 local 服务。停用状态来自
 /// `projects[<workspace>].disabledMcpServers`（Claude Code TUI 的「停用（本项目）」
 /// 就是写这个键，已用 `claude mcp list` 对拍：列表里显示 ⊘ Disabled）。
-fn read_claude_json(
+pub(crate) fn read_claude_json(
     path: &Path,
-    source: &str,
     workspace: Option<&str>,
 ) -> Result<Vec<McpConfigEntry>, McpError> {
     let raw = read_text(path)?;
@@ -254,7 +264,7 @@ fn read_claude_json(
     let mut entries = parse_claude_servers(
         root.get("mcpServers"),
         path,
-        source,
+        SOURCE_CLAUDE_USER,
         &version,
         &[],
         &project_disabled,
@@ -279,11 +289,7 @@ fn read_claude_json(
 /// 项目键可能是规范化路径（Claude Code 用 realpath 作键）：先按原样查，
 /// 再试 canonicalize，避免符号链接路径读不到 local 配置。
 fn project_entry<'a>(projects: &'a Map<String, Value>, workspace: &str) -> Option<&'a Value> {
-    if let Some(entry) = projects.get(workspace) {
-        return Some(entry);
-    }
-    let canonical = std::fs::canonicalize(workspace).ok()?;
-    projects.get(canonical.to_string_lossy().as_ref())
+    workspace_key(projects, workspace).and_then(|key| projects.get(&key))
 }
 
 fn disabled_names(value: Option<&Value>) -> Vec<String> {
@@ -301,7 +307,7 @@ fn disabled_names(value: Option<&Value>) -> Vec<String> {
 
 /// 工作区 `.mcp.json`：project 服务，启用状态来自 `.claude/settings.local.json`
 /// 的审批列表与 `.claude.json` 的项目停用列表。
-fn read_claude_project(workspace: &Path) -> Result<Vec<McpConfigEntry>, McpError> {
+pub(crate) fn read_claude_project(workspace: &Path) -> Result<Vec<McpConfigEntry>, McpError> {
     let path = claude_project_config_path(workspace);
     let raw = read_text(&path)?;
     let version = file_hash(raw.as_bytes());
@@ -361,8 +367,7 @@ fn parse_claude_servers(
             .unwrap_or(false)
     };
     for (name, raw_spec) in servers {
-        let name = name.trim();
-        if name.is_empty() {
+        if name.trim().is_empty() {
             continue;
         }
         let Some(spec_object) = raw_spec.as_object() else {
@@ -428,6 +433,7 @@ fn build_entry(
         name: name.to_string(),
         source: spec.id.to_string(),
         scope: spec.scope.to_string(),
+        workspace_file: super::source_in_workspace(spec.id),
         path: path.to_string_lossy().into_owned(),
         format: "json".to_string(),
         enabled,
@@ -441,6 +447,10 @@ fn build_entry(
         readonly_reason: spec.readonly_reason.map(str::to_string),
         readonly_reason_code: spec.readonly_reason_code.map(str::to_string),
         version: version.to_string(),
+        entry_version: json_entry_version(spec_object),
+        launch_mode: super::launch::EAGER.to_string(),
+        launch_mode_unsupported: None,
+        ..McpConfigEntry::default()
     }
 }
 
@@ -453,7 +463,42 @@ pub(super) fn object_keys(value: Option<&Value>) -> Vec<String> {
     keys
 }
 
-fn read_codex_toml(path: &Path, source: &str) -> Result<Vec<McpConfigEntry>, McpError> {
+/// Codex 的 HTTP 请求头不叫 `headers`：静态值在 `http_headers`，值取自环境变量的
+/// 在 `env_http_headers`（请求头名 -> 变量名），`bearer_token_env_var` 指向装
+/// Bearer 令牌的变量。后两者转成 `${VAR}` 占位，沿用探测里已有的展开规则
+/// （工作区文件里的条目不展开，原样发送占位）。返回按请求头名排序、去重的键值对。
+pub(super) fn codex_http_headers(table: &dyn toml_edit::TableLike) -> Vec<(String, String)> {
+    let strings = |key: &str| -> Vec<(String, String)> {
+        table
+            .get(key)
+            .and_then(|item| item.as_table_like())
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(name, item)| {
+                        item.as_str().map(|value| (name.to_string(), value.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut headers = strings("http_headers");
+    for (name, var) in strings("env_http_headers") {
+        headers.push((name, format!("${{{var}}}")));
+    }
+    if let Some(var) = table
+        .get("bearer_token_env_var")
+        .and_then(|item| item.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        headers.push(("Authorization".to_string(), format!("Bearer ${{{var}}}")));
+    }
+    headers.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    headers.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+    headers
+}
+
+pub(crate) fn read_codex_toml(path: &Path, source: &str) -> Result<Vec<McpConfigEntry>, McpError> {
     let spec = source_spec(source).ok_or_else(|| McpError::internal("unknown MCP source"))?;
     let raw = read_text(path)?;
     let version = file_hash(raw.as_bytes());
@@ -468,8 +513,7 @@ fn read_codex_toml(path: &Path, source: &str) -> Result<Vec<McpConfigEntry>, Mcp
         return Ok(entries);
     };
     for (name, item) in servers.iter() {
-        let name = name.trim();
-        if name.is_empty() {
+        if name.trim().is_empty() {
             continue;
         }
         let Some(table) = item.as_table_like() else {
@@ -479,12 +523,6 @@ fn read_codex_toml(path: &Path, source: &str) -> Result<Vec<McpConfigEntry>, Mcp
             .get("enabled")
             .and_then(|item| item.as_bool())
             .unwrap_or(true);
-        let transport = table
-            .get("type")
-            .and_then(|item| item.as_str())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
         let command = table
             .get("command")
             .and_then(|item| item.as_str())
@@ -497,6 +535,11 @@ fn read_codex_toml(path: &Path, source: &str) -> Result<Vec<McpConfigEntry>, Mcp
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(redact_url);
+        let transport = match (command.is_some(), url.is_some()) {
+            (true, false) => Some("stdio".to_owned()),
+            (false, true) => Some("http".to_owned()),
+            _ => None,
+        };
         let args_count = table
             .get("args")
             .and_then(|item| item.as_array())
@@ -513,6 +556,7 @@ fn read_codex_toml(path: &Path, source: &str) -> Result<Vec<McpConfigEntry>, Mcp
             name: name.to_string(),
             source: spec.id.to_string(),
             scope: spec.scope.to_string(),
+            workspace_file: super::source_in_workspace(spec.id),
             path: path.to_string_lossy().into_owned(),
             format: "toml".to_string(),
             enabled,
@@ -521,11 +565,18 @@ fn read_codex_toml(path: &Path, source: &str) -> Result<Vec<McpConfigEntry>, Mcp
             args_count,
             url,
             env_keys,
-            header_keys: Vec::new(),
+            header_keys: codex_http_headers(table)
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect(),
             writable: spec.writable,
             readonly_reason: spec.readonly_reason.map(str::to_string),
             readonly_reason_code: spec.readonly_reason_code.map(str::to_string),
             version: version.clone(),
+            entry_version: toml_entry_version(item),
+            launch_mode: super::launch::EAGER.to_string(),
+            launch_mode_unsupported: None,
+            ..McpConfigEntry::default()
         };
         entry.env_keys.sort();
         entries.push(entry);
@@ -631,28 +682,41 @@ pub(super) fn write_enabled(
                 .unwrap_or("this MCP source is read-only"),
         ));
     }
-    let name = name.trim();
-    if name.is_empty() {
+    let name = super::sources::entry_name_for_source(source, name);
+    if name.trim().is_empty() {
         return Err(McpError::invalid("MCP server name must not be empty"));
     }
 
+    // 新引擎来源由 sources::write_enabled 自己拿 WRITE_LOCK；这把锁不可重入，
+    // 先拿再转交会让 grok / opencode / omp 的开关永远卡住。
+    if !matches!(
+        source,
+        SOURCE_CODEX_USER
+            | SOURCE_CODEX_PROJECT
+            | SOURCE_CLAUDE_PROJECT
+            | SOURCE_CLAUDE_USER
+            | SOURCE_CLAUDE_LOCAL
+    ) {
+        return super::sources::write_enabled(source, name, enabled, expected_version, workspace);
+    }
     let _guard = WRITE_LOCK.lock();
     match source {
         SOURCE_CODEX_USER => {
-            set_codex_enabled_in(&codex_user_config_path(), name, enabled, expected_version)?;
-            reread_entry(&codex_user_config_path(), source, name, None)
+            let path = codex_user_config_path();
+            set_codex_enabled_in(&path, name, enabled, expected_version, false)?;
+            reread_entry(&path, source, name, None)
         }
         SOURCE_CODEX_PROJECT => {
-            let workspace = require_workspace(workspace)?;
-            let path = codex_project_config_path(Path::new(workspace));
-            set_codex_enabled_in(&path, name, enabled, expected_version)?;
-            reread_entry(&path, source, name, Some(Path::new(workspace)))
+            let workspace = Path::new(require_workspace(workspace)?);
+            let path = project_toggle_file(source, workspace)?;
+            set_codex_enabled_in(&path, name, enabled, expected_version, true)?;
+            reread_entry(&path, source, name, Some(workspace))
         }
         SOURCE_CLAUDE_PROJECT => {
             let workspace = require_workspace(workspace)?;
             let workspace_path = Path::new(workspace);
             let config_path = claude_project_config_path(workspace_path);
-            let settings_path = claude_project_settings_path(workspace_path);
+            let settings_path = project_toggle_file(source, workspace_path)?;
             set_claude_project_enabled(
                 &config_path,
                 &settings_path,
@@ -668,7 +732,7 @@ pub(super) fn write_enabled(
             set_claude_disabled_in(&path, workspace, name, enabled, expected_version)?;
             reread_entry(&path, source, name, Some(Path::new(workspace)))
         }
-        _ => super::sources::write_enabled(source, name, enabled, expected_version, workspace),
+        _ => unreachable!("new-engine sources returned above"),
     }
 }
 
@@ -695,7 +759,6 @@ fn reread_entry(
         // `.claude.json`：写入的是项目停用列表，回读 user + local 两个作用域。
         read_claude_json(
             config_path,
-            source,
             workspace.and_then(|path| path.to_str()),
         )?
     } else {
@@ -731,7 +794,7 @@ fn reread_entry(
     };
     entries
         .into_iter()
-        .find(|entry| entry.name == name)
+        .find(|entry| entry.name == name && entry.source == source)
         .ok_or_else(|| McpError::not_found(format!("MCP server \"{name}\" not found after write")))
 }
 
@@ -755,6 +818,10 @@ fn read_approval_lists(path: &Path) -> Result<Vec<Value>, McpError> {
     ])
 }
 
+pub(super) fn validate_claude_project_approvals(workspace: &Path) -> Result<(), McpError> {
+    read_approval_lists(&claude_project_settings_path(workspace)).map(|_| ())
+}
+
 /// Codex：`[mcp_servers.<name>] enabled = <bool>`。表不存在 / 服务不存在
 /// 都按 not_found 返回，绝不新建服务或整表。
 fn set_codex_enabled_in(
@@ -762,6 +829,7 @@ fn set_codex_enabled_in(
     name: &str,
     enabled: bool,
     expected_version: &str,
+    project_file: bool,
 ) -> Result<(), McpError> {
     let raw = read_text(path)?;
     let current = file_hash(raw.as_bytes());
@@ -786,7 +854,12 @@ fn set_codex_enabled_in(
         )));
     };
     server.insert("enabled", toml_value(enabled));
-    crate::settings::atomic_write(path, &document.to_string()).map_err(McpError::internal)
+    let write = if project_file {
+        crate::settings::atomic_replace
+    } else {
+        crate::settings::atomic_write
+    };
+    write(path, &document.to_string()).map_err(McpError::internal)
 }
 
 /// Claude 用户 / local 作用域的启停：写 `~/.claude.json` 里该项目的
@@ -865,14 +938,39 @@ fn set_claude_disabled_in(
     crate::settings::atomic_write(path, &text).map_err(McpError::internal)
 }
 
-/// 项目键可能是规范化路径（Claude Code 用 realpath 作键）。
-fn workspace_key(projects: &Map<String, Value>, workspace: &str) -> Option<String> {
+/// 找出 `projects` 里对应 `workspace` 的那个键（返回文件里的原样键，写回时不改名）。
+/// 两边写法不同：Claude Code 在 Windows 上存 `S:/a/b`，本应用传来的工作区经
+/// `ensure_allowed` 规范化后是 `\\?\S:\a\b`。比较前统一去掉 `\\?\` 前缀、分隔符
+/// 换成 `/`、去尾部分隔符，Windows 上再忽略大小写；仍对不上时用 canonicalize
+/// 兜底（符号链接）。
+pub(crate) fn workspace_key(projects: &Map<String, Value>, workspace: &str) -> Option<String> {
     if projects.contains_key(workspace) {
         return Some(workspace.to_string());
     }
-    let canonical = std::fs::canonicalize(workspace).ok()?;
-    let key = canonical.to_string_lossy().into_owned();
-    projects.contains_key(&key).then_some(key)
+    let find = |target: &str| {
+        let wanted = comparable_path(target);
+        projects.keys().find(|key| comparable_path(key) == wanted).cloned()
+    };
+    find(workspace).or_else(|| {
+        let canonical = std::fs::canonicalize(workspace).ok()?;
+        find(&canonical.to_string_lossy())
+    })
+}
+
+/// 只用于比较的路径形式：不落盘、不回写。
+fn comparable_path(path: &str) -> String {
+    let normalized = claude_workspace_path(path);
+    let trimmed = normalized.trim_end_matches('/');
+    let trimmed = if trimmed.is_empty() { normalized.as_str() } else { trimmed };
+    if cfg!(windows) { trimmed.to_lowercase() } else { trimmed.to_string() }
+}
+
+pub(super) fn claude_workspace_path(path: &str) -> String {
+    let path = path
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .unwrap_or_else(|| path.strip_prefix(r"\\?\").unwrap_or(path).to_string());
+    path.replace('\\', "/")
 }
 
 /// Claude 项目级：服务定义留在 `.mcp.json`，启停写入
@@ -951,7 +1049,7 @@ fn set_claude_project_enabled(
     let mut text = serde_json::to_string_pretty(&settings)
         .map_err(|error| McpError::internal(error.to_string()))?;
     text.push('\n');
-    crate::settings::atomic_write(settings_path, &text).map_err(McpError::internal)
+    crate::settings::atomic_replace(settings_path, &text).map_err(McpError::internal)
 }
 
 #[cfg(test)]
@@ -1031,7 +1129,7 @@ mod tests {
         assert_eq!(before[0].env_keys, vec!["API_KEY", "PLAIN"]);
         assert_eq!(before[0].args_count, 2);
 
-        set_codex_enabled_in(&path, "alpha", false, &version).unwrap();
+        set_codex_enabled_in(&path, "alpha", false, &version, false).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains("# keep me"), "comment preserved: {raw}");
         assert!(raw.contains("top_level = 1"));
@@ -1040,7 +1138,7 @@ mod tests {
         assert!(!disabled[0].enabled);
 
         let version = file_hash(raw.as_bytes());
-        set_codex_enabled_in(&path, "alpha", true, &version).unwrap();
+        set_codex_enabled_in(&path, "alpha", true, &version, false).unwrap();
         let enabled = read_codex_toml(&path, SOURCE_CODEX_USER).unwrap();
         assert!(enabled[0].enabled);
     }
@@ -1050,7 +1148,7 @@ mod tests {
         let dir = TempDir::new("codex-conflict");
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "[mcp_servers.alpha]\ncommand = \"npx\"\n").unwrap();
-        let error = set_codex_enabled_in(&path, "alpha", false, "stale-hash").unwrap_err();
+        let error = set_codex_enabled_in(&path, "alpha", false, "stale-hash", false).unwrap_err();
         assert_eq!(error.code, "conflict");
         // 文件未被改写。
         assert!(std::fs::read_to_string(&path).unwrap().contains("command"));
@@ -1063,13 +1161,13 @@ mod tests {
         let original = "[mcp_servers.alpha]\ncommand = \"npx\"\n";
         std::fs::write(&path, original).unwrap();
         let version = file_hash(original.as_bytes());
-        let error = set_codex_enabled_in(&path, "ghost", false, &version).unwrap_err();
+        let error = set_codex_enabled_in(&path, "ghost", false, &version, false).unwrap_err();
         assert_eq!(error.code, "not_found");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
 
         std::fs::write(&path, "top = 1\n").unwrap();
         let version = file_hash(b"top = 1\n");
-        let error = set_codex_enabled_in(&path, "alpha", false, &version).unwrap_err();
+        let error = set_codex_enabled_in(&path, "alpha", false, &version, false).unwrap_err();
         assert_eq!(error.code, "not_found");
     }
 
@@ -1081,7 +1179,7 @@ mod tests {
         let error = read_codex_toml(&path, SOURCE_CODEX_USER).unwrap_err();
         assert_eq!(error.code, "format");
         let version = file_hash(b"not = [valid");
-        let error = set_codex_enabled_in(&path, "alpha", false, &version).unwrap_err();
+        let error = set_codex_enabled_in(&path, "alpha", false, &version, false).unwrap_err();
         assert_eq!(error.code, "format");
     }
 
@@ -1167,7 +1265,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let entries = read_claude_json(&path, SOURCE_CLAUDE_USER, Some(&workspace_key)).unwrap();
+        let entries = read_claude_json(&path, Some(&workspace_key)).unwrap();
         let user = entries
             .iter()
             .find(|entry| entry.source == SOURCE_CLAUDE_USER)
@@ -1184,7 +1282,7 @@ mod tests {
         assert!(local.enabled);
 
         // 无工作区：读得到但写不了（停用列表按项目存）。
-        let without = read_claude_json(&path, SOURCE_CLAUDE_USER, None).unwrap();
+        let without = read_claude_json(&path, None).unwrap();
         assert!(!without[0].writable);
         assert_eq!(
             without[0].readonly_reason_code.as_deref(),
@@ -1248,6 +1346,35 @@ mod tests {
     }
 
     #[test]
+    fn claude_project_keys_match_across_windows_path_spellings() {
+        // Claude Code 在 Windows 上存 `S:/a/b`；本应用的工作区经 ensure_allowed
+        // 后是 `\\?\S:\a\b`。两者必须指向同一个项目键，否则启停永远报「没有这个
+        // 项目的记录」。返回的是文件里的原样键，写回时不改名。
+        let projects: Map<String, Value> = serde_json::from_str(
+            r#"{ "S:/AIWorker/Proj": {}, "/home/u/ws": {} }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            workspace_key(&projects, r"\\?\S:\AIWorker\Proj").as_deref(),
+            Some("S:/AIWorker/Proj")
+        );
+        assert_eq!(
+            workspace_key(&projects, r"S:\AIWorker\Proj\").as_deref(),
+            Some("S:/AIWorker/Proj")
+        );
+        assert_eq!(workspace_key(&projects, "/home/u/ws/").as_deref(), Some("/home/u/ws"));
+        assert!(workspace_key(&projects, r"S:\AIWorker\Other").is_none());
+        assert!(project_entry(&projects, r"\\?\S:\AIWorker\Proj").is_some());
+        if cfg!(windows) {
+            // Windows 路径不分大小写。
+            assert_eq!(
+                workspace_key(&projects, r"\\?\s:\aiworker\proj").as_deref(),
+                Some("S:/AIWorker/Proj")
+            );
+        }
+    }
+
+    #[test]
     fn claude_user_toggle_needs_a_workspace_and_a_known_server() {
         let _guard = crate::paths::HOME_ENV_LOCK.lock();
         let dir = TempDir::new("claude-toggle-guard");
@@ -1304,5 +1431,29 @@ mod tests {
         assert_eq!(error.code, "invalid_input");
         let error = write_enabled("codex_project:alpha", true, "", None).unwrap_err();
         assert_eq!(error.code, "invalid_input");
+    }
+
+    #[test]
+    fn new_engine_toggle_through_the_command_path_does_not_deadlock() {
+        // mcp_set_enabled → config::write_enabled → sources::write_enabled：外层
+        // 若先拿 WRITE_LOCK，内层再拿就死锁。放到线程里限时，卡住时测试报错而不是挂起。
+        let _guard = crate::paths::HOME_ENV_LOCK.lock();
+        let dir = TempDir::new("omp-toggle-command-path");
+        let path = dir.path().join("mcp.json");
+        let original = "{\n  \"mcpServers\": {\n    \"alpha\": { \"command\": \"npx\" }\n  }\n}\n";
+        std::fs::write(&path, original).unwrap();
+        std::env::set_var("OMP_CODING_AGENT_DIR", dir.path());
+        let version = file_hash(original.as_bytes());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(write_enabled("omp_user:alpha", false, &version, None));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("toggle deadlocked on WRITE_LOCK");
+        std::env::remove_var("OMP_CODING_AGENT_DIR");
+        assert!(!result.unwrap().enabled);
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["mcpServers"]["alpha"]["enabled"], serde_json::json!(false));
     }
 }

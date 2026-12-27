@@ -3,11 +3,14 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import { ipc, type Message } from "@/lib/ipc";
-import { QuestionCard } from "./components/QuestionCard";
+import * as notifications from "@/lib/notifications";
+import { QuestionDock } from "./components/QuestionDock";
+import { QuestionCard, QuestionRecord } from "./components/QuestionCard";
+import { SessionScope } from "./split/session-scope";
 import { useChatStore } from "./store";
 import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
-import { EMPTY_SESSION } from "./store/stream";
+import { EMPTY_SESSION, runRouting } from "./store/stream";
 import { ASK_OTHER_OPTION, askLoops } from "./store/ask-loop";
 
 vi.mock("@/lib/ipc", () => ({
@@ -19,6 +22,8 @@ vi.mock("@/lib/ipc", () => ({
     getAppSettings: vi.fn(async () => ({})),
     updateAppSettings: vi.fn(async () => {}),
     answerQuestion: vi.fn(async () => {}),
+    interruptSession: vi.fn(async () => true),
+    rescanSessions: vi.fn(async () => {}),
   },
 }));
 vi.mock("@/lib/events", () => ({
@@ -362,6 +367,281 @@ describe("QuestionCard free-form Other", () => {
     container.remove();
   });
 
+  it.each([
+    ["仅允许本次", { decision: "allow" }, "answered"],
+    ["拒绝", null, "dismissed"],
+  ] as const)("tool approval sends the explicit decision for %s", async (label, decision, status) => {
+    const notify = vi.spyOn(notifications, "notifyQuestion").mockResolvedValue();
+    const event = {
+      ...questionEvent(),
+      data: {
+        requestId: "approval-1",
+        permission: { toolName: "Bash", input: { command: "pwd" } },
+      },
+    };
+    handleEngineEvents([event], deps());
+    expect(notify).toHaveBeenCalledExactlyOnceWith(KEY, "Bash");
+    notify.mockRestore();
+    const message = cardRows().at(-1)!;
+    act(() => root.render(<QuestionCard message={message} />));
+    expect(container.textContent).toContain("Bash");
+    expect(container.textContent).toContain("pwd");
+    expect(container.querySelectorAll("button")).toHaveLength(2);
+    await act(async () => buttonByText(label)?.click());
+    expect(ipc.answerQuestion).toHaveBeenCalledExactlyOnceWith("run-1", "approval-1", decision);
+    expect(cardRows().at(-1)?.question?.status).toBe("pending");
+    const observer = useChatStore.getState().bySession;
+    const settled = {
+      ...settledEvent("approval-1"),
+      data: { requestId: "approval-1", decision: decision?.decision ?? "deny" },
+    };
+    for (const client of [useChatStore.getState().bySession, observer]) {
+      useChatStore.setState({ bySession: client });
+      handleEngineEvents([settled], deps());
+      expect(cardRows().at(-1)?.question?.status).toBe(status);
+      expect(cardRows().at(-1)?.question?.permission).toEqual({ toolName: "Bash" });
+    }
+    act(() => root.render(<QuestionRecord message={cardRows().at(-1)!} />));
+    expect(container.textContent).toContain("Bash");
+    expect(container.textContent).not.toContain("pwd");
+  });
+
+  it("clears approval details when Stop finishes before the settle event", async () => {
+    handleEngineEvents([{
+      ...questionEvent(),
+      data: { requestId: "stop-1", permission: { toolName: "Bash", input: { command: "pwd" } } },
+    }], deps());
+    act(() => root.render(<QuestionDock onStop={() => void useChatStore.getState().interrupt()} />));
+    await act(async () => buttonByText("停止")!.click());
+    handleEngineEvents([settledEvent("stop-1")], deps());
+    expect(cardRows().at(-1)?.question?.status).toBe("cancelled");
+    expect(cardRows().at(-1)?.question?.permission).toEqual({ toolName: "Bash" });
+    expect(container.textContent).not.toContain("pwd");
+  });
+
+  it.each([
+    ["commandExecution", { command: "gh api user", cwd: "/ws", reason: "Check login" }, "仅允许本次", "allow"],
+    ["fileChange", { changes: [{ path: "/ws/a", kind: { type: "add" }, diff: "+a" }] }, "拒绝", "deny"],
+    ["permissions", { permissions: { network: { enabled: true } } }, "仅允许本轮", "allow"],
+  ] as const)("routes a Codex %s approval by request, even after history renumbers the row", async (toolName, input, label, decision) => {
+    const sessionId = "codex-session";
+    const active = { engine: "codex", sessionId: toolName === "commandExecution" ? null : sessionId, workspacePath: "/ws" };
+    const initialKey = sessionKey(active.engine, active.sessionId, active.workspacePath);
+    const key = sessionKey(active.engine, sessionId, active.workspacePath);
+    const runId = "codex-run-" + toolName;
+    const requestId = "codex-approval-" + toolName;
+    const event = {
+      ...questionEvent(), engine: active.engine, sessionId, runId,
+      data: { requestId, permission: { toolName, input } },
+    };
+    const rows = () => useChatStore.getState().bySession[key].messages;
+    useChatStore.setState({ active, openTabs: [active], bySession: { [initialKey]: { ...EMPTY_SESSION } } });
+    runRouting.set(runId, initialKey);
+    try {
+      handleEngineEvents([
+        { ...event, sessionId: active.sessionId, kind: "session", data: sessionId },
+        event, event,
+      ], deps());
+      expect(rows()).toHaveLength(1);
+      const approval = rows()[0];
+      act(() => root.render(<QuestionDock />));
+      expect(container.textContent).toContain(toolName);
+      expect(JSON.parse(container.querySelector("pre")!.textContent!)).toEqual(input);
+      // A stale ordinary question must never submit a matching answer map to an approval.
+      await useChatStore.getState().respondToQuestion(key, approval.seq, { decision: "allow" });
+      expect(ipc.answerQuestion).not.toHaveBeenCalled();
+      act(() => useChatStore.setState({ bySession: {
+        [key]: { ...EMPTY_SESSION, messages: [
+          { ...cardMessage(), seq: approval.seq },
+          { ...approval, seq: 42, actionSeq: approval.seq },
+        ] },
+      } }));
+      await act(async () => buttonByText(label)!.click());
+      expect(ipc.answerQuestion).toHaveBeenCalledExactlyOnceWith(
+        runId, requestId, decision === "allow" ? { decision } : null,
+      );
+      expect(rows()[1].question?.status).toBe("pending");
+      act(() => handleEngineEvents([{
+        ...settledEvent(), engine: active.engine, sessionId, runId, data: { requestId, decision },
+      }, event], deps()));
+      expect(rows()).toHaveLength(2);
+      expect(rows()[0].question?.status).toBe("pending");
+      expect(rows()[1].question?.status).toBe(decision === "allow" ? "answered" : "dismissed");
+      expect(rows()[1].question?.permission?.input).toBeUndefined();
+      expect(container.querySelector("pre")).toBeNull();
+      if (toolName === "permissions") {
+        act(() => root.render(<QuestionRecord message={rows()[1]} />));
+        expect(container.textContent).toContain("本轮");
+      }
+    } finally {
+      runRouting.delete(runId);
+    }
+  });
+
+  it("ignores unknown Codex approval types and clears an interrupted request before late replies", () => {
+    const active = { engine: "codex", sessionId: "interrupted", workspacePath: "/ws" };
+    const key = sessionKey(active.engine, active.sessionId, active.workspacePath);
+    const runId = "codex-interrupted";
+    const requestId = "codex-approval-stopped";
+    const event = { ...questionEvent(), ...active, runId };
+    const input = { command: "git ls-remote origin" };
+    useChatStore.setState({ active, bySession: { [key]: { ...EMPTY_SESSION } } });
+    handleEngineEvents([
+      { ...event, data: { requestId: "unknown", permission: { toolName: "Bash", input } } },
+      { ...event, data: { requestId, permission: { toolName: "commandExecution", input } } },
+      { ...event, seq: 3, kind: "question_settled", data: { requestId } },
+      { ...event, seq: 4, kind: "done", data: {} },
+      { ...event, seq: 5, kind: "question_settled", data: { requestId, decision: "allow" } },
+    ], deps());
+    const rows = useChatStore.getState().bySession[key].messages;
+    expect(rows).toHaveLength(1);
+    expect(rows[0].question?.status).toBe("cancelled");
+    expect(rows[0].question?.permission).toEqual({ toolName: "commandExecution" });
+    expect(ipc.answerQuestion).not.toHaveBeenCalled();
+  });
+
+  it("renders directional controls literally in approval parameters", () => {
+    handleEngineEvents([{
+      ...questionEvent(),
+      data: {
+        requestId: "bidi-1",
+        permission: { toolName: "Bash", input: { command: "pwd\u202e.txt" } },
+      },
+    }], deps());
+    act(() => root.render(<QuestionCard message={cardRows().at(-1)!} />));
+    expect(container.querySelector("pre")?.textContent).toContain("pwd\\u202e.txt");
+    expect(container.querySelector("pre")?.textContent).not.toContain("\u202e");
+  });
+
+  it("preserves an ordinary answer when the CLI settles before IPC returns", async () => {
+    handleEngineEvents([questionEvent()], deps());
+    vi.mocked(ipc.answerQuestion).mockImplementationOnce(async () => {
+      handleEngineEvents([settledEvent()], deps());
+    });
+    await useChatStore.getState().respondToQuestion(KEY, cardRows().at(-1)!.seq, {
+      [QUESTION_TEXT]: "A",
+    });
+    expect(cardRows().at(-1)?.question?.status).toBe("answered");
+  });
+
+  it("queues same-turn approvals in arrival order and scrubs expired details", () => {
+    const permissionEvent = (requestId: string, command: string) => ({
+      ...questionEvent(),
+      data: { requestId, permission: { toolName: "Bash", input: { command } } },
+    });
+    act(() => {
+      handleEngineEvents([permissionEvent("first", "first command"),
+        permissionEvent("second", "second command"), questionEvent("ordinary")], deps());
+      root.render(<QuestionDock />);
+    });
+    expect(container.textContent).toContain("待审批 2 项");
+    expect(container.textContent).toContain("first command");
+    expect(container.textContent).not.toContain("second command");
+    act(() => handleEngineEvents([settledEvent("first")], deps()));
+    expect(container.textContent).toContain("待审批 1 项");
+    expect(container.textContent).toContain("second command");
+    expect(cardRows().find((m) => m.question?.requestId === "first")?.question?.permission)
+      .toEqual({ toolName: "Bash" });
+    act(() => handleEngineEvents([settledEvent("second")], deps()));
+    expect(container.textContent).toContain(QUESTION_TEXT);
+  });
+
+  it.each(["session", "turn", "row"])("does not carry an unsubmitted choice into another %s", async (change) => {
+    act(() => root.render(<QuestionDock />));
+    act(() => buttonByText("A")!.click());
+    expect(buttonByText("提交")!.disabled).toBe(false);
+
+    // Each switch changes just one part of the identity. Both cards have
+    // identical prompts, options and, where possible, request IDs.
+    const next = cardMessage();
+    const active = { ...useChatStore.getState().active! };
+    if (change === "session") active.sessionId = "s-2";
+    if (change === "turn") next.question.runId = "run-10";
+    if (change === "row") {
+      next.seq++;
+      next.question.requestId = "req-10";
+    }
+    const key = sessionKey(active.engine, active.sessionId, active.workspacePath);
+    act(() => useChatStore.setState((s) => ({
+      active, bySession: { ...s.bySession, [key]: { ...EMPTY_SESSION, messages: [next] } },
+    })));
+    expect(buttonByText("A")!.getAttribute("aria-checked")).toBe("false");
+    expect(buttonByText("提交")!.disabled).toBe(true);
+    act(() => buttonByText("B")!.click());
+    await act(async () => buttonByText("提交")!.click());
+    expect(ipc.answerQuestion).toHaveBeenCalledExactlyOnceWith(
+      next.question.runId, next.question.requestId, { [QUESTION_TEXT]: "B" },
+    );
+    expect(useChatStore.getState().bySession[key].messages[0].question?.status).toBe("answered");
+    if (change === "session") expect(cardRows()[0].question?.status).toBe("pending");
+  });
+
+  it("keeps free text across focus changes and history renumbering only in the owning pane", () => {
+    const owner = useChatStore.getState().active!;
+    const other = { ...owner, sessionId: "s-2" };
+    const dock = (session: typeof owner) => <SessionScope session={session}><QuestionDock /></SessionScope>;
+    act(() => root.render(dock(owner)));
+    const input = container.querySelector("input")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "自定义答案🙂");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const moved = { ...cardMessage(), seq: 42, actionSeq: 7 };
+    act(() => useChatStore.setState({
+      active: other,
+      bySession: {
+        [KEY]: { ...EMPTY_SESSION, messages: [moved] },
+        "claude/s-2": { ...EMPTY_SESSION, messages: [cardMessage()] },
+      },
+    }));
+    expect(container.querySelector("input")!.value).toBe("自定义答案🙂");
+    act(() => root.render(dock(other)));
+    expect(container.querySelector("input")!.value).toBe("");
+    expect(ipc.answerQuestion).not.toHaveBeenCalled();
+  });
+
+  it("preserves selected labels when the OMP ask bridge refreshes a request ID in place", () => {
+    const active = { engine: "omp", sessionId: "survey", workspacePath: "/tmp/ws" };
+    const key = sessionKey(active.engine, active.sessionId, active.workspacePath);
+    const runId = "survey-run";
+    const frame = (id: string) => ({
+      ...selectFrame(id, MULTI_TITLE), engine: active.engine, sessionId: active.sessionId, runId,
+    });
+    try {
+      useChatStore.setState({ active, bySession: { [key]: { ...EMPTY_SESSION, messages: [askToolRow()] } } });
+      handleEngineEvents([frame("first")], deps());
+      act(() => root.render(<QuestionDock />));
+      act(() => buttonByText("前端体验")!.click());
+      act(() => handleEngineEvents([frame("refreshed")], deps()));
+      expect(useChatStore.getState().bySession[key].messages.at(-1)?.question?.requestId).toBe("refreshed");
+      expect(buttonByText("前端体验")!.getAttribute("aria-checked")).toBe("true");
+      expect(buttonByText("提交")!.disabled).toBe(false);
+    } finally {
+      askLoops.delete(key);
+      runRouting.delete(runId);
+    }
+  });
+
+  it("does not borrow a previous turn's in-flight approval state for a reused request ID", async () => {
+    const pending = Promise.withResolvers<void>();
+    vi.mocked(ipc.answerQuestion).mockReturnValueOnce(pending.promise);
+    const show = (runId: string) => {
+      const approval = cardMessage();
+      approval.question.runId = runId;
+      approval.question.permission = { toolName: "Edit", input: {} };
+      useChatStore.setState({ bySession: { [KEY]: { ...EMPTY_SESSION, messages: [approval] } } });
+    };
+    show("old");
+    act(() => root.render(<QuestionDock />));
+    act(() => buttonByText("拒绝")!.click());
+    expect(buttonByText("拒绝")!.disabled).toBe(true);
+    act(() => show("current"));
+    expect(buttonByText("拒绝")!.disabled).toBe(false);
+    await act(async () => pending.resolve());
+    expect(ipc.answerQuestion).toHaveBeenCalledExactlyOnceWith("old", "req-9", null);
+    expect(cardRows()[0].question?.status).toBe("pending");
+  });
+
   it("a single-select question offers the free-form input; a multi-select one does not", () => {
     act(() => root.render(<QuestionCard message={cardMessage() as never} />));
     expect(container.querySelector("input")).toBeTruthy();
@@ -439,6 +719,24 @@ describe("QuestionCard free-form Other", () => {
     act(() => root.render(<QuestionCard message={message as never} />));
     expect(container.querySelector("input")).toBeNull();
     expect(buttonByText("A")).toBeTruthy();
+  });
+
+  it("keeps identically worded fields distinct and omits a blank optional field", async () => {
+    const message = cardMessage();
+    const city = { ...message.question.questions[0], required: true };
+    message.question.questions = [
+      { ...city, answerKey: "start", header: "出发地" },
+      { ...city, answerKey: "end", header: "目的地" },
+      { ...city, answerKey: "note", header: "备注", required: false },
+    ];
+    act(() => root.render(<QuestionCard message={message} />));
+    await act(async () => buttonByText("A")!.click());
+    expect(container.textContent).toContain("目的地");
+    expect(buttonByText("提交")!.disabled).toBe(true);
+    await act(async () => buttonByText("B")!.click());
+    expect(buttonByText("提交")!.disabled).toBe(false);
+    await act(async () => buttonByText("提交")!.click());
+    expect(ipc.answerQuestion).toHaveBeenCalledWith("run-9", "req-9", { start: "A", end: "B" });
   });
 
   it("an option pick replaces the typed answer (single select)", async () => {

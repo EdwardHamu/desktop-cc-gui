@@ -29,7 +29,7 @@ it("gives the model submenu shared glass without losing flyout geometry or model
       />,
     ));
     const flyout = host.firstElementChild as HTMLElement;
-    for (const name of ["absolute", "left-full", "bottom-0", "z-10", "ml-2", "w-80", "rounded-lg", "p-1", "chat-glass-surface", "bg-transparent"]) {
+    for (const name of ["absolute", "left-full", "bottom-0", "z-10", "ml-2", "w-max", "min-w-[min(320px,var(--flyout-max-width))]", "max-w-[var(--flyout-max-width)]", "rounded-lg", "p-1", "chat-glass-surface", "bg-transparent"]) {
       expect(flyout.classList.contains(name), name).toBe(true);
     }
     expect(flyout.classList.contains("relative")).toBe(false);

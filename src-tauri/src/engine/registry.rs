@@ -3,11 +3,11 @@
 
 use super::reader::READER_SETTLE_GRACE;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Child;
-use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::{oneshot, Mutex as TokioMutex};
 
 // ==================== Process registry ====================
 
@@ -51,8 +51,73 @@ pub struct ChildEntry {
     pub plans: Arc<Mutex<HashMap<String, Value>>>,
 }
 
+/// Launch-time settings of a run parked for a background follow-up turn.
+/// A live process cannot accept new launch flags, so a send whose settings
+/// differ must not be written into it — it falls back to a fresh process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FollowupPrefs {
+    pub workspace: std::path::PathBuf,
+    pub bin: String,
+    pub signature: Option<[u8; 32]>,
+    pub provider_id: Option<String>,
+}
+impl FollowupPrefs {
+    pub(crate) fn can_reuse(&self, next: &Self) -> bool {
+        self.signature.is_some() && self == next
+    }
+}
+
+/// A settled run kept alive for the CLI's self-started follow-up turn.
+pub(crate) struct AwaitingFollowup {
+    session_id: String,
+    pub run_id: String,
+    pub prefs: FollowupPrefs,
+}
+
+struct ParkedTurn {
+    identity: Arc<AwaitingFollowup>,
+    input: Option<oneshot::Sender<FollowupRequest>>,
+}
+
+pub(crate) struct FollowupRequest {
+    pub run_id: String,
+    pub payload: Option<String>,
+    pub stdin: Option<tokio::sync::OwnedMutexGuard<Option<tokio::process::ChildStdin>>>,
+    /// The CLI can consume a complete line before the old turn gives up ownership.
+    pub committed: Arc<std::sync::atomic::AtomicBool>,
+    pub reply: oneshot::Sender<Result<bool, String>>,
+}
+
 #[derive(Default)]
-pub struct ProcessRegistry(pub Mutex<HashMap<String, ChildEntry>>);
+pub struct ProcessRegistry(
+    pub Mutex<HashMap<String, ChildEntry>>,
+    Mutex<HashMap<(String, String), oneshot::Sender<Result<Value, String>>>>,
+    /// native session id -> settled-but-parked run waiting for a background
+    /// task's self-started follow-up turn.
+    Mutex<HashMap<String, ParkedTurn>>,
+    /// Sessions being saved; leases never hold the live-process map across I/O.
+    Mutex<HashSet<String>>,
+    /// CodeBuddy children between turns, excluded from active-run accounting.
+    pub(crate) Mutex<HashMap<String, super::codebuddy::IdleProcess>>,
+    pub(crate) Mutex<HashMap<String, tokio::sync::mpsc::Sender<ToolPermissionDecision>>>,
+);
+
+pub(crate) struct ToolPermissionDecision {
+    pub(crate) request_id: String,
+    pub(crate) allow: bool,
+    pub(crate) reply: oneshot::Sender<Result<(), String>>,
+}
+
+pub(crate) struct SessionEditGuard<'a> {
+    registry: &'a ProcessRegistry,
+    session_id: &'a str,
+}
+
+impl Drop for SessionEditGuard<'_> {
+    fn drop(&mut self) {
+        self.registry.3.lock().unwrap_or_else(|e| e.into_inner()).remove(self.session_id);
+    }
+}
 /// Count in-flight runs, not map entries: one run is keyed twice (run id +
 /// session alias), so `map.len()` would halve the real concurrency limit.
 /// Reservations (pid 0, pre-spawn) count too — a spawn storm must not slip
@@ -67,6 +132,95 @@ pub(crate) fn active_run_count(map: &HashMap<String, ChildEntry>) -> usize {
 /// Two concurrent runs of one session must never evict each other's entries:
 /// an evicted child leaks (no key routes an interrupt to it).
 impl ProcessRegistry {
+    /// Atomically exclude existing/launching turns and new sends to this session.
+    pub(crate) fn begin_session_edit<'a>(&'a self, session_id: &'a str) -> Result<SessionEditGuard<'a>, String> {
+        let map = self.0.lock().map_err(|_| "native session process registry is unavailable".to_string())?;
+        if map.contains_key(session_id) {
+            return Err("native session cannot be edited while a turn is running or launching".into());
+        }
+        let mut edits = self.3.lock().map_err(|_| "native session edit registry is unavailable".to_string())?;
+        if !edits.insert(session_id.to_string()) {
+            return Err("native session save is already in progress".into());
+        }
+        Ok(SessionEditGuard { registry: self, session_id })
+    }
+
+    /// Call under the launch map lock, before inserting the run reservation.
+    pub(crate) fn ensure_session_not_editing(&self, session_id: Option<&str>) -> Result<(), String> {
+        let Some(session_id) = session_id else { return Ok(()); };
+        let edits = self.3.lock().map_err(|_| "native session edit registry is unavailable".to_string())?;
+        if edits.contains(session_id) {
+            return Err("native session is being saved; wait for the save to finish".into());
+        }
+        Ok(())
+    }
+
+    /// 注册答题命令需要等待的 JSON-RPC 回复，并按运行 id 隔离 app-server 连接。
+    pub(crate) fn register_pending_rpc_reply(
+        &self,
+        run_id: &str,
+        request_id: &str,
+    ) -> Result<oneshot::Receiver<Result<Value, String>>, String> {
+        let (sender, receiver) = oneshot::channel();
+        let mut pending = self
+            .1
+            .lock()
+            .map_err(|_| "pending RPC reply state is poisoned".to_string())?;
+        let key = (run_id.to_string(), request_id.to_string());
+        if pending.contains_key(&key) {
+            return Err("a reply is already pending for this RPC request".to_string());
+        }
+        pending.insert(key, sender);
+        Ok(receiver)
+    }
+
+    /// 处理 app-server 读取循环收到的回复。
+    pub(crate) fn resolve_pending_rpc_reply(
+        &self,
+        run_id: &str,
+        request_id: &str,
+        result: Result<Value, String>,
+    ) -> bool {
+        let sender = self
+            .1
+            .lock()
+            .ok()
+            .and_then(|mut pending| pending.remove(&(run_id.to_string(), request_id.to_string())));
+        match sender {
+            Some(sender) => sender.send(result).is_ok(),
+            None => false,
+        }
+    }
+
+    /// 移除写入失败或等待超时的答题请求。
+    pub(crate) fn remove_pending_rpc_reply(&self, run_id: &str, request_id: &str) {
+        if let Ok(mut pending) = self.1.lock() {
+            pending.remove(&(run_id.to_string(), request_id.to_string()));
+        }
+    }
+
+    /// app-server 回合在回复前结束时，唤醒仍在等待的答题命令。
+    pub(crate) fn settle_pending_rpc_replies(&self, run_id: &str) {
+        let pending = match self.1.lock() {
+            Ok(mut pending) => {
+                let keys: Vec<_> = pending
+                    .keys()
+                    .filter(|(pending_run, _)| pending_run.as_str() == run_id)
+                    .cloned()
+                    .collect();
+                keys.into_iter()
+                    .filter_map(|key| pending.remove(&key))
+                    .collect::<Vec<_>>()
+            }
+            Err(_) => return,
+        };
+        for sender in pending {
+            let _ = sender.send(Err(
+                "Codex turn ended before the answer was acknowledged".to_string(),
+            ));
+        }
+    }
+
     /// Clone the entry registered under `key` (run id or session id).
     pub(crate) fn get(&self, key: &str) -> Option<ChildEntry> {
         self.0.lock().ok().and_then(|map| map.get(key).cloned())
@@ -82,27 +236,86 @@ impl ProcessRegistry {
         }
     }
 
+    /// The subset of `run_ids` still mid-turn. Matched on the entry's run
+    /// id, not the map key: after a rekey a run may be keyed only by its
+    /// session id, while the frontend still routes it by run id. A run parked
+    /// for a background follow-up keeps its process but already sent done,
+    /// so it is not live; its follow-up arrives as `turn_resumed`.
+    pub fn live_run_ids(&self, run_ids: &[String]) -> Vec<String> {
+        // One lock at a time: the parked set is read and released before the
+        // process map, so no lock order is introduced between the two.
+        let parked: HashSet<String> = self
+            .2
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .map(|waiting| waiting.identity.run_id.clone())
+            .collect();
+        let map = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let live: HashSet<&str> = map
+            .values()
+            .map(|entry| entry.run_id.as_str())
+            .filter(|run_id| !parked.contains(*run_id))
+            .collect();
+        run_ids
+            .iter()
+            .filter(|run_id| live.contains(run_id.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) async fn answer_tool_permission(
+        &self,
+        run_id: &str,
+        request_id: String,
+        answer: Option<&Value>,
+    ) -> Result<(), String> {
+        let allow = match answer {
+            None => false,
+            Some(value) if *value == serde_json::json!({ "decision": "allow" }) => true,
+            Some(_) => return Err("invalid tool permission decision".into()),
+        };
+        let sender = self.5.lock()
+            .map_err(|_| "tool permission state is poisoned".to_string())?
+            .get(run_id).cloned()
+            .ok_or_else(|| "tool permission request has ended".to_string())?;
+        let (reply, response) = oneshot::channel();
+        sender.send(ToolPermissionDecision { request_id, allow, reply }).await
+            .map_err(|_| "tool permission request has ended".to_string())?;
+        response.await.map_err(|_| "tool permission request has ended".to_string())?
+    }
+
     /// Write one NDJSON control line to a live run's interactive stdin.
     /// Err when the run is unknown, its stdin is already closed, or the
     /// pipe refuses the write — a swallowed failure would leave the CLI
     /// parked while the caller believes the answer landed.
-    pub(crate) async fn write_line(&self, key: &str, line: String) -> Result<(), String> {
-        let stdin = self
-            .get(key)
-            .and_then(|entry| entry.stdin)
-            .ok_or_else(|| "the session is no longer accepting input".to_string())?;
-        let mut guard = stdin.lock().await;
-        let handle = guard
-            .as_mut()
-            .ok_or_else(|| "the session's stdin is already closed".to_string())?;
-        handle
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| format!("write to the session's stdin: {e}"))?;
-        handle
-            .write_all(b"\n")
-            .await
-            .map_err(|e| format!("write to the session's stdin: {e}"))
+    // Capture the pipe before spawning a reply. A turn switch can retire its
+    // run id while the previous frame still holds the write lock.
+    pub(crate) fn write_line(
+        &self,
+        key: &str,
+        line: String,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
+        let stdin = self.get(key).and_then(|entry| entry.stdin);
+        async move {
+            let stdin =
+                stdin.ok_or_else(|| "the session is no longer accepting input".to_string())?;
+            let mut guard = stdin.lock().await;
+            let handle = guard
+                .as_mut()
+                .ok_or_else(|| "the session's stdin is already closed".to_string())?;
+            handle
+                .write_all(line.as_bytes())
+                .await
+                .map_err(|e| format!("write to the session's stdin: {e}"))?;
+            handle
+                .write_all(b"\n")
+                .await
+                .map_err(|e| format!("write to the session's stdin: {e}"))
+        }
     }
 
     /// Close a run's interactive stdin: the CLI treats EOF as the end of the
@@ -170,8 +383,180 @@ impl ProcessRegistry {
             .collect()
     }
 
+    /// Record that `run_id` settled its turn but still waits for the CLI's
+    /// follow-up turn on `session_id`, snapshotting its launch settings so a
+    /// later send can tell whether the live process still matches them.
+    pub(crate) fn set_awaiting_followup(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        prefs: FollowupPrefs,
+    ) -> oneshot::Receiver<FollowupRequest> {
+        let (sender, receiver) = oneshot::channel();
+        if let Ok(mut map) = self.2.lock() {
+            map.insert(
+                session_id.to_string(),
+                ParkedTurn {
+                    input: Some(sender),
+                    identity: Arc::new(AwaitingFollowup {
+                    session_id: session_id.to_string(),
+                    run_id: run_id.to_string(),
+                    prefs,
+                    }),
+                },
+            );
+        }
+        receiver
+    }
+
+    /// Whether `run_id` settled its turn but stays for a background task's
+    /// follow-up turn (see `set_awaiting_followup`).
+    pub fn is_awaiting_followup(&self, run_id: &str) -> bool {
+        self.2
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .any(|waiting| waiting.identity.run_id == run_id)
+    }
+
+    /// The run no longer waits (follow-up arrived, run settled or exited).
+    pub(crate) fn clear_awaiting_followup(&self, run_id: &str) {
+        if let Ok(mut map) = self.2.lock() {
+            map.retain(|_, waiting| waiting.identity.run_id != run_id);
+        }
+    }
+
+    pub(crate) fn awaiting_followup(&self, session_id: &str) -> Option<Arc<AwaitingFollowup>> {
+        let map = self.2.lock().ok()?;
+        let parked = map.get(session_id)?;
+        parked.input.as_ref().map(|_| Arc::clone(&parked.identity))
+    }
+
+    // Keep MCP waiting while the CLI is starting its own reply.
+    pub(crate) fn close_followup_input(&self, run: &str) {
+        if let Ok(mut map) = self.2.lock() {
+            if let Some(parked) = map.values_mut().find(|p| p.identity.run_id == run) {
+                parked.input.take();
+            }
+        }
+    }
+
+    // Compare the exact generation and claim the sender under the same lock.
+    pub(crate) fn take_awaiting_followup(
+        &self,
+        expected: &Arc<AwaitingFollowup>,
+    ) -> Option<oneshot::Sender<FollowupRequest>> {
+        let mut map = self.2.lock().ok()?;
+        let current = map.get_mut(&expected.session_id)?;
+        if !Arc::ptr_eq(&current.identity, expected) {
+            return None;
+        }
+        // Claim only the input. MCP must keep waiting until the reader actually
+        // switches owners, publishes a resumption, or exits.
+        current.input.take()
+    }
+
+    // 由读取器串行切换轮次。只有进程和管道属于旧轮，新轮使用自己的取消标志和回调。
+    pub(crate) fn switch_claude_turn(
+        &self,
+        session: &str,
+        old: &str,
+        new: &str,
+        reuse: bool,
+    ) -> Result<ChildEntry, String> {
+        let mut map = self.0.lock().map_err(|e| e.to_string())?;
+        let previous = map.get(old).ok_or("CCGUI_FOLLOWUP_CHANGED")?.clone();
+        let mut next = map.get(new).ok_or("CCGUI_FOLLOWUP_CHANGED")?.clone();
+        if previous.killed.load(std::sync::atomic::Ordering::SeqCst)
+            || next.killed.load(std::sync::atomic::Ordering::SeqCst)
+            || map.get(session).is_none_or(|e| e.run_id != old)
+        {
+            return Err("CCGUI_FOLLOWUP_CHANGED".into());
+        }
+        if reuse {
+            next.child = previous.child;
+            next.pid = previous.pid;
+            next.stdin = previous.stdin;
+            next.reader_abort = previous.reader_abort;
+            map.retain(|_, entry| entry.run_id != old);
+            map.insert(new.to_string(), next.clone());
+            let mut senders = self.5.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sender) = senders.remove(old) {
+                senders.insert(new.to_string(), sender);
+            }
+        }
+        map.insert(session.to_string(), next.clone());
+        drop(map);
+        self.clear_awaiting_followup(old);
+        Ok(next)
+    }
+
+    pub(crate) fn release_claude_session(&self, session: &str, run: &str) {
+        if let Ok(mut map) = self.0.lock() {
+            if session != run && map.get(session).is_some_and(|e| e.run_id == run) {
+                map.remove(session);
+            }
+        }
+    }
+
+    pub(crate) fn close_idle_codebuddy(&self, session_id: &str) {
+        let Ok(active) = self.0.lock() else { return };
+        if active.contains_key(session_id) {
+            return;
+        }
+        if let Ok(mut idle) = self.4.lock() {
+            if let Some(parked) = idle.get_mut(session_id) {
+                parked.resume.take();
+            }
+        }
+    }
+
+    pub(crate) async fn retire_codebuddy(&self, session_id: &str) -> Result<(), String> {
+        let exited = self.4.lock().ok().and_then(|mut pool| {
+            let parked = pool.get_mut(session_id)?;
+            parked.resume.take();
+            Some(parked.exited.clone())
+        });
+        if let Some(mut exited) = exited {
+            tokio::time::timeout(READER_SETTLE_GRACE, exited.changed())
+                .await
+                .map_err(|_| "Timed out waiting for the CodeBuddy process to exit")?
+                .ok();
+        }
+        Ok(())
+    }
+
+    /// Move a parked child into the reserved run while both maps are locked.
+    /// Shutdown and interrupt can always find the child in one of the maps.
+    pub(crate) fn activate_codebuddy(&self, run_id: &str, session_id: &str, child: &ChildEntry) -> bool {
+        let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = self.4.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(reserved) = active.get(run_id).cloned() else {
+            return false;
+        };
+        if !idle.get(session_id).is_some_and(|parked| parked.entry.pid == child.pid) {
+            return false;
+        }
+        let entry = ChildEntry {
+            child: child.child.clone(),
+            pid: child.pid,
+            stdin: child.stdin.clone(),
+            ..reserved
+        };
+        for key in [run_id, session_id] {
+            if let Some(reserved) = active.get_mut(key).filter(|entry| entry.run_id == run_id) {
+                *reserved = entry.clone();
+            }
+        }
+        idle.remove(session_id);
+        true
+    }
+
     pub(crate) fn insert(&self, key: String, entry: ChildEntry) {
         if let Ok(mut map) = self.0.lock() {
+            for reserved in map.values_mut().filter(|reserved| reserved.pid == 0 && reserved.run_id == entry.run_id) {
+                *reserved = entry.clone();
+            }
             map.insert(key, entry);
         }
     }
@@ -214,9 +599,8 @@ impl ProcessRegistry {
         }
     }
 
-    /// Drop a pre-spawn run-id reservation after a failed launch. Only the
-    /// placeholder (no child, pid 0) is removed — a registered run, real or
-    /// virtual, is never touched.
+    /// Drop a failed launch's reservation and its preassigned session aliases.
+    /// Registered real/virtual runs must remain interruptible.
     pub(crate) fn remove_reservation(&self, key: &str) {
         if let Ok(mut map) = self.0.lock() {
             let reserved = map
@@ -224,7 +608,7 @@ impl ProcessRegistry {
                 .map(|entry| entry.child.is_none() && entry.pid == 0)
                 .unwrap_or(false);
             if reserved {
-                map.remove(key);
+                map.retain(|_, entry| entry.run_id != key || entry.pid != 0 || entry.child.is_some());
             }
         }
     }
@@ -296,11 +680,26 @@ impl ProcessRegistry {
             Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
         )> = match self.0.lock() {
             Ok(map) => {
+                let mut idle = self.4.lock().unwrap_or_else(|e| e.into_inner());
+                let parked = idle.iter_mut().filter_map(|(session, process)| {
+                    if session != key && process.entry.run_id != key {
+                        return None;
+                    }
+                    process.resume.take();
+                    Some(&process.entry)
+                });
                 let mut seen_pids = std::collections::HashSet::new();
                 map.iter()
                     .filter(|(k, e)| *k == key || e.run_id == key)
-                    .filter(|(_, e)| seen_pids.insert(e.pid))
-                    .map(|(_, e)| {
+                    .map(|(_, entry)| entry)
+                    .chain(parked)
+                    .filter(|entry| {
+                        // A parked child may be handing off to a pid-0 reservation.
+                        // Mark both before releasing the registry locks.
+                        entry.killed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        seen_pids.insert(entry.pid)
+                    })
+                    .map(|e| {
                         (
                             e.pid,
                             e.run_id.clone(),
@@ -354,9 +753,15 @@ impl ProcessRegistry {
     pub fn kill_all(&self) {
         // Blocking lock on the teardown path: skipping children because the
         // lock was briefly contended would leak engine processes.
-        let mut entries: Vec<ChildEntry> = match self.0.lock() {
-            Ok(mut map) => map.drain().map(|(_, e)| e).collect(),
-            Err(poisoned) => poisoned.into_inner().drain().map(|(_, e)| e).collect(),
+        let mut entries: Vec<ChildEntry> = {
+            let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut idle = self.4.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in map.values() {
+                entry.killed.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            map.drain().map(|(_, entry)| entry)
+                .chain(idle.drain().map(|(_, process)| process.entry))
+                .collect()
         };
         // rekey keys one child under BOTH its session id and run id:
         // de-duplicate by pid or the sweep signals the same process group
@@ -388,7 +793,10 @@ impl Drop for ProcessRegistry {
         // &mut self makes locking unnecessary; poisoning must not skip the
         // kill sweep either (a panicked run leaves live children).
         let map = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
-        let mut entries: Vec<ChildEntry> = map.drain().map(|(_, e)| e).collect();
+        let idle = self.4.get_mut().unwrap_or_else(|e| e.into_inner());
+        let mut entries: Vec<ChildEntry> = map.drain().map(|(_, entry)| entry)
+            .chain(idle.drain().map(|(_, process)| process.entry))
+            .collect();
         // Same double-keying as kill_all: signal each process group once.
         entries.sort_by_key(|e| e.pid);
         entries.dedup_by_key(|e| e.pid);
@@ -468,6 +876,33 @@ pub(crate) fn next_virtual_pid() -> u32 {
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
+    /// A send on a session whose process idles for a background follow-up
+    /// retires that process exactly once; any other session is untouched, and
+    /// a run that settled or resumed no longer counts as idle.
+    #[test]
+    fn awaiting_followup_is_taken_once_per_session_and_cleared_by_run() {
+        let registry = ProcessRegistry::default();
+        let prefs = || FollowupPrefs {
+            workspace: Default::default(),
+            bin: "claude".into(),
+            signature: Some([0; 32]),
+            provider_id: None,
+        };
+        registry.set_awaiting_followup("s-1", "run-1", prefs());
+        registry.set_awaiting_followup("s-2", "run-2", prefs());
+
+        let waiting = registry.awaiting_followup("s-1").unwrap();
+        assert_eq!(waiting.run_id, "run-1");
+        assert!(registry.take_awaiting_followup(&waiting).is_some());
+        assert!(registry.take_awaiting_followup(&waiting).is_none());
+        assert!(registry.awaiting_followup("s-1").is_none());
+        assert!(registry.is_awaiting_followup("run-1"));
+        assert!(registry.awaiting_followup("unknown").is_none());
+
+        registry.clear_awaiting_followup("run-2");
+        assert!(registry.awaiting_followup("s-2").is_none());
+    }
 
     /// rekey must COPY (not move) so both the session-id and run-id keys
     /// route an interrupt to the same process. A resume whose
@@ -638,6 +1073,104 @@ mod registry_tests {
             "stop left process-tree survivors alive: {alive:?}"
         );
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codebuddy_stop_kills_child_during_handoff() {
+        let registry = Arc::new(ProcessRegistry::default());
+        let child = tokio::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut parked = stub_entry("parked", child.id().unwrap());
+        let child = Arc::new(TokioMutex::new(child));
+        parked.child = Some(Arc::clone(&child));
+        let (_, exited) = tokio::sync::watch::channel(());
+        registry.4.lock().unwrap().insert(
+            "session".into(),
+            super::super::codebuddy::IdleProcess {
+                entry: parked,
+                signature: [0; 32],
+                resume: None,
+                exited,
+                parked_at: std::time::Instant::now(),
+            },
+        );
+        let reservation = stub_entry("next", 0);
+        registry.insert("next".into(), reservation.clone());
+        registry.insert_alias("session".into(), reservation.clone());
+
+        assert!(registry.kill("session"));
+        assert!(reservation.killed.load(std::sync::atomic::Ordering::SeqCst));
+        let status = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            async { child.lock().await.wait().await.unwrap() },
+        )
+        .await
+        .expect("the parked child must exit before the handoff finishes");
+        assert!(!status.success());
+        registry.4.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn closing_codebuddy_tab_does_not_cancel_an_active_or_reserved_run() {
+        let registry = ProcessRegistry::default();
+        let active = stub_entry("run", 0);
+        registry.insert("run".into(), active.clone());
+        registry.insert_alias("session".into(), active.clone());
+        let (resume, _next) = tokio::sync::oneshot::channel();
+        let (_, exited) = tokio::sync::watch::channel(());
+        registry.4.lock().unwrap().insert(
+            "session".into(),
+            super::super::codebuddy::IdleProcess {
+                entry: stub_entry("parked", 1),
+                signature: [0; 32],
+                resume: Some(resume),
+                exited,
+                parked_at: std::time::Instant::now(),
+            },
+        );
+        registry.close_idle_codebuddy("session");
+        assert!(!active.killed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(registry.4.lock().unwrap()["session"].resume.is_some());
+        registry.remove_run_if_pid("run", 0);
+        registry.close_idle_codebuddy("session");
+        assert!(registry.4.lock().unwrap().remove("session").unwrap().resume.is_none());
+    }
+
+    #[test]
+    fn full_codebuddy_idle_pool_retires_only_the_longest_idle_process() {
+        use super::super::codebuddy::{make_room_for_idle, IdleProcess, MAX_IDLE_PROCESSES};
+        let start = std::time::Instant::now();
+        let mut receivers = Vec::new();
+        let mut pool = HashMap::new();
+        let mut park = |pool: &mut HashMap<String, IdleProcess>, session: &str, age: u64, live: bool| {
+            let (resume, next) = tokio::sync::oneshot::channel();
+            receivers.push(next);
+            let (_, exited) = tokio::sync::watch::channel(());
+            pool.insert(session.to_string(), IdleProcess {
+                entry: stub_entry(session, 1),
+                signature: [0; 32],
+                resume: live.then_some(resume),
+                exited,
+                parked_at: start - std::time::Duration::from_secs(age),
+            });
+        };
+        // Already handed off: older than all, but no longer counts or gets picked.
+        park(&mut pool, "handing-off", 99, false);
+        for (index, session) in ["old", "mid", "new"].into_iter().enumerate() {
+            park(&mut pool, session, 30 - index as u64 * 10, true);
+        }
+        assert_eq!(MAX_IDLE_PROCESSES, 3);
+        make_room_for_idle(&mut pool);
+        let live = ["handing-off", "old", "mid", "new"].map(|session| pool[session].resume.is_some());
+        assert_eq!(live, [false, false, true, true]);
+        // Below the cap nothing else is retired.
+        make_room_for_idle(&mut pool);
+        assert!(pool["mid"].resume.is_some() && pool["new"].resume.is_some());
+    }
+
     fn stub_entry(run_id: &str, pid: u32) -> ChildEntry {
         ChildEntry {
             child: None,
@@ -651,9 +1184,107 @@ mod registry_tests {
         }
     }
 
+    #[test]
+    fn live_run_ids_answers_by_run_id_under_either_key() {
+        let registry = ProcessRegistry::default();
+        registry.insert("run-a".into(), stub_entry("run-a", 101));
+        // After a rekey only the session alias remains; it still carries the
+        // run id the frontend routes by.
+        registry.insert_alias("session-b".into(), stub_entry("run-b", 102));
+        let asked = ["run-a", "run-b", "run-gone"].map(String::from);
+        assert_eq!(registry.live_run_ids(&asked), ["run-a", "run-b"]);
+        registry.remove_run_if_pid("run-a", 101);
+        assert_eq!(registry.live_run_ids(&asked), ["run-b"]);
+        // Parked for a background follow-up: the process lives on, but its
+        // turn already sent done — an observer that missed it must recover.
+        let prefs = FollowupPrefs {
+            workspace: Default::default(),
+            bin: "claude".into(),
+            signature: Some([0; 32]),
+            provider_id: None,
+        };
+        registry.set_awaiting_followup("session-b", "run-b", prefs);
+        assert!(registry.live_run_ids(&asked).is_empty());
+        registry.clear_awaiting_followup("run-b");
+        assert_eq!(registry.live_run_ids(&asked), ["run-b"]);
+    }
+
+    #[test]
+    fn session_edit_lease_blocks_only_its_session_until_dropped() {
+        let registry = ProcessRegistry::default();
+        registry.insert("other-run".into(), stub_entry("other-run", 101));
+        let edit = registry.begin_session_edit("edited").unwrap();
+        assert!(registry.ensure_session_not_editing(Some("edited")).is_err());
+        assert!(registry.begin_session_edit("edited").is_err());
+        registry.ensure_session_not_editing(Some("other")).unwrap();
+        registry.ensure_session_not_editing(None).unwrap();
+        assert!(registry.get("other-run").is_some());
+        assert!(registry.0.try_lock().is_ok(), "remote I/O must not hold the process map lock");
+        drop(edit);
+        registry.ensure_session_not_editing(Some("edited")).unwrap();
+        assert!(registry.begin_session_edit("edited").is_ok());
+    }
+
+    #[test]
+    fn session_edit_lease_rejects_live_and_launching_turns() {
+        let registry = ProcessRegistry::default();
+        registry.insert_alias("edited".into(), stub_entry("live-run", 101));
+        assert!(registry.begin_session_edit("edited").is_err());
+        registry.remove_run_if_pid("live-run", 101);
+        registry.insert("launching-run".into(), stub_entry("launching-run", 0));
+        registry.insert_alias("edited".into(), stub_entry("launching-run", 0));
+        assert!(registry.begin_session_edit("edited").is_err());
+        registry.remove_reservation("launching-run");
+        assert!(registry.begin_session_edit("edited").is_ok());
+    }
+
+    #[test]
+    fn unrelated_launch_does_not_block_editing_a_stopped_session() {
+        let registry = ProcessRegistry::default();
+        registry.insert("other-run".into(), stub_entry("other-run", 0));
+        registry.insert_alias("other-session".into(), stub_entry("other-run", 0));
+        let edit = registry.begin_session_edit("edited").unwrap();
+        assert!(registry.begin_session_edit("other-session").is_err());
+        assert!(registry.ensure_session_not_editing(Some("edited")).is_err());
+        registry.ensure_session_not_editing(Some("another-session")).unwrap();
+        drop(edit);
+        assert!(registry.begin_session_edit("edited").is_ok());
+    }
+
+    #[test]
+    fn launch_session_alias_upgrades_and_failed_launch_releases_its_edit_block() {
+        let registry = ProcessRegistry::default();
+        registry.insert("launch".into(), stub_entry("launch", 0));
+        registry.insert_alias("edited".into(), stub_entry("launch", 0));
+        registry.insert("launch".into(), stub_entry("launch", 101));
+        assert_eq!(registry.get("edited").unwrap().pid, 101);
+        registry.remove_run_if_pid("launch", 101);
+        registry.insert("failed".into(), stub_entry("failed", 0));
+        registry.insert_alias("edited".into(), stub_entry("failed", 0));
+        registry.remove_reservation("failed");
+        assert!(registry.get("edited").is_none());
+        assert!(registry.begin_session_edit("edited").is_ok());
+    }
+
     /// The concurrency limit counts RUNS, not map entries: a run keyed
     /// under both its run id and its session alias is one run — an entry
     /// count halved the real ceiling (16 felt like 8).
+    #[test]
+    fn at_capacity_only_the_replaced_session_can_borrow_a_slot() {
+        let registry = ProcessRegistry::default();
+        registry.insert("session".into(), stub_entry("old", 101));
+        for n in 1..super::super::MAX_CONCURRENT_RUNS {
+            let id = format!("run-{n}");
+            registry.insert(id.clone(), stub_entry(&id, 0));
+        }
+        let reserve =
+            |id, old| super::super::reserve_chat_run(&registry, "claude", Some("session"), id, false, old);
+        assert!(reserve("new", None).is_err());
+        assert!(reserve("new", Some("other")).is_err());
+        assert!(reserve("new", Some("old")).is_ok());
+        assert!(reserve("racing", Some("old")).is_err());
+    }
+
     #[test]
     fn active_run_count_dedupes_session_alias_keys() {
         let registry = ProcessRegistry::default();

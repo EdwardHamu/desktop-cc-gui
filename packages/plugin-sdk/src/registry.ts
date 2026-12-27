@@ -91,6 +91,13 @@ export interface ComposerStatusItemDef {
   order?: number;
 }
 
+/** Persistent viewport content. The host does not control its placement. */
+export interface OverlayDef {
+  id: string;
+  component: ComponentType;
+  order?: number;
+}
+
 /** Command palette entry (plan §4.2 #9). */
 export interface CommandDef {
   id: string;
@@ -118,11 +125,29 @@ export interface SessionMenuItemDef {
   run: (target: SessionMenuTarget) => void;
 }
 
+/** The file link the user right-clicked, not the active editor or workspace.
+ * `path` preserves the link text; `resolvedPath` is re-resolved before run.
+ * The host never dispatches run with a null resolvedPath. */
+export interface FileLinkMenuTarget {
+  readonly path: string;
+  readonly resolvedPath: string | null;
+  readonly workspacePath: string;
+}
+
+/** Chat file-link actions, rendered after Open File and before the selected
+ * external editor. order sorts only plugin entries; ties use scoped ids. */
+export interface FileLinkMenuItemDef {
+  id: string;
+  label: (target: FileLinkMenuTarget) => string;
+  icon?: ComponentType<{ className?: string }>;
+  visible?: (target: FileLinkMenuTarget) => boolean;
+  run: (target: FileLinkMenuTarget) => void | Promise<void>;
+  order?: number;
+}
+
 /** Markdown pipeline contributions (plan §4.2 #5): extra remark/rehype
- *  plugins and react-markdown component overrides, merged over the host
- *  defaults at render time. remark/rehype arrays are typed loosely — plugin
- *  bundles can't share the host's unified type identities across a blob
- *  import. */
+ * plugins and react-markdown component overrides, merged over host defaults.
+ * Arrays are loosely typed because blob bundles cannot share host types. */
 export interface MarkdownRendererDef {
   id: string;
   remarkPlugins?: unknown[];
@@ -153,6 +178,29 @@ export interface TimelineRowRendererDef {
   component: ComponentType<{ row: { kind: string } }>;
 }
 
+export type WorkspaceMenuStatusTone = "success" | "muted";
+
+export interface WorkspaceMenuLabel {
+  text: string;
+  status?: { text: string; tone: WorkspaceMenuStatusTone };
+}
+
+export type WorkspaceMenuLabelValue = string | WorkspaceMenuLabel;
+
+/** Sidebar workspace row context-menu entry (generic extension point). The
+ *  host renders its builtin entries (别名 / 归档) first and appends registry
+ *  entries after a separator; an owner decides per workspace what it shows. */
+export interface WorkspaceMenuItemDef {
+  id: string;
+  /** Resolved at menu-open time; receives the workspace the user right-clicked. */
+  label: (ctx: { workspaceId: string; archived: boolean }) => WorkspaceMenuLabelValue;
+  icon?: ComponentType<{ className?: string }>;
+  /** Hidden when false; lets an owner scope its entry to some workspaces. */
+  visible?: (ctx: { workspaceId: string; archived: boolean }) => boolean;
+  onSelect: (ctx: { workspaceId: string; archived: boolean }) => void;
+  order?: number;
+}
+
 /** Home sidebar nav entry (0.3.12): one row under the builtin 自动化 entry,
  *  rendering through the same chrome as the builtin nav items. `onOpen`
  *  typically opens the plugin's center tab (ctx.ui.openCenterTab). */
@@ -161,6 +209,11 @@ export interface SidebarNavEntryDef {
   label: () => string;
   icon?: ComponentType<{ className?: string }>;
   order?: number;
+  /** Optional trailing count pill (0.3.22). Evaluated on every render; the
+   *  host renders it only when the value is neither null nor an empty string.
+   *  A throwing getter is treated as "no badge" so one plugin can't break the
+   *  sidebar. Re-registering the same key refreshes it (registry upsert). */
+  badge?: () => string | number | null;
   onOpen: () => void;
 }
 
@@ -174,6 +227,18 @@ export interface CenterTabDef {
   icon?: ComponentType<{ className?: string }>;
   component: ComponentType;
   order?: number;
+}
+
+/** A tool a plugin offers the MCP server (0.3.28). The server lists it under
+ *  `name` and the desktop window runs it when a client calls it. */
+export interface McpToolEntry {
+  id: string;
+  /** `<pluginId>__<key>`: what MCP clients call it. */
+  name: string;
+  pluginName: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  run: (args: Record<string, unknown>) => Promise<unknown>;
 }
 
 // ---------------------------------------------------------------------------
@@ -243,11 +308,17 @@ export const statusBarRegistry = new Registry<StatusBarItemDef>();
 /** Composer status-row item registry (0.3.9). */
 export const composerStatusRegistry = new Registry<ComposerStatusItemDef>();
 
+/** Non-modal viewport mounts, independent of the current route. */
+export const overlayRegistry = new Registry<OverlayDef>();
+
 /** Command palette registry (plan §4.2 #9). */
 export const commandRegistry = new Registry<CommandDef>();
 
 /** Sidebar session context-menu item registry. */
 export const sessionMenuRegistry = new Registry<SessionMenuItemDef>();
+
+/** Chat file-link context-menu contributions (0.3.23). */
+export const fileLinkMenuRegistry = new Registry<FileLinkMenuItemDef>();
 
 /** Markdown pipeline registry (plan §4.2 #5). */
 export const markdownRegistry = new Registry<MarkdownRendererDef>();
@@ -258,12 +329,16 @@ export const pageRegistry = new Registry<PageDef>();
 /** Chat timeline row renderer registry (plan §4.2 #5). */
 export const timelineRowRegistry = new Registry<TimelineRowRendererDef>();
 
+/** Sidebar workspace row context-menu registry (generic extension point). */
+export const workspaceMenuRegistry = new Registry<WorkspaceMenuItemDef>();
 /** Home sidebar nav entries (0.3.12); rendered after the builtin 自动化 row. */
 export const sidebarNavRegistry = new Registry<SidebarNavEntryDef>();
 
 /** Center-area tab definitions (0.3.12). */
 export const centerTabRegistry = new Registry<CenterTabDef>();
 export const conversationModeRegistry = new Registry<ConversationModeDef>();
+/** Tools plugins offer the MCP server (0.3.28). */
+export const mcpToolRegistry = new Registry<McpToolEntry>();
 
 // ---------------------------------------------------------------------------
 // 注册表 id / 排序辅助

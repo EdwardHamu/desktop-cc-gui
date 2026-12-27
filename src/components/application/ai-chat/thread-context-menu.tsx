@@ -3,8 +3,13 @@ import type { TFunction } from "i18next";
 import Archive from "lucide-react/dist/esm/icons/archive";
 import Columns2 from "lucide-react/dist/esm/icons/columns-2";
 import Copy from "lucide-react/dist/esm/icons/copy";
+import FilePenLine from "lucide-react/dist/esm/icons/file-pen-line";
+import FolderOpen from "lucide-react/dist/esm/icons/folder-open";
+import Link2 from "lucide-react/dist/esm/icons/link-2";
+import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import Pencil from "lucide-react/dist/esm/icons/pencil";
 import Rows2 from "lucide-react/dist/esm/icons/rows-2";
+import SquareTerminal from "lucide-react/dist/esm/icons/square-terminal";
 import Trash2 from "lucide-react/dist/esm/icons/trash-2";
 import {
   sessionMenuRegistry,
@@ -15,6 +20,10 @@ import {
 import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import type { ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 import { openSessionBeside, sessionFromThreadId } from "@/features/chat/split/store";
+import { claudeResumeCommand } from "@/features/chat/claude-resume-command";
+import { useChatStore } from "@/features/chat/store";
+import { isCompressedCodexSession } from "@/lib/session-file";
+import { isWeb } from "@/lib/platform";
 
 export interface ThreadMenuState {
   x: number;
@@ -43,16 +52,18 @@ function parseThreadTarget(threadId: string): SessionMenuTarget | null {
     : null;
 }
 
-/** Host entries: rename/copy in one group, delete in its own (separated) group. */
+/** Host session actions in one group; destructive deletion stays separate. */
 function buildHostSections({
   threadId,
   isDraft,
+  compressed,
   t,
   onThreadAction,
   onCopyId,
 }: {
   threadId: string;
   isDraft: boolean;
+  compressed: boolean;
   t: TFunction;
   onThreadAction?: (id: string, action: ThreadAction) => void;
   onCopyId?: (id: string) => void;
@@ -75,6 +86,48 @@ function buildHostSections({
     });
   }
   if (onThreadAction && !isDraft) {
+    const target = parseThreadTarget(threadId);
+    if (target && claudeResumeCommand(target.engine, target.sessionId)) {
+      actions.push({
+        id: "copy-claude-resume",
+        label: t("chat.copyClaudeResume"),
+        icon: <SquareTerminal className="size-4" aria-hidden />,
+        // Claude resumes by ID from any directory but keeps working in the current one.
+        title: t("chat.copyClaudeResumeHint"),
+        onSelect: () => onThreadAction(threadId, "copyClaudeResume"),
+      });
+    }
+    actions.push({
+      id: "copy-path",
+      label: t("chat.copySessionPath"),
+      icon: <Link2 className="size-4" aria-hidden />,
+      onSelect: () => onThreadAction(threadId, "copyPath"),
+    });
+    // Web access would open the file manager on the host, out of the remote user's sight.
+    if (!isWeb) {
+      actions.push({
+        id: "reveal",
+        label: t("chat.revealSessionFile"),
+        icon: <FolderOpen className="size-4" aria-hidden />,
+        onSelect: () => onThreadAction(threadId, "reveal"),
+      });
+    }
+    if (parseThreadTarget(threadId)?.engine !== "agy") {
+      actions.push({
+        id: "edit-session",
+        disabled: compressed,
+        title: compressed ? t("chat.sessionEditCompressed") : undefined,
+        label: t("chat.editSession"),
+        icon: <FilePenLine className="size-4" aria-hidden />,
+        onSelect: () => onThreadAction(threadId, "edit"),
+      });
+    }
+    actions.push({
+      id: "refresh-rendering",
+      label: t("chat.refreshSessionRendering"),
+      icon: <RefreshCw className="size-4" aria-hidden />,
+      onSelect: () => onThreadAction(threadId, "refresh"),
+    });
     actions.push({
       id: "archive",
       label: t("chat.archiveSession"),
@@ -157,7 +210,13 @@ export function ThreadContextMenu({
   const pluginDefs = useRegistry(sessionMenuRegistry);
   const isDraft = menu.threadId.startsWith("new:");
 
+  const compressed = useChatStore((state) =>
+    state.sessions.some((session) =>
+      "codex/" + session.sessionId === menu.threadId && isCompressedCodexSession(session),
+    ),
+  );
   const hostSections = buildHostSections({
+    compressed,
     threadId: menu.threadId,
     isDraft,
     t,

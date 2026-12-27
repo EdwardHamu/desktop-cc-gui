@@ -4,9 +4,8 @@
 # - `build-windows-artifact.yml` builds an unsigned NSIS exe and leaves it as
 #   a run artifact (CI smoke check, no release).
 # - `release.yml` runs the full signed multi-platform updater release.
-# - This workflow sits between them: a signed-free, Windows-only release for
-#   the fork's own distribution line, with sccache + rust-cache so repeat runs
-#   stay cheap.
+# - This Windows-only workflow uses the same Authenticode providers as
+#   release.yml, but skips updater artifacts and keeps sccache + rust-cache.
 #
 # Migrated from the pre-rebase npm workflow: dependency install, the build
 # command and the tauri invocation now go through pnpm (the repo is a pnpm
@@ -77,38 +76,97 @@ jobs:
         uses: mozilla-actions/sccache-action@v0.0.10
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Prefetch NSIS toolchain
+        shell: pwsh
+        run: ./scripts/prefetch-tauri-nsis.ps1
+
+      - name: Configure Windows code signing
+        id: winsign
+        shell: pwsh
+        env:
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT || secrets.AZURE_SIGNING_ENDPOINT }}
+          WINDOWS_CERTIFICATE_PFX_B64: ${{ secrets.WINDOWS_CERTIFICATE_PFX_B64 }}
+          WINDOWS_CERTIFICATE_THUMBPRINT: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT || secrets.WINDOWS_CERTIFICATE_THUMBPRINT }}
+        run: |
+          $mode = 'none'
+          if ($env:WINDOWS_CERTIFICATE_THUMBPRINT) { $mode = 'thumbprint' }
+          if ($env:WINDOWS_CERTIFICATE_PFX_B64) { $mode = 'pfx' }
+          if ($env:AZURE_SIGNING_ENDPOINT) { $mode = 'azure' }
+          "mode=$mode" >> $env:GITHUB_OUTPUT
+          if ($mode -eq 'none') {
+            Write-Output "::warning::No Authenticode provider configured. Building an unsigned installer (see scripts/windows-sign.ps1)"
+          }
+          if ($mode -eq 'pfx') {
+            $pfx = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_PFX_B64))
+            "WINDOWS_CERTIFICATE_PFX=$pfx" >> $env:GITHUB_ENV
+          }
+          if ($mode -eq 'azure') {
+            cargo install trusted-signing-cli --locked
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          # This fork ships only the installer, not Tauri updater artifacts.
+          $config = @{
+            build = @{ beforeBuildCommand = 'pnpm build' }
+            bundle = @{ createUpdaterArtifacts = $false }
+          }
+          if ($mode -ne 'none') {
+            $script = Join-Path $env:GITHUB_WORKSPACE 'scripts/windows-sign.ps1'
+            $config.bundle.windows = @{ signCommand = @{
+              cmd = 'pwsh'
+              args = @('-NonInteractive', '-File', $script, '%1')
+            } }
+          }
+          $path = Join-Path $env:RUNNER_TEMP 'tauri.windows.release.conf.json'
+          $config | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $path -Encoding utf8NoBOM
+          "config=$path" >> $env:GITHUB_OUTPUT
 
       - name: Build Windows installer
         shell: pwsh
         env:
           NODE_OPTIONS: "--max-old-space-size=8192"
+          SIGN_CONFIG: ${{ steps.winsign.outputs.config }}
+          AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT || secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT || secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ vars.AZURE_SIGNING_PROFILE || secrets.AZURE_SIGNING_PROFILE }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          WINDOWS_CERTIFICATE_THUMBPRINT: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT || secrets.WINDOWS_CERTIFICATE_THUMBPRINT }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL || secrets.WINDOWS_TIMESTAMP_URL }}
         run: |
-          # Keep the override in a file so PowerShell does not strip JSON quotes.
-          $releaseConfigPath = Join-Path $env:RUNNER_TEMP "tauri.windows.release.conf.json"
-          @'
-          {
-            "build": {
-              "beforeBuildCommand": "pnpm build"
-            },
-            "bundle": {
-              "createUpdaterArtifacts": false
-            }
-          }
-          '@ | Set-Content -Path $releaseConfigPath -Encoding utf8
+          pnpm exec tauri build --config src-tauri/tauri.windows.conf.json --config $env:SIGN_CONFIG --bundles nsis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          pnpm exec tauri build --config src-tauri/tauri.windows.conf.json --config $releaseConfigPath --bundles nsis --no-sign
-
-      - name: Collect EXE artifact
+      - name: Verify and collect EXE artifact
         shell: pwsh
+        env:
+          SIGN_MODE: ${{ steps.winsign.outputs.mode }}
         run: |
           $installers = @(Get-ChildItem src-tauri/target/release/bundle/nsis -Filter "*-setup.exe" -File)
-          if ($installers.Count -eq 0) {
-            Write-Error "No NSIS installer produced under src-tauri/target/release/bundle/nsis"
-            exit 1
+          if ($installers.Count -ne 1) { throw "Expected one NSIS installer, found $($installers.Count)" }
+          $installer = $installers[0]
+
+          # Tauri restores the unsigned main exe in target/release. Check what ships.
+          $out = Join-Path $env:RUNNER_TEMP 'unpacked-nsis'
+          7z x -y "-o$out" $installer.FullName | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7-Zip could not unpack $($installer.Name)" }
+          $inner = @(Get-ChildItem -LiteralPath $out -Recurse -Filter *.exe -File)
+          foreach ($required in @('ccgui-next.exe', 'ccgui-computer-use.exe')) {
+            if ($inner.Name -notcontains $required) { throw "$($installer.Name) does not contain $required" }
+          }
+          if ($env:SIGN_MODE -ne 'none') {
+            foreach ($file in (@($installer) + $inner)) {
+              $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+              if ($signature.Status -ne 'Valid') { throw "Invalid signature on $($file.Name): $($signature.Status)" }
+            }
           }
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
-          Copy-Item $installers[0].FullName release-artifacts/
+          Copy-Item -LiteralPath $installer.FullName -Destination release-artifacts/
 
       - name: Get version
         id: version

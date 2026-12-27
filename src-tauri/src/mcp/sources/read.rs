@@ -93,7 +93,7 @@ pub(super) fn strip_jsonc(text: &str) -> Option<String> {
     Some(trimmed)
 }
 
-pub(super) fn read_json_source(source: &Source, path: &Path) -> Result<Vec<McpConfigEntry>, McpError> {
+pub(crate) fn read_json_source(source: &Source, path: &Path) -> Result<Vec<McpConfigEntry>, McpError> {
     let raw = read_text(path)?;
     let version = file_hash(raw.as_bytes());
     let is_jsonc = is_jsonc(path);
@@ -107,8 +107,8 @@ pub(super) fn read_json_source(source: &Source, path: &Path) -> Result<Vec<McpCo
         return Ok(entries);
     };
     for (name, raw_spec) in servers {
-        let name = name.trim();
-        if name.is_empty() {
+        let name = super::entry_name_for_source(source.id, name);
+        if name.trim().is_empty() {
             continue;
         }
         let Some(spec_object) = raw_spec.as_object() else {
@@ -119,7 +119,7 @@ pub(super) fn read_json_source(source: &Source, path: &Path) -> Result<Vec<McpCo
     Ok(entries)
 }
 
-pub(super) fn is_jsonc(path: &Path) -> bool {
+pub(crate) fn is_jsonc(path: &Path) -> bool {
     path.extension()
         .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("jsonc"))
         .unwrap_or(false)
@@ -155,6 +155,7 @@ pub(super) fn build_entry(
         name: name.to_string(),
         source: source.id.to_string(),
         scope: source.scope.to_string(),
+        workspace_file: crate::mcp::source_in_workspace(source.id),
         path: path.to_string_lossy().into_owned(),
         format: source.format.to_string(),
         enabled: entry_enabled(source, spec_object),
@@ -168,6 +169,10 @@ pub(super) fn build_entry(
         readonly_reason: spec.readonly_reason.map(str::to_string),
         readonly_reason_code,
         version: version.to_string(),
+        entry_version: crate::mcp::config::json_entry_version(spec_object),
+        launch_mode: crate::mcp::launch::EAGER.to_string(),
+        launch_mode_unsupported: None,
+        ..McpConfigEntry::default()
     }
 }
 
@@ -234,7 +239,7 @@ fn entry_enabled(source: &Source, spec_object: &Map<String, Value>) -> bool {
 
 /// Grok：`[mcp_servers.<name>]`；用户级的 `disabled_mcp_servers` 列表按名称
 /// 停用（对项目级条目同样生效，所以项目来源也要读用户列表）。
-pub(super) fn read_toml_source(source: &Source, path: &Path) -> Result<Vec<McpConfigEntry>, McpError> {
+pub(crate) fn read_toml_source(source: &Source, path: &Path) -> Result<Vec<McpConfigEntry>, McpError> {
     let raw = read_text(path)?;
     let version = file_hash(raw.as_bytes());
     let document = raw
@@ -258,8 +263,8 @@ pub(super) fn read_toml_source(source: &Source, path: &Path) -> Result<Vec<McpCo
         return Ok(entries);
     };
     for (name, item) in servers.iter() {
-        let name = name.trim();
-        if name.is_empty() {
+        let name = super::entry_name_for_source(source.id, name);
+        if name.trim().is_empty() {
             continue;
         }
         let Some(table) = item.as_table_like() else {
@@ -312,6 +317,7 @@ pub(super) fn read_toml_source(source: &Source, path: &Path) -> Result<Vec<McpCo
             name: name.to_string(),
             source: source.id.to_string(),
             scope: source.scope.to_string(),
+            workspace_file: crate::mcp::source_in_workspace(source.id),
             path: path.to_string_lossy().into_owned(),
             format: "toml".to_string(),
             enabled,
@@ -325,6 +331,9 @@ pub(super) fn read_toml_source(source: &Source, path: &Path) -> Result<Vec<McpCo
             readonly_reason: spec.readonly_reason.map(str::to_string),
             readonly_reason_code: spec.readonly_reason_code.map(str::to_string),
             version: version.clone(),
+            launch_mode: crate::mcp::launch::EAGER.to_string(),
+            launch_mode_unsupported: None,
+            ..McpConfigEntry::default()
         });
     }
     Ok(entries)
@@ -449,6 +458,8 @@ fn dsh_probe_target(entry: &DshPluginEntry) -> ProbeTarget {
         url: dsh_text(config, "url"),
         headers: dsh_string_map(config, "headers"),
         transport: dsh_text(config, "transport"),
+        // Set by `mcp::probe_target` from the source id.
+        from_workspace: false,
     }
 }
 
@@ -470,6 +481,7 @@ pub(super) fn read_dsh_profile(path: &Path) -> Result<Vec<McpConfigEntry>, McpEr
             name: plugin.name,
             source: "dsh_profile".to_string(),
             scope: "user".to_string(),
+            workspace_file: false,
             path: path.to_string_lossy().into_owned(),
             format: "yaml".to_string(),
             enabled: !plugin.disabled,
@@ -483,6 +495,9 @@ pub(super) fn read_dsh_profile(path: &Path) -> Result<Vec<McpConfigEntry>, McpEr
             readonly_reason: spec.readonly_reason.map(str::to_string),
             readonly_reason_code: spec.readonly_reason_code.map(str::to_string),
             version: version.clone(),
+            launch_mode: crate::mcp::launch::EAGER.to_string(),
+            launch_mode_unsupported: None,
+            ..McpConfigEntry::default()
         });
     }
     Ok(entries)
@@ -520,6 +535,8 @@ pub(crate) fn probe_target_from_json(
         headers: string_map(object.get(fields.headers)),
         transport: string_field(object, fields.transport)
             .or_else(|| string_field(object, fields.transport_alt)),
+        // Set by `mcp::probe_target` from the source id.
+        from_workspace: false,
     }
 }
 
@@ -573,6 +590,8 @@ pub(crate) fn probe_target_from_toml(
         url: toml_string(fields.url).or_else(|| toml_string(fields.url_alt)),
         headers: toml_map(fields.headers),
         transport: toml_string(fields.transport).or_else(|| toml_string(fields.transport_alt)),
+        // Set by `mcp::probe_target` from the source id.
+        from_workspace: false,
     }
 }
 

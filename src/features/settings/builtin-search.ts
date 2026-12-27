@@ -62,6 +62,55 @@ const generalEntries: SettingsSearchEntry[] = [
   },
   {
     page: "general",
+    anchor: "typographyAdvanced",
+    labelKey: "settings.typographyAdvanced",
+    sectionKey: "settings.appearance",
+  },
+  {
+    page: "general",
+    anchor: "uiFontSize",
+    labelKey: "settings.uiFontSize",
+    sectionKey: "settings.appearance",
+    activatorAnchor: "typographyAdvanced",
+  },
+  {
+    page: "general",
+    anchor: "contentFontSize",
+    labelKey: "settings.contentFontSize",
+    sectionKey: "settings.appearance",
+    activatorAnchor: "typographyAdvanced",
+  },
+  {
+    page: "general",
+    anchor: "codeFontSize",
+    labelKey: "settings.codeFontSize",
+    sectionKey: "settings.appearance",
+    activatorAnchor: "typographyAdvanced",
+  },
+  {
+    page: "general",
+    anchor: "uiFontWeight",
+    labelKey: "settings.uiFontWeight",
+    sectionKey: "settings.appearance",
+    activatorAnchor: "typographyAdvanced",
+  },
+  {
+    page: "general",
+    anchor: "chatWideLayout",
+    labelKey: "settings.chatWideLayout",
+    sectionKey: "settings.appearance",
+    // 「宽幕布」是自有叫法，搜索习惯里的宽度说法另外补。
+    keywords: ["wide", "width", "layout", "full width", "宽度", "全宽", "留白"],
+  },
+  {
+    page: "general",
+    anchor: "chatColumnWidth",
+    labelKey: "settings.chatColumnWidth",
+    sectionKey: "settings.appearance",
+    keywords: ["column", "width", "reading", "留白", "宽度", "行宽", "750", "960", "1200"],
+  },
+  {
+    page: "general",
     anchor: "fontFamily",
     labelKey: "settings.fontFamily",
     sectionKey: "settings.appearance",
@@ -93,9 +142,44 @@ const generalEntries: SettingsSearchEntry[] = [
   },
   {
     page: "general",
+    anchor: "thinkingDefaultCollapsed",
+    labelKey: "settings.thinkingDefaultCollapsed",
+    sectionKey: "settings.behavior",
+  },
+  {
+    page: "general",
+    anchor: "alwaysShowReplyDetails",
+    labelKey: "settings.alwaysShowReplyDetails",
+    sectionKey: "settings.behavior",
+    keywords: [
+      "reply details",
+      "meta",
+      "metadata",
+      "token",
+      "usage",
+      "duration",
+      "model",
+      "effort",
+      "回复明细",
+      "元信息",
+      "耗时",
+      "用量",
+      "模型",
+      "推理档位",
+    ],
+  },
+  {
+    page: "general",
     anchor: "promptHistory",
     labelKey: "settings.promptHistory",
     sectionKey: "settings.behavior",
+  },
+  {
+    page: "general",
+    anchor: "fileTreeHideIgnored",
+    labelKey: "settings.fileTreeHideIgnored",
+    sectionKey: "settings.behavior",
+    keywords: ["gitignore", ".gitignore", "ignored", "hidden", "file tree", "忽略", "隐藏", "文件树"],
   },
   // 输入历史：行标题带条数（管理历史记录 ({{count}})），搜索结果里去掉计数。
   {
@@ -103,6 +187,59 @@ const generalEntries: SettingsSearchEntry[] = [
     anchor: "promptHistoryManage",
     labelKey: "settings.promptHistoryManageTitle",
     sectionKey: "settings.promptHistoryManage",
+  },
+  {
+    page: "general",
+    anchor: "notifications",
+    labelKey: "settings.notificationsEnabled",
+    sectionKey: "settings.behavior",
+    keywords: ["系统通知", "通知提醒", "消息提醒", "notification", "notify"],
+  },
+  ...(IS_WINDOWS && !isWeb
+    ? [
+        {
+          page: "general",
+          anchor: "notificationSoundEnabled",
+          labelKey: "settings.notificationSoundEnabled",
+          sectionKey: "settings.behavior",
+          keywords: ["通知提示音", "通知声音", "notification sound"],
+        } satisfies SettingsSearchEntry,
+      ]
+    : []),
+  {
+    page: "general",
+    anchor: "notifyOnCompletion",
+    labelKey: "settings.notifyOnCompletion",
+    sectionKey: "settings.behavior",
+    keywords: ["对话完成提醒", "完成通知", "completion notification"],
+  },
+  {
+    page: "general",
+    anchor: "notifyOnQuestion",
+    labelKey: "settings.notifyOnQuestion",
+    sectionKey: "settings.behavior",
+    keywords: ["提问提醒", "交互提醒", "审批提醒", "question notification"],
+  },
+  {
+    page: "general",
+    anchor: "notifyOnInterrupted",
+    labelKey: "settings.notifyOnInterrupted",
+    sectionKey: "settings.behavior",
+    keywords: ["中断提醒", "API中断提醒", "连接断开提醒", "interrupted notification"],
+  },
+  {
+    page: "general",
+    anchor: "notifyOnError",
+    labelKey: "settings.notifyOnError",
+    sectionKey: "settings.behavior",
+    keywords: ["异常提醒", "错误提醒", "失败提醒", "error notification"],
+  },
+  {
+    page: "general",
+    anchor: "notifyWhenUnfocusedOnly",
+    labelKey: "settings.notifyWhenUnfocusedOnly",
+    sectionKey: "settings.behavior",
+    keywords: ["后台提醒", "仅未激活提醒", "unfocused"],
   },
 ];
 
@@ -190,7 +327,7 @@ const webAccessEntries: SettingsSearchEntry[] = [
  * follows each page's own composition:
  *   - dsh has no 官方配置 row (no native config file) and keeps its bin picker
  *     inside 本地主机, behind the collapsed 连接设置 card;
- *   - codex has one path row (配置目录) instead of a bin override;
+ *   - codex has a separate config home and a desktop-only executable picker;
  *   - pi/omp add 订阅授权 / API Key / 自定义供应商, whose rows are user data
  *     and whose headings are the searchable setting.
  */
@@ -203,12 +340,16 @@ function cliPageEntries(engine: EngineId): SettingsSearchEntry[] {
   if (engine !== "dsh") {
     rows.push({ anchor: "cliOfficial", labelKey: "settings.cliOfficial" });
   }
-  if (engine === "codex") {
-    rows.push({ anchor: "cliHomePath", labelKey: "settings.cliCustomHome" });
-  } else if (engine !== "dsh") {
+  if (engine !== "dsh" && (engine !== "codex" || !isWeb)) {
     rows.push({ anchor: "cliBinPath", labelKey: "settings.cliCustomPath" });
   }
+  if (engine === "codex") {
+    rows.push({ anchor: "cliHomePath", labelKey: "settings.cliCustomHome" });
+  }
   rows.push({ anchor: "cliCustomModels", labelKey: "settings.cliCustomModels" });
+  if (engine === "omp" && !isWeb) {
+    rows.push({ anchor: "cliWorkspaceExtensions", labelKey: "settings.cliWorkspaceExtensions" });
+  }
   if (engine === "dsh") {
     rows.push({ anchor: "dshHost", labelKey: "settings.dshLocalHost" });
     rows.push({
@@ -228,25 +369,29 @@ function cliPageEntries(engine: EngineId): SettingsSearchEntry[] {
     rows.push({ anchor: "piAuthApiKey", labelKey: "settings.piAuthApiKeyTitle" });
     rows.push({ anchor: "piAuthCustom", labelKey: "settings.piAuthCustomTitle" });
   }
+  if (engine === "codebuddy") {
+    rows.push({ anchor: "codebuddyAuth", labelKey: "settings.codebuddyAccountTitle" });
+  }
   rows.push({ anchor: "cliChannels", labelKey: "settings.cliChannels" });
   return rows.map((row) => ({ page: `cli:${engine}`, ...row }));
 }
 
-/** 智能体与提示词 (`AgentsPromptsSection.tsx`): the two panes; the tab itself is
- *  the searchable target (the pane content is the user's agents/prompts), so
- *  a hit for 提示词 also selects that tab. */
-const agentsPromptsEntries: SettingsSearchEntry[] = [
+/** 智能体 (`BotsPane.tsx`): its two pane tabs (自定义 / 内置目录); the tab
+ *  itself is the searchable target (the pane content is the user's bots), so a
+ *  hit selects that tab. 提示词 (`PromptsPane.tsx`) indexes nothing — its list
+ *  is the user's own prompts, so the page is reachable by title alone. */
+const agentsEntries: SettingsSearchEntry[] = [
   {
-    page: "agentsPrompts",
-    anchor: "agents",
-    labelKey: "settings.agentPromptTabAgents",
-    activatorAnchor: "agents",
+    page: "agents",
+    anchor: "custom",
+    labelKey: "settings.agentTabCustom",
+    activatorAnchor: "custom",
   },
   {
-    page: "agentsPrompts",
-    anchor: "prompts",
-    labelKey: "settings.agentPromptTabPrompts",
-    activatorAnchor: "prompts",
+    page: "agents",
+    anchor: "builtIn",
+    labelKey: "settings.agentTabBuiltIn",
+    activatorAnchor: "builtIn",
   },
 ];
 
@@ -324,11 +469,27 @@ export const builtinSearchEntries: SettingsSearchEntry[] = [
 
   ...ENGINE_IDS.flatMap(cliPageEntries),
 
-  ...agentsPromptsEntries,
+  ...agentsEntries,
 
   ...skillsEntries,
 
   ...workspaceEntries,
+
+  // 插件翻译（PluginTranslationSection.tsx）：插件中心「翻译」用的引擎与模型。
+  {
+    page: "pluginTranslation",
+    anchor: "translationEngine",
+    labelKey: "settings.translationEngine",
+    sectionKey: "settings.pluginTranslation",
+    keywords: ["translate", "translation", "翻译", "перевод"],
+  },
+  {
+    page: "pluginTranslation",
+    anchor: "translationModel",
+    labelKey: "settings.translationModel",
+    sectionKey: "settings.pluginTranslation",
+    keywords: ["translate", "translation", "翻译", "model"],
+  },
 
   // 性能诊断：这个开关是页面上唯一的设置行（打开诊断弹窗那一块是动作入口）。
   {

@@ -205,8 +205,10 @@ fn home_dir_name(engine: &str) -> Result<&'static str, String> {
 }
 
 /// `<agent>` dir: `$PI_CODING_AGENT_DIR` when set (both CLIs honor it; omp kept
-/// it from the pi fork), else `~/.pi/agent` / `~/.omp/agent`.
-fn agent_dir(engine: &str) -> Result<PathBuf, String> {
+/// it from the pi fork), else `~/.pi/agent` / `~/.omp/agent`. Also the root of
+/// the CLI's blob store, which history resolves `blob:sha256:` image refs
+/// against (see `history::extract::pi_image_part`).
+pub(crate) fn agent_dir(engine: &str) -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("PI_CODING_AGENT_DIR").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(dir));
     }
@@ -944,7 +946,10 @@ pub fn pi_family_auth_set_api_key(
         "pi" => pi_set_api_key(&agent, &provider_id, &key),
         "omp" => omp_set_api_key(&agent, &provider_id, &key),
         _ => unreachable!(),
-    }
+    }?;
+    // Credentials decide which providers' models the CLI lists.
+    super::models::invalidate_local_catalog(&engine);
+    Ok(())
 }
 
 /// Delete an api_key credential (OAuth entries are refused).
@@ -955,7 +960,9 @@ pub fn pi_family_auth_delete_credential(engine: String, provider_id: String) -> 
         "pi" => pi_delete_credential(&agent, &provider_id),
         "omp" => omp_delete_credential(&agent, &provider_id),
         _ => unreachable!(),
-    }
+    }?;
+    super::models::invalidate_local_catalog(&engine);
+    Ok(())
 }
 
 /// Read models.json / models.yml: raw text + provider summaries + parse error.

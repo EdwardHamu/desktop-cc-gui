@@ -1,6 +1,6 @@
 use super::{
-    command_for_binary, images, push_session_id, tool_call_message, tool_call_patch, BuiltCommand,
-    Engine, EngineEvent, SendRequest,
+    command_for_binary, images, push_session_id, tool_call_message_with_id,
+    tool_call_patch_with_id, BuiltCommand, Engine, EngineEvent, SendRequest,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -21,12 +21,57 @@ pub struct ClaudeEngine {
     /// Post-compaction remaining context tokens from `compact_boundary` event,
     /// used to report accurate post-compaction usage instead of the turn's billing usage.
     compact_post_tokens: Mutex<Option<i64>>,
+    /// A `task_notification` with status `stopped` was just seen: a resumed
+    /// process stops its predecessor's background task and reports that as an
+    /// empty zero-turn `result` before it answers the new message. That result
+    /// ends nothing the user asked for.
+    stopped_task_result_pending: Mutex<bool>,
 }
 
 struct PendingTool {
     name: String,
     id: Option<String>,
     json: String,
+    tool_call_id: Option<String>,
+}
+
+/// Why the host denied a tool call. The model reads the deny text and its next
+/// step differs: the user said no, nobody answered, or nobody was asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ToolDenial {
+    /// The user pressed Deny on the approval card.
+    User,
+    /// The card got no answer before the host's deadline.
+    Timeout,
+    /// No card was shown: no chat UI, plan exit, or the visible turn had ended.
+    Unshown,
+}
+
+/// Reply using the exact input parked by the host.
+pub(crate) fn tool_permission_response(
+    request_id: &str,
+    tool_name: &str,
+    reply: Result<&Value, ToolDenial>,
+) -> Value {
+    let response = match reply {
+        Ok(input) => serde_json::json!({ "behavior": "allow", "updatedInput": input }),
+        Err(denial) => {
+            let message = match denial {
+                ToolDenial::User => format!("The user denied permission for this {tool_name} call."),
+                ToolDenial::Timeout => format!(
+                    "Nobody answered the permission prompt for this {tool_name} call in time, so it was denied. Work around it, or tell the user what you would have run so they can approve it."
+                ),
+                ToolDenial::Unshown => format!(
+                    "The {tool_name} call was denied automatically because its permission request could not be shown to the user. Work around it, or tell the user what you would have run so they can approve it another way."
+                ),
+            };
+            serde_json::json!({ "behavior": "deny", "message": message })
+        }
+    };
+    serde_json::json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": request_id, "response": response },
+    })
 }
 
 impl ClaudeEngine {
@@ -36,6 +81,7 @@ impl ClaudeEngine {
             tool_names: Mutex::new(HashMap::new()),
             tool_paths: Mutex::new(HashMap::new()),
             compact_post_tokens: Mutex::new(None),
+            stopped_task_result_pending: Mutex::new(false),
         }
     }
 }
@@ -45,11 +91,33 @@ impl Engine for ClaudeEngine {
         "claude"
     }
 
+    /// Every assistant snapshot names the model that produced it.
+    fn reports_served(&self) -> bool {
+        true
+    }
+
     fn supports_images(&self) -> bool {
         true
     }
     fn supports_computer_use(&self) -> bool {
         true
+    }
+    fn supports_memory(&self) -> bool {
+        true
+    }
+    /// 按需条目经私有文件交给 `--mcp-config`：同名时它覆盖用户/项目/本地
+    /// 作用域的定义（整条替换），只对这一次进程生效。`--mcp-config` 是可
+    /// 重复的列表参数，追加在末尾不会吞掉别的参数。
+    fn mount_on_demand(
+        &self,
+        built: &mut BuiltCommand,
+        servers: &[crate::mcp::launch::OnDemandServer],
+        _workspace: &std::path::Path,
+    ) -> Result<(), String> {
+        let path = crate::mcp::launch::stage_claude_config(servers, "claude-staging")?;
+        built.cleanup_files.push(path.clone());
+        built.command.arg("--mcp-config").arg(path);
+        Ok(())
     }
     fn supports_effort(&self) -> bool {
         true
@@ -61,6 +129,12 @@ impl Engine for ClaudeEngine {
     /// 只读工具约束：claude 的 plan 模式会拒绝一切编辑/命令，再叠加
     /// 逐次 --allowedTools 白名单与显式 --disallowedTools。
     fn supports_tool_constraints(&self) -> bool {
+        true
+    }
+
+    /// 零工具轮次：`--tools ""` 卸掉全部内置工具，`--strict-mcp-config`
+    /// 且不给 `--mcp-config` 就不连任何 MCP 服务器。
+    fn supports_no_tools(&self) -> bool {
         true
     }
 
@@ -79,14 +153,20 @@ impl Engine for ClaudeEngine {
         // every ask as terminal and never mounts AskUserQuestion at all.
         cmd.arg("--permission-prompt-tool");
         cmd.arg("stdio");
-        // Headless -p cannot prompt mid-turn: "manual" maps onto claude's
-        // default mode, where approval-needing tools are denied and the
-        // agent is told to work around them (honest degrade, no fake ask).
-        // Tools pre-approved for this run, emitted as a single --allowedTools
-        // (headless -p cannot prompt mid-turn, so anything not listed here
-        // gets denied outright).
+        // Explicit tool allowlists are applied before any host approval prompt.
         let mut preapproved: Vec<&str> = Vec::new();
-        if let Some(tools) = req.allowed_tools.as_deref() {
+        if req.no_tools {
+            // 纯文本轮次（插件介绍翻译）：输入是不可信的第三方文本，模型手里
+            // 不能有任何工具。prepare_launch 已保证不带白名单/电脑操控/记忆，
+            // 所以下面的 --mcp-config / --allowedTools 都不会出现。会话不落盘：
+            // 这类轮次从不续接，也不该出现在历史里。
+            cmd.arg("--tools");
+            cmd.arg("");
+            cmd.arg("--strict-mcp-config");
+            cmd.arg("--permission-mode");
+            cmd.arg("default");
+            cmd.arg("--no-session-persistence");
+        } else if let Some(tools) = req.allowed_tools.as_deref() {
             // 任务工作台的只读约束：plan 模式拒绝任何编辑/命令，再叠加
             // 白名单；headless -p 下未列入 --allowedTools 的工具会被拒。
             // 已知写工具额外显式 deny，防止模式解析差异。
@@ -124,37 +204,29 @@ impl Engine for ClaudeEngine {
                 }
             }
         }
+        // App-served MCP children, one --mcp-config carrying all of them.
+        // Computer use: the screenshot/input driver (see computer_use.rs),
+        // pre-approved because a click-per-approval loop is unusable; the
+        // user opted in via the computer-use dialog and the driver itself
+        // fails closed on missing OS grants. Memory: the per-bot memory tool
+        // (memory/mcp.rs), pre-approved because remembering is a background
+        // bookkeeping act the user opted into per bot — the write gate is the
+        // scan/capacity check in the server, not a per-call prompt.
+        let mut mcp_servers = serde_json::Map::new();
         if req.computer_use == Some(true) {
-            // Computer use: expose this app's screenshot/input driver as an
-            // MCP child process (see computer_use.rs) and pre-approve its
-            // tools — a click-per-approval loop is unusable; the user opted
-            // in via the computer-use dialog and the driver itself fails
-            // closed on missing OS grants.
-            let exe = std::env::current_exe()
-                .map_err(|e| format!("resolve own exe for computer use: {e}"))?;
-            let mut server = serde_json::json!({
-                "command": exe.to_string_lossy(),
-                "args": ["--computer-use-mcp"],
-            });
-            // Overlay control channel: the child reports action targets so
-            // the main app's virtual cursor can follow (absent in tests).
-            if let (Some(base), Some(token)) = (
-                crate::cu_overlay::control_base(),
-                crate::cu_overlay::control_token(),
-            ) {
-                server["env"] = serde_json::json!({
-                    "CCGUI_CU_CONTROL": base,
-                    "CCGUI_CU_TOKEN": token,
-                });
-            }
-            let config = serde_json::json!({
-                "mcpServers": {
-                    "ccgui-computer": server,
-                }
-            });
+            let spec = crate::computer_use::computer_use_spec()?;
+            mcp_servers.insert(spec.name.clone(), crate::computer_use::mcp_server_json(&spec));
+            preapproved.push("mcp__ccgui-computer");
+        }
+        if let Some(bot_id) = req.memory_bot.as_deref() {
+            let spec = crate::memory::mcp::bound_spec(bot_id)?;
+            mcp_servers.insert(spec.name.clone(), crate::computer_use::mcp_server_json(&spec));
+            preapproved.push("mcp__ccgui-memory");
+        }
+        if !mcp_servers.is_empty() {
+            let config = serde_json::json!({ "mcpServers": mcp_servers });
             cmd.arg("--mcp-config");
             cmd.arg(config.to_string());
-            preapproved.push("mcp__ccgui-computer");
         }
         if !preapproved.is_empty() {
             cmd.arg("--allowedTools");
@@ -189,9 +261,7 @@ impl Engine for ClaudeEngine {
                 _ => {}
             }
         }
-        // Granted directories ride every launch: the CLI cannot expand its
-        // allowed-dirs mid-process, and each send is a fresh process anyway,
-        // so a grant approved mid-conversation takes effect on the next send.
+        // CLI 只能在启动时设置授权目录，目录变更后下一次发送会重新启动。
         let mut seen_dirs = std::collections::HashSet::new();
         for dir in &req.additional_dirs {
             let dir = dir.trim();
@@ -220,10 +290,39 @@ impl Engine for ClaudeEngine {
     }
 
     fn parse_line(&self, line: &str, out: &mut Vec<EngineEvent>) {
+        self.parse_line_with(line, out, true);
+    }
+}
+
+impl ClaudeEngine {
+    /// Parse one line of the Claude-style stdout protocol (CodeBuddy speaks it
+    /// too). `drop_subagent_lines` opts into the `parent_tool_use_id` filter:
+    /// Claude shares subagent (Task/Agent) lines with the main turn but they
+    /// are not main-turn output — parsing them leaks subagent deltas and tool
+    /// rows into the main timeline and makes a parked background run look like
+    /// its follow-up started (`turn_resumed`) the moment the subagent does
+    /// anything (#1641). CodeBuddy reports *foreground* subagents the same way
+    /// and their writes must stay in the main timeline, so it passes `false`
+    /// (#1647).
+    pub(crate) fn parse_line_with(
+        &self,
+        line: &str,
+        out: &mut Vec<EngineEvent>,
+        drop_subagent_lines: bool,
+    ) {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return;
         };
         let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+        if drop_subagent_lines
+            && matches!(event_type, "assistant" | "user" | "stream_event")
+            && value
+                .get("parent_tool_use_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty())
+        {
+            return;
+        }
         match event_type {
             "system" => {
                 push_session_id(&value, "session_id", out);
@@ -242,6 +341,25 @@ impl Engine for ClaudeEngine {
                         message: format_api_retry(&value),
                     });
                 } else if subtype == Some("init") {
+                    // The CLI only expands built-in, plugin and MCP-prompt
+                    // commands in this session's parser; they have no file
+                    // under `commands/` or `skills/`, so the `/` picker would
+                    // never discover them on its own. Capture the advertised
+                    // names here and let the catalog merge them.
+                    if let Some(items) = value.get("slash_commands").and_then(Value::as_array) {
+                        let commands: Vec<_> = items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        // [] explicitly disables commands. Missing or malformed
+                        // data is not an authoritative update to the catalog.
+                        if items.is_empty() || !commands.is_empty() {
+                            out.push(EngineEvent::SlashCommands(commands));
+                        }
+                    }
                     // `system/init` is the only place the CLI reports which MCP
                     // servers it actually loaded. Capture it as an engine event
                     // (session-scoped snapshot for the MCP settings page); its
@@ -285,6 +403,18 @@ impl Engine for ClaudeEngine {
                             .unwrap_or_default();
                         out.push(EngineEvent::McpServers { servers, tools });
                     }
+                } else if subtype == Some("task_notification") {
+                    if value.get("status").and_then(Value::as_str) == Some("stopped") {
+                        if let Ok(mut lock) = self.stopped_task_result_pending.lock() {
+                            *lock = true;
+                        }
+                    }
+                } else if subtype == Some("background_tasks_changed") {
+                    let pending = value
+                        .get("tasks")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    out.push(EngineEvent::BackgroundTasks { pending });
                 } else if subtype == Some("compact_boundary") {
                     if let Some(post_tokens) = value
                         .get("compactMetadata")
@@ -312,25 +442,41 @@ impl Engine for ClaudeEngine {
             "assistant" => {
                 // Full message snapshot; used as session-id and actual model source.
                 push_session_id(&value, "session_id", out);
-                if let Some(model) = value
+                let reported_model = value
                     .get("message")
                     .and_then(|m| m.get("model"))
                     .or_else(|| value.get("model"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                {
-                    out.push(EngineEvent::Model(model.to_string()));
-                }
-                if let Some(effort) = value
+                    .map(str::to_string);
+                let reported_effort = value
                     .get("message")
-                    .and_then(|m| m.get("thinking_effort"))
+                    .and_then(|m| m.get("thinking_effort").or_else(|| m.get("effort")))
                     .or_else(|| value.get("thinking_effort"))
+                    // Only use effort explicitly present in this streamed assistant
+                    // payload. Local transcript metadata is not response evidence.
+                    .or_else(|| value.get("effort"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                {
-                    out.push(EngineEvent::Effort(effort.to_string()));
+                    .map(str::to_string);
+                // `<synthetic>` marks messages the CLI fabricated locally
+                // (errors, interrupts, local commands): not a served model,
+                // and it must not replace the displayed model either.
+                let served_model = reported_model.filter(|model| !model.starts_with('<'));
+                if let Some(model) = served_model.clone() {
+                    out.push(EngineEvent::Model(model));
+                }
+                if let Some(effort) = reported_effort.clone() {
+                    out.push(EngineEvent::Effort(effort));
+                }
+                // The response's own account of what ran.
+                if served_model.is_some() || reported_effort.is_some() {
+                    out.push(EngineEvent::Served {
+                        model: served_model,
+                        effort: reported_effort,
+                    });
                 }
             }
             "user" => {
@@ -338,10 +484,7 @@ impl Engine for ClaudeEngine {
                 // text (headless cannot prompt). Surface them so the UI can
                 // offer a directory grant instead of letting the model
                 // narrate a terminal prompt that does not exist.
-                for (id, text) in tool_result_error_blocks(&value) {
-                    if !looks_like_permission_denial(&text) {
-                        continue;
-                    }
+                for (id, text) in tool_result_permission_denials(&value) {
                     // The denied call's structured input is authoritative:
                     // resolve the real path argument by tool_use id and only
                     // fall back to scraping the free-text error when the call
@@ -350,6 +493,9 @@ impl Engine for ClaudeEngine {
                     let tool = id
                         .as_ref()
                         .and_then(|id| self.tool_names.lock().ok()?.get(id).cloned());
+                    if is_question_tool(tool.as_deref()) {
+                        continue;
+                    }
                     let path = id
                         .as_ref()
                         .and_then(|id| self.tool_paths.lock().ok()?.get(id).cloned())
@@ -358,6 +504,7 @@ impl Engine for ClaudeEngine {
                         tool,
                         path,
                         message: text,
+                        tool_use_id: id,
                     });
                 }
                 // Tool result output emitted in response to tool_use. The
@@ -371,23 +518,8 @@ impl Engine for ClaudeEngine {
                 {
                     for block in content {
                         if block.get("type").and_then(Value::as_str) == Some("tool_result") {
-                            // Error blocks are surfaced as permission denials
-                            // above (or narrated by the model); denial-shaped
-                            // text without is_error stays silent for the same
-                            // reason. Keep both out of the timeline panel to
-                            // avoid double-reporting.
-                            if block
-                                .get("is_error")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false)
-                                || looks_like_permission_denial(&tool_result_block_text(block))
-                            {
-                                continue;
-                            }
-                            let res = value.get("toolUseResult").or_else(|| block.get("content"));
-                            let name = block
-                                .get("tool_use_id")
-                                .and_then(Value::as_str)
+                            let tool_call_id = block.get("tool_use_id").and_then(Value::as_str);
+                            let name = tool_call_id
                                 .and_then(|id| {
                                     self.tool_names
                                         .lock()
@@ -395,12 +527,46 @@ impl Engine for ClaudeEngine {
                                         .and_then(|map| map.get(id).cloned())
                                 })
                                 .unwrap_or_default();
-                            out.push(super::tool_result_patch(name, res));
+                            // Error blocks are surfaced as permission denials
+                            // above (or narrated by the model); denial-shaped
+                            // text without is_error stays silent for the same
+                            // reason. Keep both out of the timeline panel to
+                            // avoid double-reporting — but the call is over
+                            // (a failed command is is_error), so tell the
+                            // run-activity panel to stop listing it as running.
+                            if block
+                                .get("is_error")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                                || is_claude_permission_denial(&tool_result_block_text(block))
+                            {
+                                out.push(super::tool_settled(name, tool_call_id));
+                                continue;
+                            }
+                            let res = value.get("toolUseResult").or_else(|| block.get("content"));
+                            out.push(super::tool_result_patch_with_id(name, res, tool_call_id));
                         }
                     }
                 }
             }
             "result" => {
+                let stopped_task_result = self
+                    .stopped_task_result_pending
+                    .lock()
+                    .map(|mut lock| std::mem::take(&mut *lock))
+                    .unwrap_or(false);
+                if stopped_task_result
+                    && value.get("num_turns").and_then(Value::as_u64) == Some(0)
+                    && value.get("is_error").and_then(Value::as_bool) != Some(true)
+                    // Absent or blank: a CLI variant that omits `result` on
+                    // this bookkeeping line must not resurrect the old bug.
+                    && value
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .map_or(true, |text| text.trim().is_empty())
+                {
+                    return;
+                }
                 // Structured fallback: the final result lists every denial
                 // of the turn. The frontend dedupes against the tool_result
                 // signal above (same path), so double-reporting is harmless.
@@ -412,12 +578,22 @@ impl Engine for ClaudeEngine {
                             .map(str::trim)
                             .filter(|t| !t.is_empty())
                             .map(str::to_string);
+                        if is_question_tool(tool.as_deref()) {
+                            continue;
+                        }
                         let path = denial.get("tool_input").and_then(super::tool_path_arg);
+                        let tool_use_id = denial
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_string);
                         if tool.is_some() || path.is_some() {
                             out.push(EngineEvent::PermissionDenied {
                                 tool,
                                 path,
                                 message: String::new(),
+                                tool_use_id,
                             });
                         }
                     }
@@ -443,21 +619,44 @@ impl Engine for ClaudeEngine {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let subtype = value.get("subtype").and_then(Value::as_str).unwrap_or("");
+                let localized_result = value
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty());
                 if is_error || subtype.starts_with("error") {
-                    let message = value
-                        .get("result")
-                        .and_then(Value::as_str)
-                        .unwrap_or("claude turn failed")
-                        .to_string();
-                    out.push(EngineEvent::Error(message));
+                    out.push(EngineEvent::Error(
+                        localized_result.unwrap_or("claude turn failed").to_string(),
+                    ));
                 } else {
+                    // Local-only commands (`/usage`, `/context`, `/model`, ...)
+                    // finish with `num_turns: 0` and no stream events: the
+                    // CLI's answer exists only in `result`. Surface it as a
+                    // settled assistant message so selecting one is not a
+                    // blank turn. The stopped-task bookkeeping line returned
+                    // above (empty result), and model turns count at least one
+                    // turn.
+                    if value.get("num_turns").and_then(Value::as_u64) == Some(0) {
+                        if let Some(text) = localized_result {
+                            out.push(EngineEvent::Message {
+                                role: "assistant".to_string(),
+                                text: text.to_string(),
+                                path: None,
+                                todos: None,
+                                args: None,
+                                result: None,
+                                patch: false,
+                                tool_call_id: None,
+                            });
+                        }
+                    }
                     out.push(EngineEvent::Done { session_id, usage });
                 }
             }
             "control_request" => {
                 // SDK control protocol asks. AskUserQuestion surfaces to the
-                // UI; every other ask is denied in place (this client has no
-                // approval card), preserving the old headless behavior.
+                // UI; tool approvals are dispatched separately. MCP elicitation
+                // and unknown subtypes receive an immediate response.
                 let request = value.get("request");
                 let subtype = request
                     .and_then(|r| r.get("subtype"))
@@ -489,11 +688,31 @@ impl Engine for ClaudeEngine {
                                 .unwrap_or(Value::Null),
                         });
                     } else {
-                        out.push(EngineEvent::ControlPermissionDeny {
+                        out.push(EngineEvent::ControlPermission {
                             request_id: request_id.to_string(),
                             tool_name,
+                            tool_use_id: request
+                                .and_then(|r| r.get("tool_use_id"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            input: request
+                                .and_then(|r| r.get("input"))
+                                .cloned()
+                                .unwrap_or(Value::Null),
                         });
                     }
+                } else if subtype == "elicitation" {
+                    // MCP elicitation (form input / confirmation from an MCP
+                    // server). No form UI here: decline so the MCP tool call
+                    // settles instead of hanging the turn (issue #1432).
+                    out.push(EngineEvent::ElicitationDecline {
+                        request_id: request_id.to_string(),
+                    });
+                } else {
+                    out.push(EngineEvent::ControlRequestError {
+                        request_id: request_id.to_string(),
+                        subtype: subtype.to_string(),
+                    });
                 }
             }
             "control_cancel_request" => {
@@ -577,27 +796,20 @@ fn compact_usage(post_tokens: i64, raw: Option<&Value>) -> Value {
     usage
 }
 
-/// Phrases the CLI uses when a tool call is denied by the permission
-/// system in headless mode (matched case-insensitively against the
-/// tool_result error text).
-const DENIAL_PHRASES: &[&str] = &[
-    "requested permissions",
-    "haven't granted it yet",
-    "have not granted it yet",
-    "requires approval",
-    "requires permission",
-    "permission denied",
-    "blocked for security",
-    "blocked. for security",
-    "allowed working directories",
-    "may only write to files",
-    "outside the allowed",
-    "outside workspace",
-];
+/// A declined or skipped question is the user's own answer, not a permission
+/// the user could grant here: never surface it as a grant card (CodeBuddy
+/// lists a declined AskUserQuestion in the result's `permission_denials`).
+fn is_question_tool(tool: Option<&str>) -> bool {
+    tool == Some("AskUserQuestion")
+}
 
-fn looks_like_permission_denial(message: &str) -> bool {
-    let normalized = message.trim().to_ascii_lowercase();
-    !normalized.is_empty() && DENIAL_PHRASES.iter().any(|p| normalized.contains(p))
+fn is_claude_permission_denial(message: &str) -> bool {
+    // Tool output can contain OS errors or arbitrary prose. Match the known
+    // Claude refusal template here; other denials use result.permission_denials.
+    let normalized = message.trim().trim_end_matches('.').to_ascii_lowercase();
+    normalized.starts_with("claude requested permissions to ")
+        && (normalized.ends_with(", but you haven't granted it yet")
+            || normalized.ends_with(", but you have not granted it yet"))
 }
 
 /// First absolute-path-looking token in free text: Windows `C:\…` / `C:/…`
@@ -640,9 +852,8 @@ fn tool_result_block_text(block: &Value) -> String {
     }
 }
 
-/// (tool_use id, error text) pairs of tool_result blocks in a "user" stream
-/// line. Content may be a plain string or an array of text blocks.
-fn tool_result_error_blocks(value: &Value) -> Vec<(Option<String>, String)> {
+/// (tool_use id, denial text) pairs of tool_result blocks in a "user" stream line.
+fn tool_result_permission_denials(value: &Value) -> Vec<(Option<String>, String)> {
     let mut out = Vec::new();
     let Some(content) = value
         .get("message")
@@ -663,13 +874,12 @@ fn tool_result_error_blocks(value: &Value) -> Vec<(Option<String>, String)> {
             continue;
         }
         let text = tool_result_block_text(block);
-        let text = text.trim().chars().take(500).collect::<String>();
-        if !text.is_empty() {
+        if is_claude_permission_denial(&text) {
             let id = block
                 .get("tool_use_id")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            out.push((id, text));
+            out.push((id, text.trim().chars().take(500).collect()));
         }
     }
     out
@@ -692,7 +902,10 @@ fn format_api_retry(value: &Value) -> String {
         .map(str::trim)
         .filter(|e| !e.is_empty() && *e != "unknown");
     let mut msg = match value.get("error_status").and_then(Value::as_u64) {
-        Some(code) => format!("API error (HTTP {code})"),
+        Some(code) => match detail {
+            Some(detail) => format!("API error (HTTP {code}: {detail})"),
+            None => format!("API error (HTTP {code})"),
+        },
         None => match detail {
             Some(detail) => format!("API error: {detail}"),
             None => "API error".to_string(),
@@ -785,7 +998,19 @@ fn parse_content_block_start(
     let Some(block) = event.get("content_block") else {
         return;
     };
-    if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+    let block_type = block.get("type").and_then(Value::as_str).unwrap_or("");
+    // Activity marker for the run-status panel: a thinking block can run for
+    // minutes without a single visible delta (omitted thinking display), and
+    // only its start tells the user the model is working rather than stalled.
+    out.push(EngineEvent::Block {
+        kind: Some(match block_type {
+            "thinking" | "redacted_thinking" => "thinking",
+            "text" => "text",
+            "tool_use" => "tool_input",
+            _ => "other",
+        }),
+    });
+    if block_type != "tool_use" {
         return;
     }
     let name = block
@@ -806,6 +1031,7 @@ fn parse_content_block_start(
             }
         }
     }
+    let tool_call_id = block.get("id").and_then(Value::as_str).map(str::to_string);
     if let Some(index) = event.get("index").and_then(Value::as_u64) {
         if let Ok(mut map) = pending.lock() {
             map.insert(
@@ -814,13 +1040,14 @@ fn parse_content_block_start(
                     name: name.clone(),
                     id: block.get("id").and_then(Value::as_str).map(str::to_string),
                     json: String::new(),
+                    tool_call_id: tool_call_id.clone(),
                 },
             );
         }
     }
     // Name-only start so the timeline can show the tool immediately; args
     // patch in when the JSON stream completes (or if input is already full).
-    out.push(tool_call_message(name, input));
+    out.push(tool_call_message_with_id(name, input, tool_call_id.as_deref()));
 }
 
 fn parse_content_block_stop(
@@ -829,6 +1056,7 @@ fn parse_content_block_stop(
     event: &Value,
     out: &mut Vec<EngineEvent>,
 ) {
+    out.push(EngineEvent::Block { kind: None });
     let Some(index) = event.get("index").and_then(Value::as_u64) else {
         return;
     };
@@ -847,7 +1075,11 @@ fn parse_content_block_stop(
             map.insert(id.clone(), path);
         }
     }
-    out.push(tool_call_patch(tool.name, Some(&args)));
+    out.push(tool_call_patch_with_id(
+        tool.name,
+        Some(&args),
+        tool.tool_call_id.as_deref(),
+    ));
 }
 
 #[cfg(test)]
@@ -907,6 +1139,228 @@ mod tests {
     }
 
     #[test]
+    fn init_event_reports_advertised_slash_commands() {
+        let mut out = Vec::new();
+        ClaudeEngine::new().parse_line(
+            &serde_json::json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": "s-3",
+                "slash_commands": ["loop", "  ", 7, "superpowers:brainstorming"]
+            })
+            .to_string(),
+            &mut out,
+        );
+        let commands = out
+            .iter()
+            .find_map(|event| match event {
+                EngineEvent::SlashCommands(commands) => Some(commands),
+                _ => None,
+            })
+            .expect("init must emit the advertised command list");
+        assert_eq!(
+            commands,
+            &vec!["loop".to_string(), "superpowers:brainstorming".to_string()]
+        );
+
+        // An init payload without the field advertises nothing.
+        let mut out = Vec::new();
+        ClaudeEngine::new().parse_line(
+            &serde_json::json!({
+                "type": "system",
+                "subtype": "init",
+                "session_id": "s-4"
+            })
+            .to_string(),
+            &mut out,
+        );
+        assert!(!out
+            .iter()
+            .any(|event| matches!(event, EngineEvent::SlashCommands(_))));
+    }
+
+    #[test]
+    fn subagent_stream_does_not_change_parent_tool_state() {
+        use serde_json::json;
+        let engine = ClaudeEngine::new();
+        let mut out = Vec::new();
+        // 主、子代理共用块序号 0。子代理的增量和 stop 都不能改写主工具。
+        let stream = |parent: Value, event: Value| {
+            json!({"type":"stream_event","parent_tool_use_id":parent,"event":event}).to_string()
+        };
+        let start = |id: &str| {
+            json!({"type":"content_block_start","index":0,
+            "content_block":{"type":"tool_use","id":id,"name":"Read","input":{}}})
+        };
+        let input = |path: &str| {
+            json!({"type":"content_block_delta","index":0,
+            "delta":{"type":"input_json_delta","partial_json":json!({"file_path":path}).to_string()}})
+        };
+        let stop = json!({"type":"content_block_stop","index":0});
+        engine.parse_line(&stream(Value::Null, start("parent")), &mut out);
+        engine.parse_line(&stream(Value::Null, input("/parent")), &mut out);
+        out.clear();
+        for event in [
+            json!({"type":"message_start","message":{"id":"sub"}}),
+            start("child"),
+            input("/child"),
+            stop.clone(),
+            json!({"type":"content_block_delta","index":1,
+                "delta":{"type":"thinking_delta","thinking":"child thought"}}),
+            json!({"type":"content_block_delta","index":2,
+                "delta":{"type":"text_delta","text":"child answer"}}),
+            json!({"type":"message_stop"}),
+        ] {
+            let line = stream(json!("agent1"), event);
+            engine.parse_line(&line, &mut out);
+            assert!(out.is_empty(), "{line}");
+        }
+        assert!(!engine.tool_names.lock().unwrap().contains_key("child"));
+        engine.parse_line(&stream(Value::Null, stop), &mut out);
+        assert_eq!(engine.tool_paths.lock().unwrap()["parent"], "/parent");
+        assert!(engine.pending_tool_json.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn subagent_content_filter_preserves_control_requests() {
+        let mut out = Vec::new();
+        ClaudeEngine::new().parse_line(
+            &serde_json::json!({
+                "type":"control_request", "request_id":"bg", "parent_tool_use_id":"agent1",
+                "request":{"subtype":"can_use_tool","tool_name":"Read","input":{}}
+            })
+            .to_string(),
+            &mut out,
+        );
+        assert!(
+            matches!(out.as_slice(), [EngineEvent::ControlPermission { request_id, .. }] if request_id == "bg")
+        );
+    }
+
+    #[test]
+    fn slash_commands_distinguish_disabled_from_malformed_reports() {
+        for (payload, disabled) in [
+            (serde_json::json!([]), true),
+            (serde_json::json!(null), false),
+            (serde_json::json!("invalid"), false),
+            (serde_json::json!([7, "  "]), false),
+        ] {
+            let mut events = Vec::new();
+            ClaudeEngine::new().parse_line(
+                &serde_json::json!({
+                    "type": "system", "subtype": "init", "slash_commands": payload
+                }).to_string(),
+                &mut events,
+            );
+            let report = events.iter().find_map(|event| match event {
+                EngineEvent::SlashCommands(names) => Some(names.as_slice()),
+                _ => None,
+            });
+            assert_eq!(report, disabled.then_some(&[][..]), "{payload}");
+        }
+    }
+
+    #[test]
+    fn local_command_output_reaches_the_chat() {
+        // 本地命令不走模型：文本只在 `<synthetic>` assistant 快照与 result.result 里。
+        let engine = ClaudeEngine::new();
+        let mut out = Vec::new();
+        for line in [
+            serde_json::json!({
+                "type": "assistant",
+                "session_id": "s-local",
+                "message": {
+                    "id": "m1", "model": "<synthetic>", "role": "assistant", "type": "message",
+                    "content": [{"type": "text", "text": "Estimated cost: $0.0000"}]
+                }
+            }),
+            serde_json::json!({
+                "type": "result", "subtype": "success", "is_error": false,
+                "num_turns": 0, "session_id": "s-local",
+                "result": "Estimated cost: $0.0000"
+            }),
+        ] {
+            engine.parse_line(&line.to_string(), &mut out);
+        }
+        let shown = out.iter().any(|event| match event {
+            EngineEvent::Delta(text) => text.contains("Estimated cost"),
+            EngineEvent::Message { role, text, .. } => {
+                role == "assistant" && text.contains("Estimated cost")
+            }
+            _ => false,
+        });
+        assert!(shown, "本地命令的输出没有产生任何文字事件：{out:?}");
+        assert!(
+            !out.iter()
+                .any(|event| matches!(event, EngineEvent::Model(model) if model.starts_with('<'))),
+            "`<synthetic>` 不应替换会话的模型显示：{out:?}"
+        );
+    }
+
+    #[test]
+    fn assistant_snapshot_reports_the_served_selection() {
+        let mut out = Vec::new();
+        ClaudeEngine::new().parse_line(
+            &serde_json::json!({
+                "type": "assistant",
+                "session_id": "s-1",
+                "message": { "model": "claude-opus-4", "thinking_effort": "high" }
+            })
+            .to_string(),
+            &mut out,
+        );
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                EngineEvent::Served { model: Some(model), effort: Some(effort) }
+                    if model == "claude-opus-4" && effort == "high"
+            )),
+            "got {out:?}"
+        );
+
+        // `<synthetic>` marks a message the CLI fabricated locally (an error
+        // or an interrupt): not a served model, so no evidence is emitted.
+        let mut out = Vec::new();
+        ClaudeEngine::new().parse_line(
+            &serde_json::json!({
+                "type": "assistant",
+                "message": { "model": "<synthetic>" }
+            })
+            .to_string(),
+            &mut out,
+        );
+        assert!(
+            !out.iter().any(|e| matches!(e, EngineEvent::Served { .. })),
+            "got {out:?}"
+        );
+
+        // A top-level level is accepted only when the streamed assistant
+        // event explicitly carries it.
+        let mut out = Vec::new();
+        ClaudeEngine::new().parse_line(
+            &serde_json::json!({
+                "type": "assistant",
+                "session_id": "s-1",
+                "effort": "max",
+                "message": { "model": "claude-opus-4" }
+            })
+            .to_string(),
+            &mut out,
+        );
+        assert!(
+            out.iter().any(|e| matches!(e, EngineEvent::Effort(level) if level == "max")),
+            "got {out:?}"
+        );
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                EngineEvent::Served { model: Some(_), effort: Some(effort) } if effort == "max"
+            )),
+            "got {out:?}"
+        );
+    }
+
+    #[test]
     fn assistant_message_reports_actual_thinking_effort() {
         let line = serde_json::json!({
             "type": "assistant",
@@ -945,6 +1399,32 @@ mod tests {
     }
 
     #[test]
+    fn assistant_snapshot_without_effort_keeps_it_unreported() {
+        let mut out = Vec::new();
+        ClaudeEngine::new().parse_line(
+            &serde_json::json!({
+                "type": "assistant",
+                "session_id": "s-1",
+                "message": { "model": "claude-opus-4" }
+            })
+            .to_string(),
+            &mut out,
+        );
+        assert!(
+            out.iter().any(|event| matches!(
+                event,
+                EngineEvent::Served { model: Some(model), effort: None }
+                    if model == "claude-opus-4"
+            )),
+            "model remains reported while effort stays unknown: {out:?}"
+        );
+        assert!(
+            !out.iter().any(|event| matches!(event, EngineEvent::Effort(_))),
+            "missing stream effort must not be inferred: {out:?}"
+        );
+    }
+
+    #[test]
     fn ask_user_question_control_request_emits_question() {
         let line = serde_json::json!({
             "type": "control_request",
@@ -977,24 +1457,62 @@ mod tests {
     }
 
     #[test]
-    fn other_control_asks_are_denied_in_place() {
+    fn tool_permission_response_is_scoped_to_one_request() {
+        let input = serde_json::json!({ "command": "pwd", "description": "Show working directory" });
+        let allow = super::tool_permission_response("approval-1", "Bash", Ok(&input));
+        assert_eq!(allow["response"]["request_id"], "approval-1");
+        assert_eq!(
+            allow["response"]["response"],
+            serde_json::json!({ "behavior": "allow", "updatedInput": input })
+        );
+        let deny = super::tool_permission_response("approval-1", "Bash", Err(super::ToolDenial::User));
+        assert_eq!(deny["response"]["response"]["behavior"], "deny");
+        assert!(deny["response"]["response"].get("updatedInput").is_none());
+    }
+
+    #[test]
+    fn tool_denial_text_tells_the_model_who_refused() {
+        let message = |denial| {
+            super::tool_permission_response("r", "Bash", Err(denial))["response"]["response"]["message"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let user = message(super::ToolDenial::User);
+        let timeout = message(super::ToolDenial::Timeout);
+        let unshown = message(super::ToolDenial::Unshown);
+        assert_eq!(user, "The user denied permission for this Bash call.");
+        assert!(timeout.starts_with("Nobody answered the permission prompt for this Bash call"));
+        assert!(unshown.contains("could not be shown to the user"));
+        // Only the user's own refusal may claim the user refused.
+        for automatic in [&timeout, &unshown] {
+            assert!(!automatic.contains("user denied"), "{automatic}");
+            assert!(automatic.contains("Work around it"), "{automatic}");
+        }
+    }
+
+    #[test]
+    fn tool_permission_request_preserves_input_for_approval() {
         let line = serde_json::json!({
             "type": "control_request",
             "request_id": "req-2",
-            "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": {} }
+            "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "pwd" } }
         })
         .to_string();
         let mut out = Vec::new();
         ClaudeEngine::new().parse_line(&line, &mut out);
         match &out[..] {
-            [EngineEvent::ControlPermissionDeny {
+            [EngineEvent::ControlPermission {
                 request_id,
                 tool_name,
+                input,
+                ..
             }] => {
                 assert_eq!(request_id, "req-2");
                 assert_eq!(tool_name, "Bash");
+                assert_eq!(input, &serde_json::json!({ "command": "pwd" }));
             }
-            other => panic!("expected control deny event, got {other:?}"),
+            other => panic!("expected tool permission request, got {other:?}"),
         }
     }
 
@@ -1011,6 +1529,60 @@ mod tests {
             [EngineEvent::QuestionSettled { request_id }] => assert_eq!(request_id, "req-3"),
             other => panic!("expected settled event, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mcp_elicitation_control_request_declines_in_place() {
+        let line = serde_json::json!({
+            "type": "control_request",
+            "request_id": "req-elicit-1",
+            "request": {
+                "subtype": "elicitation",
+                "mcp_server_name": "elicit-demo",
+                "message": "Continue?",
+                "requested_schema": { "type": "object", "properties": { "ok": { "type": "boolean" } } }
+            }
+        })
+        .to_string();
+        let mut out = Vec::new();
+        ClaudeEngine::new().parse_line(&line, &mut out);
+        match &out[..] {
+            [EngineEvent::ElicitationDecline { request_id }] => {
+                assert_eq!(request_id, "req-elicit-1");
+            }
+            other => panic!("expected elicitation decline event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_control_request_subtypes_error_in_place() {
+        let line = serde_json::json!({
+            "type": "control_request",
+            "request_id": "req-unknown-1",
+            "request": { "subtype": "future_ask", "payload": {} }
+        })
+        .to_string();
+        let mut out = Vec::new();
+        ClaudeEngine::new().parse_line(&line, &mut out);
+        match &out[..] {
+            [EngineEvent::ControlRequestError { request_id, subtype }] => {
+                assert_eq!(request_id, "req-unknown-1");
+                assert_eq!(subtype, "future_ask");
+            }
+            other => panic!("expected control error event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn control_request_without_id_is_ignored() {
+        let line = serde_json::json!({
+            "type": "control_request",
+            "request": { "subtype": "elicitation", "message": "Continue?" }
+        })
+        .to_string();
+        let mut out = Vec::new();
+        ClaudeEngine::new().parse_line(&line, &mut out);
+        assert!(out.is_empty(), "no request_id, nothing to answer: {out:?}");
     }
 
     #[test]
@@ -1047,14 +1619,20 @@ mod tests {
         .to_string();
         let mut out = Vec::new();
         ClaudeEngine::new().parse_line(&line, &mut out);
-        assert_eq!(out.len(), 1);
-        match &out[0] {
+        assert_eq!(out.len(), 2);
+        assert!(matches!(&out[0], EngineEvent::Block { kind: Some("tool_input") }));
+        match &out[1] {
             EngineEvent::Message {
-                role, text, args, ..
+                role,
+                text,
+                args,
+                tool_call_id,
+                ..
             } => {
                 assert_eq!(role, "tool");
                 assert_eq!(text, "Bash");
                 assert!(args.is_none());
+                assert_eq!(tool_call_id.as_deref(), Some("toolu_1"));
             }
             _ => panic!("expected tool message"),
         }
@@ -1089,22 +1667,25 @@ mod tests {
         let mut out = Vec::new();
         engine.parse_line(&start, &mut out);
         engine.parse_line(&delta, &mut out);
-        assert_eq!(out.len(), 1);
+        assert_eq!(out.len(), 2, "block marker + name-only tool row");
         out.clear();
         engine.parse_line(&stop, &mut out);
-        assert_eq!(out.len(), 1);
-        match &out[0] {
+        assert_eq!(out.len(), 2);
+        assert!(matches!(&out[0], EngineEvent::Block { kind: None }));
+        match &out[1] {
             EngineEvent::Message {
                 text,
                 path,
                 args,
                 patch,
+                tool_call_id,
                 ..
             } => {
                 assert_eq!(text, "Read");
                 assert_eq!(path.as_deref(), Some("src/a.ts"));
                 assert_eq!(args, &Some(serde_json::json!({"file_path": "src/a.ts"})));
                 assert!(*patch);
+                assert_eq!(tool_call_id.as_deref(), Some("toolu_1"));
             }
             _ => panic!("expected patched tool message"),
         }
@@ -1153,14 +1734,82 @@ mod tests {
                 text,
                 result,
                 patch,
+                tool_call_id,
                 ..
             } => {
                 assert_eq!(text, "Bash");
                 assert_eq!(result, &Some(serde_json::json!("On branch main")));
                 assert!(*patch);
+                assert_eq!(tool_call_id.as_deref(), Some("toolu_1"));
             }
             _ => unreachable!(),
         }
+    }
+
+    /// Live wire: TaskCreate and TaskGet both answer with a `toolUseResult`
+    /// of `{task:{id,subject,...}}`. Only the creation names a new todo id;
+    /// reading a task must not patch the list (it used to reset it to pending).
+    #[test]
+    fn task_create_result_carries_the_id_and_task_get_patches_nothing() {
+        let engine = ClaudeEngine::new();
+        let start = |id: &str, name: &str| {
+            serde_json::json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": { "type": "tool_use", "id": id, "name": name, "input": {} }
+                }
+            })
+            .to_string()
+        };
+        let answer = |id: &str, envelope: Value, text: &str| {
+            serde_json::json!({
+                "type": "user",
+                "message": { "content": [
+                    { "type": "tool_result", "tool_use_id": id, "content": text }
+                ]},
+                "toolUseResult": envelope
+            })
+            .to_string()
+        };
+        let result_todos = |out: &[EngineEvent]| {
+            out.iter()
+                .find_map(|e| match e {
+                    EngineEvent::Message { patch: true, result: Some(_), todos, .. } => Some(todos.clone()),
+                    _ => None,
+                })
+                .expect("expected a tool result patch")
+        };
+
+        let mut out = Vec::new();
+        engine.parse_line(&start("toolu_c", "TaskCreate"), &mut out);
+        out.clear();
+        engine.parse_line(
+            &answer(
+                "toolu_c",
+                serde_json::json!({"task": {"id": "1", "subject": "A"}}),
+                "Task #1 created successfully: A",
+            ),
+            &mut out,
+        );
+        let created = result_todos(&out).expect("TaskCreate result is a todo fact");
+        assert_eq!(created.items[0].id.as_deref(), Some("1"));
+        assert_eq!(created.items[0].content, "A");
+
+        out.clear();
+        engine.parse_line(&start("toolu_g", "TaskGet"), &mut out);
+        out.clear();
+        engine.parse_line(
+            &answer(
+                "toolu_g",
+                serde_json::json!({"task": {"id": "1", "subject": "A", "description": "",
+                    "status": "completed", "blocks": [], "blockedBy": []}}),
+                "Task #1: A\nStatus: completed\nDescription: ",
+            ),
+            &mut out,
+        );
+        assert!(result_todos(&out).is_none(), "TaskGet must not patch the todo list");
     }
 
     #[test]
@@ -1216,7 +1865,7 @@ mod tests {
     }
 
     #[test]
-    fn text_block_start_emits_nothing() {
+    fn text_block_start_emits_only_the_activity_marker() {
         let line = serde_json::json!({
             "type": "stream_event",
             "event": {
@@ -1228,7 +1877,26 @@ mod tests {
         .to_string();
         let mut out = Vec::new();
         ClaudeEngine::new().parse_line(&line, &mut out);
-        assert!(out.is_empty());
+        // No timeline content, only the run-activity marker.
+        assert_eq!(out.len(), 1);
+        assert!(matches!(&out[0], EngineEvent::Block { kind: Some("text") }));
+    }
+
+    #[test]
+    fn thinking_block_start_marks_silent_thinking() {
+        let line = serde_json::json!({
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "thinking", "thinking": "" }
+            }
+        })
+        .to_string();
+        let mut out = Vec::new();
+        ClaudeEngine::new().parse_line(&line, &mut out);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(&out[0], EngineEvent::Block { kind: Some("thinking") }));
     }
 
     #[test]
@@ -1251,12 +1919,17 @@ mod tests {
         .to_string();
         let mut out = Vec::new();
         ClaudeEngine::new().parse_line(&line, &mut out);
-        assert_eq!(out.len(), 1);
+        assert_eq!(out.len(), 2, "the denial card plus the call's activity settle marker");
+        assert!(matches!(
+            &out[1],
+            EngineEvent::ToolSettled { tool_call_id: Some(id), .. } if id == "toolu_1"
+        ));
         match &out[0] {
             EngineEvent::PermissionDenied {
                 tool,
                 path,
                 message,
+                ..
             } => {
                 assert_eq!(*tool, None);
                 assert_eq!(path.as_deref(), Some(r"C:\dev\frontend"));
@@ -1315,9 +1988,15 @@ mod tests {
             .find(|e| matches!(e, EngineEvent::PermissionDenied { .. }))
             .expect("expected permission denial");
         match denial {
-            EngineEvent::PermissionDenied { tool, path, .. } => {
+            EngineEvent::PermissionDenied {
+                tool,
+                path,
+                tool_use_id,
+                ..
+            } => {
                 assert_eq!(tool.as_deref(), Some("Read"));
                 assert_eq!(path.as_deref(), Some("/etc/hosts"));
+                assert_eq!(tool_use_id.as_deref(), Some("toolu_9"));
             }
             _ => unreachable!(),
         }
@@ -1331,6 +2010,16 @@ mod tests {
                 "Claude requested permissions to read from /etc, but you haven't granted it yet.",
             ),
             (true, "file not found: /tmp/missing.txt"),
+            (true, "mv: /tmp/a: Permission denied"),
+            (true, "permission denied: docker"),
+            (
+                true,
+                "Exit code 1\nThe operation requires approval outside workspace",
+            ),
+            (
+                true,
+                "Exit code 1\nClaude requested permissions to run Bash, but you haven't granted it yet.",
+            ),
         ] {
             let line = serde_json::json!({
                 "type": "user",
@@ -1347,8 +2036,85 @@ mod tests {
             .to_string();
             let mut out = Vec::new();
             ClaudeEngine::new().parse_line(&line, &mut out);
-            assert!(out.is_empty(), "is_error={is_error} text={text}");
+            // Nothing for the timeline: only the activity marker that ends the call.
+            assert!(
+                matches!(
+                    &out[..],
+                    [EngineEvent::ToolSettled { tool_call_id: Some(id), .. }] if id == "toolu_1"
+                ),
+                "is_error={is_error} text={text} out={out:?}"
+            );
         }
+    }
+
+    #[test]
+    fn failed_tool_result_ends_the_call_in_run_activity() {
+        // A failing command comes back as an is_error tool_result (real
+        // transcripts: "Exit code 1\n…"). The timeline skips it, but the
+        // run-activity panel must not keep listing the call as running.
+        let engine = ClaudeEngine::new();
+        let id = "claude-failed-tool-activity";
+        let lines = [
+            serde_json::json!({"type": "stream_event", "event": {"type": "message_start", "message": {}}}),
+            serde_json::json!({"type": "stream_event", "event": {
+                "type": "content_block_start", "index": 0,
+                "content_block": {"type": "tool_use", "id": "toolu_f", "name": "Bash", "input": {}}
+            }}),
+            serde_json::json!({"type": "stream_event", "event": {
+                "type": "content_block_delta", "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": "{\"command\":\"pnpm test\"}"}
+            }}),
+            serde_json::json!({"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}}),
+            serde_json::json!({"type": "stream_event", "event": {"type": "message_stop"}}),
+        ];
+        let mut feed = |line: &Value| {
+            let mut out = Vec::new();
+            engine.parse_line(&line.to_string(), &mut out);
+            for event in &out {
+                super::super::activity::observe(id, "claude", event);
+            }
+        };
+        for line in &lines {
+            feed(line);
+        }
+        let running = super::super::activity::snapshot(&[id.to_string()]);
+        assert_eq!(running[0].tools.len(), 1, "the command is running");
+        feed(&serde_json::json!({"type": "user", "message": {"role": "user", "content": [{
+            "type": "tool_result", "tool_use_id": "toolu_f", "is_error": true,
+            "content": "Exit code 1\nFAIL"
+        }]}}));
+        let settled = super::super::activity::snapshot(&[id.to_string()]);
+        super::super::activity::end(id);
+        assert!(settled[0].tools.is_empty(), "a failed command is no longer running");
+    }
+
+    #[test]
+    fn successful_tool_output_with_permission_language_reaches_the_tool_row() {
+        let text = "permission denied and requires approval are examples in this file";
+        let line = serde_json::json!({
+            "type": "user",
+            "message": { "content": [{
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "is_error": false,
+                "content": text
+            }] }
+        })
+        .to_string();
+        let mut out = Vec::new();
+        ClaudeEngine::new().parse_line(&line, &mut out);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [EngineEvent::Message {
+                    patch: true,
+                    tool_call_id: Some(id),
+                    result: Some(Value::String(result)),
+                    ..
+                }] if id == "toolu_1" && result == text
+            ),
+            "{out:?}"
+        );
     }
 
     #[test]
@@ -1369,13 +2135,81 @@ mod tests {
         ClaudeEngine::new().parse_line(&line, &mut out);
         assert_eq!(out.len(), 2);
         match &out[0] {
-            EngineEvent::PermissionDenied { tool, path, .. } => {
+            // The same call's mid-turn copy carries this id too: the
+            // frontend matches the two by it.
+            EngineEvent::PermissionDenied {
+                tool,
+                path,
+                tool_use_id,
+                ..
+            } => {
                 assert_eq!(tool.as_deref(), Some("Read"));
                 assert_eq!(path.as_deref(), Some("/Users/x/secrets/key.pem"));
+                assert_eq!(tool_use_id.as_deref(), Some("toolu_1"));
             }
             _ => panic!("expected permission denial"),
         }
         assert!(matches!(out[1], EngineEvent::Done { .. }));
+    }
+
+    /// A declined AskUserQuestion is the user's answer, not a grantable
+    /// permission. CodeBuddy 2.179 lists it in `permission_denials` (shape
+    /// copied from a real run) and its mid-turn result reads "Permission
+    /// denied by SDK"; neither may raise a "permission required" card.
+    #[test]
+    fn declined_question_never_surfaces_as_permission_denial() {
+        let engine = ClaudeEngine::new();
+        let start = serde_json::json!({
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use", "id": "call_ask_1", "name": "AskUserQuestion", "input": {}
+                }
+            }
+        })
+        .to_string();
+        let stop = serde_json::json!({
+            "type": "stream_event",
+            "event": { "type": "content_block_stop", "index": 0 }
+        })
+        .to_string();
+        let declined = serde_json::json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call_ask_1",
+                    "is_error": true,
+                    "content": [{ "type": "text", "text": "Permission denied by SDK" }]
+                }]
+            }
+        })
+        .to_string();
+        let result = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "session_id": "s-1",
+            "permission_denials": [{
+                "tool_name": "AskUserQuestion",
+                "tool_use_id": "call_ask_1",
+                "tool_input": { "questions": [{ "question": "Which color?", "header": "Color" }] }
+            }]
+        })
+        .to_string();
+        let mut out = Vec::new();
+        for line in [&start, &stop, &declined, &result] {
+            engine.parse_line(line, &mut out);
+        }
+        assert!(
+            !out.iter()
+                .any(|e| matches!(e, EngineEvent::PermissionDenied { .. })),
+            "declined question surfaced as a permission denial: {out:?}"
+        );
+        assert!(matches!(out.last(), Some(EngineEvent::Done { .. })));
     }
 
     #[test]
@@ -1620,6 +2454,8 @@ mod tests {
         let mut request = SendRequest {
             session_id: None,
             prompt: "hi".into(),
+            prompt_contributions: vec![],
+            native_compact: false,
             images: vec![],
             workspace: std::path::PathBuf::from("/tmp"),
             model: None,
@@ -1629,7 +2465,10 @@ mod tests {
             additional_dirs: vec![],
             provider_id: None,
             computer_use: None,
+            memory_bot: None,
             allowed_tools: None,
+            no_tools: false,
+            workspace_extensions: false,
         };
         let built = engine.build_command(&request, "claude").unwrap();
         let args: Vec<String> = built
@@ -1669,6 +2508,8 @@ mod tests {
         let request = SendRequest {
             session_id: None,
             prompt: "hi".into(),
+            prompt_contributions: Vec::new(),
+            native_compact: false,
             images: vec![],
             workspace: std::path::PathBuf::from("/tmp"),
             model: None,
@@ -1678,7 +2519,10 @@ mod tests {
             additional_dirs: vec![],
             provider_id: None,
             computer_use: None,
+            memory_bot: None,
             allowed_tools: Some(vec!["Read".into(), "Grep".into()]),
+            no_tools: false,
+            workspace_extensions: false,
         };
         let built = engine.build_command(&request, "claude").unwrap();
         let args: Vec<String> = built
@@ -1703,5 +2547,96 @@ mod tests {
         assert!(!args
             .windows(2)
             .any(|w| w == ["--permission-mode", "acceptEdits"]));
+    }
+
+    /// 子代理（`parent_tool_use_id` 非空）的流事件不属于主轮次：不得产出
+    /// delta / 工具行 / 模型报告，否则后台 subagent 会把已落定的主轮次重新
+    /// 拉回 streaming，并把它的工具输出混进主时间线（issue #1641）。
+    #[test]
+    fn subagent_stream_lines_are_ignored() {
+        let agent = "toolu_subagent_parent";
+        let lines = [
+            serde_json::json!({
+                "type": "stream_event",
+                "event": {"type": "message_start", "message": {"id": "msg_sub"}},
+                "parent_tool_use_id": agent,
+            }),
+            serde_json::json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_start", "index": 0,
+                    "content_block": {
+                        "type": "tool_use", "id": "toolu_sub_bash", "name": "Bash"
+                    }
+                },
+                "parent_tool_use_id": agent,
+            }),
+            serde_json::json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta", "index": 0,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": "{\"command\":\"echo sub\"}"
+                    }
+                },
+                "parent_tool_use_id": agent,
+            }),
+            serde_json::json!({
+                "type": "stream_event",
+                "event": {"type": "content_block_stop", "index": 0},
+                "parent_tool_use_id": agent,
+            }),
+            serde_json::json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta", "index": 1,
+                    "delta": {"type": "text_delta", "text": "subagent answer"}
+                },
+                "parent_tool_use_id": agent,
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "message": {"role": "assistant", "model": "claude-haiku-sub"},
+                "parent_tool_use_id": agent,
+            }),
+            serde_json::json!({
+                "type": "user",
+                "message": {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_sub_bash",
+                    "content": "sub output"
+                }]},
+                "parent_tool_use_id": agent,
+            }),
+        ];
+        let engine = ClaudeEngine::new();
+        for line in lines {
+            let mut out = Vec::new();
+            engine.parse_line(&line.to_string(), &mut out);
+            assert!(
+                out.is_empty(),
+                "subagent line leaked into main turn: {line} -> {out:?}"
+            );
+        }
+
+        // 主轮次（parent_tool_use_id 为 null）仍照常解析。
+        let mut out = Vec::new();
+        engine.parse_line(
+            &serde_json::json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta", "index": 0,
+                    "delta": {"type": "text_delta", "text": "main"}
+                },
+                "parent_tool_use_id": null,
+            })
+            .to_string(),
+            &mut out,
+        );
+        assert!(
+            matches!(out.as_slice(), [EngineEvent::Delta(text)] if text == "main"),
+            "{out:?}"
+        );
     }
 }

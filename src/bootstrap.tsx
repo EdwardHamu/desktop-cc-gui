@@ -6,6 +6,7 @@ import { ipc } from "./lib/ipc";
 import { applyTheme, THEME_STORAGE_KEY } from "./features/settings/theme";
 import { applyFontPreferences, readCachedFontPreferences } from "./features/settings/font";
 import { hydrateBetaFeatures } from "./features/settings/beta-features";
+import { hydrateFileTreePreferences } from "./features/files/tree-preferences";
 import { initializePerformancePreference } from "./lib/performance-preference";
 import { sessionKey, useChatStore } from "./features/chat/store";
 import { getAppVersion } from "./lib/platform";
@@ -14,6 +15,10 @@ import {
   installGlobalCrashHandlers,
   setCrashAppVersion,
 } from "./lib/crash";
+import {
+  initializeNotifications,
+  updateCachedNotificationPreferences,
+} from "./lib/notifications";
 import { AppCrashBoundary } from "./components/crash/AppCrashBoundary";
 
 /**
@@ -57,9 +62,11 @@ export function startApp() {
   void getAppVersion().then(setCrashAppVersion);
 
   // Apply the locally cached theme synchronously, before first paint, so the
-  // window never flashes the wrong color scheme while settings load.
+  // window never flashes the wrong color scheme while settings load. Paint
+  // only: the cache holds a resolved dark/light, and pinning the native
+  // window from it is what used to freeze "跟随系统" to dark on Windows.
   const cachedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
-  if (cachedTheme) applyTheme(cachedTheme);
+  if (cachedTheme) applyTheme(cachedTheme, { syncNative: false });
   // Same for the font preferences: set the root font variables before first
   // paint so custom UI/code fonts don't swap in visibly after settings load.
   applyFontPreferences(readCachedFontPreferences());
@@ -73,6 +80,10 @@ export function startApp() {
       applyTheme(settings.theme);
       applyFontPreferences({
         fontFamily: settings.fontFamily,
+        uiFontSize: settings.uiFontSize,
+        contentFontSize: settings.contentFontSize,
+        codeFontSize: settings.codeFontSize,
+        uiFontWeight: settings.uiFontWeight,
         codeFontFamily: settings.codeFontFamily,
         fontFile: settings.fontFile,
         codeFontFile: settings.codeFontFile,
@@ -80,12 +91,16 @@ export function startApp() {
       if (settings.language && settings.language !== i18n.language) {
         void i18n.changeLanguage(settings.language);
       }
+      updateCachedNotificationPreferences(settings);
+      void initializeNotifications();
     })
     .catch(() => {});
 
   // 内测入口（设置 → 其他 → 内测功能）决定侧栏和页签条是否渲染，随启动设置
   // 一起水合（共用同一个缓存的 settings promise）。
   void hydrateBetaFeatures();
+  // 文件树是否隐藏 Git 忽略项（设置 → 通用 → 行为），同一个缓存的 settings promise。
+  void hydrateFileTreePreferences();
 
   ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
     <React.StrictMode>
@@ -94,17 +109,6 @@ export function startApp() {
       </AppCrashBoundary>
     </React.StrictMode>,
   );
-  // Analytics stays off the cold-start critical path: install after first paint
-  // via dynamic import. setTimeout (not requestIdleCallback) because older
-  // WebKitGTK lacks it. The install itself no-ops outside production.
-  window.setTimeout(() => {
-    void import("./lib/analytics")
-      .then(({ installBaiduTongji }) => installBaiduTongji())
-      .catch((error) => {
-        console.warn(
-          "[analytics] deferred Baidu Tongji install failed",
-          error instanceof Error ? error.message : String(error),
-        );
-      });
-  }, 3000);
+  // Analytics (Baidu Tongji) is a backend-only page-view beacon now
+  // (src-tauri/src/baidu_tongji.rs): no remote script runs in any webview.
 }

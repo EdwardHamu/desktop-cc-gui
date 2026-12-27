@@ -233,6 +233,8 @@ mod channel_tests {
             session_id: None,
             workspace: std::env::temp_dir(),
             prompt: "ask".into(),
+            prompt_contributions: vec![],
+            native_compact: false,
             images: vec![],
             model: Some("native-model".into()),
             effort: Some("medium".into()),
@@ -241,7 +243,10 @@ mod channel_tests {
             additional_dirs: vec![],
             provider_id: None,
             computer_use: None,
+            memory_bot: None,
             allowed_tools: None,
+            no_tools: false,
+            workspace_extensions: false,
         };
         let built = KimiEngine.host_command(&req, "kimi").unwrap();
         let args: Vec<_> = built.command.as_std().get_args().collect();
@@ -255,6 +260,8 @@ mod channel_tests {
             session_id: Some("existing-session".into()),
             workspace: std::env::temp_dir(),
             prompt: "routing probe".into(),
+            prompt_contributions: vec![],
+            native_compact: false,
             images: vec![],
             model: Some("selected-model".into()),
             effort: None,
@@ -263,7 +270,10 @@ mod channel_tests {
             additional_dirs: vec![],
             provider_id: Some("plugin_model-switcher_probe".into()),
             computer_use: None,
+            memory_bot: None,
             allowed_tools: None,
+            no_tools: false,
+            workspace_extensions: false,
         };
         let mut env = HashMap::from([
             ("KIMI_BASE_URL".into(), "https://selected.invalid/v1".into()),

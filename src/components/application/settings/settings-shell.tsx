@@ -14,6 +14,7 @@ import X from "lucide-react/dist/esm/icons/x";
 import ArrowLeft from "lucide-react/dist/esm/icons/arrow-left";
 import Search from "lucide-react/dist/esm/icons/search";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
+import { SidebarDisclosure } from "@/components/application/ai-chat/repo-tree";
 import {
   WorkspaceSortableList,
   type RepoDragChrome,
@@ -25,6 +26,7 @@ import { needsWindowControls, useTitlebarStyle } from "@/features/settings/title
 import { IS_MAC } from "@/lib/platform";
 import { cx } from "@/utils/cx";
 import { useBrowserOcclusion } from "@/features/browser/occlusion";
+import { isImeKey, useImeComposition } from "@/hooks/use-ime-composition";
 import {
   matchSettingsSearch,
   type SettingsSearchEntry,
@@ -99,6 +101,15 @@ const RAIL_ROW = "flex items-center gap-1.5 rounded-lg p-1.5 text-left";
  *  control right) instead of stretching them edge to edge. */
 const CONTENT_COLUMN = "mx-auto w-full max-w-[720px]";
 
+/** Wider reading column for pages whose body is a row of equal cards with a
+ *  label + control header each (远程访问 › 外网访问). At 720 the three cards get
+ *  234px and the widest header ("部署中转" / "Deploy relay" + its two buttons)
+ *  needs ~248 / ~284, so the label wrapped onto a second line. */
+const WIDE_CONTENT_COLUMN = "mx-auto w-full max-w-[880px]";
+
+/** Pages that read wider than the default column. */
+const WIDE_PAGES: Record<string, true> = { webAccess: true };
+
 /** Search-hit reveal: how long the target row keeps its ring once it is on
  *  screen, and how long the shell waits for a page to paint it — 通用 only
  *  renders its rows after its settings read lands, so a click usually reveals
@@ -143,6 +154,10 @@ export interface SettingsNavGroup {
   /** Initial state of a collapsible group the user hasn't toggled yet
    *  (default: folded). */
   defaultExpanded?: boolean;
+  /** 可选的受控折叠状态，由调用方负责持久化；当前页在本组时仍会展开，
+   *  直到用户在本次打开期间手动折叠。 */
+  expanded?: boolean;
+  onExpandedChange?: (expanded: boolean) => void;
   /** When set, the group's items render as a drag-sortable list (the item
    *  icon becomes the grip, md+ vertical rail only) and a drop reports the
    *  new key order. */
@@ -354,7 +369,9 @@ function SortableNavItems({
 
 /** Expanded state for one rail group: explicit user fold state wins, then
  *  the group default, then "the current page lives here" (so a deep link
- *  never lands in a folded group). An active search expands everything. */
+ *  never lands in a folded group). A persisted (controlled) fold yields to
+ *  the current page too, since it outlives the deep-link remount that
+ *  clears `expandedGroups`. An active search expands everything. */
 function isRailGroupExpanded(
   group: SettingsNavGroup,
   groupKey: string,
@@ -365,6 +382,9 @@ function isRailGroupExpanded(
   if (!group.collapsible || searching) return true;
   const explicit = expandedGroups[groupKey];
   if (explicit !== undefined) return explicit;
+  if (group.expanded !== undefined) {
+    return group.expanded || group.items.some((item) => item.key === page);
+  }
   if (group.defaultExpanded) return true;
   return group.items.some((item) => item.key === page);
 }
@@ -412,7 +432,11 @@ function RailGroupSection({
           <button
             type="button"
             aria-expanded={expanded}
-            onClick={() => onToggleGroup(groupKey, !expanded)}
+            onClick={() => {
+              if (searching && group.onExpandedChange) return;
+              onToggleGroup(groupKey, !expanded);
+              group.onExpandedChange?.(!expanded);
+            }}
             className={cx(
               "hidden w-auto shrink-0 cursor-pointer items-center gap-1.5 rounded-lg p-1.5 text-left md:flex md:w-full",
               "outline-none transition-colors duration-150 ease hover:bg-background-secondary-hover/60 focus-visible:ring-2 focus-visible:ring-border-focus-ring",
@@ -434,7 +458,24 @@ function RailGroupSection({
             {group.label}
           </span>
         ))}
-      {group.onReorderItems && !searching ? (
+      {group.onExpandedChange ? (
+        <>
+          <div className="flex flex-row gap-1 md:hidden">
+            {group.items.map((item) => (
+              <NavButton key={item.key} item={item} selected={item.key === page} onSelect={onSelect} />
+            ))}
+          </div>
+          <div className="hidden md:block" data-settings-plugin-items>
+            <SidebarDisclosure expanded={expanded} keepMounted>
+              {group.onReorderItems && !searching ? (
+                <SortableNavItems group={group} page={page} onSelect={onSelect} />
+              ) : group.items.map((item) => (
+                <NavButton key={item.key} item={item} selected={item.key === page} onSelect={onSelect} />
+              ))}
+            </SidebarDisclosure>
+          </div>
+        </>
+      ) : group.onReorderItems && !searching ? (
         <SortableNavItems
           group={group}
           page={page}
@@ -501,6 +542,7 @@ function SettingsRail({
   onRailScrolled: (scrolled: boolean) => void;
 }) {
   const { t } = useTranslation();
+  const { ownsKey, inputProps } = useImeComposition();
   /** Enter opens the top result: the label lane and the hit lane both put
    *  their best match first, the hit lane because it leads the rail. */
   const firstHit = resultGroups[0]?.hits[0] ?? null;
@@ -542,11 +584,13 @@ function SettingsRail({
           </span>
         </button>
         <Input
+          {...inputProps}
           aria-label={t("common.search")}
           placeholder={t("settings.searchPlaceholder")}
           value={query}
           onChange={onQueryChange}
           onKeyDown={(event) => {
+            if (ownsKey(event.nativeEvent)) return;
             if (event.key === "Enter" && firstHit) {
               event.preventDefault();
               onSelectHit(firstHit);
@@ -556,7 +600,6 @@ function SettingsRail({
               // The react-aria input stops keydown propagation, so
               // Escape can't fall through to the window close listener —
               // clear a query first, close the page when the box is empty.
-              event.stopPropagation();
               if (query) onQueryChange("");
               else onClose();
             }
@@ -666,9 +709,11 @@ function SettingsContent({
   onClose: () => void;
 }) {
   const bodyRef = useRef<HTMLDivElement | null>(null);
-  /** Row currently flashing; sees the value that is live when an async page
-   *  finally paints it (`settings-rows.tsx`). */
-  const [flashAnchor, setFlashAnchor] = useState<string | null>(null);
+  /** Whether the request's anchor is currently flashing. A transient
+   *  timer-driven flag, not a copy of the anchor prop: the anchor itself is
+   *  read from `anchorRequest` when rendering the provider, so no prop value
+   *  is stored and nothing survives a request change. */
+  const [flashOn, setFlashOn] = useState(false);
 
   useEffect(() => {
     const request = anchorRequest;
@@ -676,7 +721,7 @@ function SettingsContent({
     const container = bodyRef.current;
     if (!container) return;
     const { anchor } = request;
-    setFlashAnchor(null);
+    setFlashOn(false);
     let activated = false;
     let flashTimer: number | undefined;
     let waitTimer: number | undefined;
@@ -707,9 +752,9 @@ function SettingsContent({
         block: "center",
         behavior: prefersReducedMotion() ? "auto" : "smooth",
       });
-      setFlashAnchor(anchor);
+      setFlashOn(true);
       flashTimer = window.setTimeout(
-        () => setFlashAnchor(null),
+        () => setFlashOn(false),
         ANCHOR_FLASH_MS,
       );
       return true;
@@ -734,7 +779,7 @@ function SettingsContent({
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {/* The title row doubles as a window drag region ("deep": blank spots
           drag, Tauri toggles maximize on double-click, buttons stay
-          clickable). Title and page body share CONTENT_COLUMN (same px,
+          clickable). Title and page body share the page's column (same px,
           same padding), so wide windows center both on one axis; the close
           button sits in the title's grid cell (justify-self) and never
           shifts that axis. */}
@@ -744,7 +789,7 @@ function SettingsContent({
       >
         <div
           className={cx(
-            CONTENT_COLUMN,
+            WIDE_PAGES[page] ? WIDE_CONTENT_COLUMN : CONTENT_COLUMN,
             "col-start-1 row-start-1 flex min-w-0 items-center gap-3 pr-8",
           )}
         >
@@ -772,8 +817,11 @@ function SettingsContent({
           className="h-full overflow-y-auto px-4 pb-4 md:px-8 md:pb-8"
           onScroll={(e) => onContentScrolled(e.currentTarget.scrollTop > 0)}
         >
-          <div className={CONTENT_COLUMN} ref={bodyRef}>
-            <SettingsAnchorFlashProvider anchor={flashAnchor}>
+          <div
+            className={WIDE_PAGES[page] ? WIDE_CONTENT_COLUMN : CONTENT_COLUMN}
+            ref={bodyRef}
+          >
+            <SettingsAnchorFlashProvider anchor={flashOn ? anchorRequest?.anchor ?? null : null}>
               {renderPage(page)}
             </SettingsAnchorFlashProvider>
           </div>
@@ -818,11 +866,14 @@ export function SettingsShell({
   const openPage = defaultPage ?? firstKey;
   const [page, setPage] = useState<string>(openPage);
 
-  // Escape returns to the app; the search input stops propagation first so
-  // a query-cleared Escape never closes the page.
+  // A dialog above Settings owns its Escape regardless of window listener order.
+  const shellRef = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key !== "Escape" || event.defaultPrevented || isImeKey(event)) return;
+      const dialog = event.target instanceof Element && event.target.closest("dialog");
+      if (dialog && dialog !== shellRef.current) return;
+      onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -941,6 +992,7 @@ export function SettingsShell({
 
   return (
     <dialog
+      ref={shellRef}
       open
       aria-label={ariaLabel}
       className={cx(

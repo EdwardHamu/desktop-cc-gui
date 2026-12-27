@@ -18,7 +18,7 @@ export default defineConfig({
   },
   test: {
     environment: "jsdom",
-    setupFiles: [path.join(projectRoot, "vitest.setup.ts")],
+    setupFiles: [path.join(projectRoot, "vitest.setup.ts"), "src/test-setup.ts"],
     include: ["src/**/*.{test,spec}.{ts,tsx}"],
   },
 });

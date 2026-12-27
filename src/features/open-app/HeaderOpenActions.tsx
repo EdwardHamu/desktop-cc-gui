@@ -159,15 +159,24 @@ function AddProgramDialog({
 
 export function HeaderOpenActions({ workspacePath }: { workspacePath: string }) {
   const { t } = useTranslation();
-  // Editors open the file shown in the active editor tab; Finder always
-  // reveals the workspace folder.
-  const activeFilePath = useFilesStore((s) => s.activeFilePath);
+  // Session tab keys are identities; external editors need their native source.
+  // Finder still reveals the workspace folder.
+  const activeFilePath = useFilesStore((s) => {
+    const path = s.activeFilePath;
+    if (!path) return null;
+    const entry = s.fileStates[path];
+    if (!entry?.session) return path.startsWith("session:") ? null : path;
+    const target = entry.session;
+    if (target.remote || target.remotePath || ["dsh", "opencode", "agy"].includes(target.engine)) return null;
+    return entry.sourcePath || null;
+  });
   const terminalOpen = useTerminalStore((s) => s.open);
   const toggleTerminal = useTerminalStore((s) => s.toggle);
   const pinnedIds = useSyncExternalStore(subscribePinnedIds, readPinnedIds);
   const [selectedId, setSelectedId] = useState(readSelectedOpenAppId);
   const [customApps, setCustomApps] = useState<CustomApp[]>(readCustomApps);
   const [addDialogOpen, setAddDialogOpen] = useState(false);
+  const [openError, setOpenError] = useState<string | null>(null);
   const {
     isOpen: menuOpen,
     triggerRef,
@@ -179,18 +188,20 @@ export function HeaderOpenActions({ workspacePath }: { workspacePath: string }) 
   const openTarget = useCallback(
     async (target: OpenAppTarget | CustomApp) => {
       const path = resolveOpenAppPath(target, { workspacePath, activeFilePath });
+      setOpenError(null);
       try {
         if ("path" in target) {
           await openCustomProgram(path, target);
         } else {
           await openPathInTarget(path, target);
         }
-      } catch {
-        // Silent by design: the target app is typically just not installed,
-        // and the header cluster has no error surface worth interrupting for.
+      } catch (error) {
+        setOpenError(
+          t("openApp.openFailed", { target: target.label, message: String(error) }),
+        );
       }
     },
-    [workspacePath, activeFilePath],
+    [workspacePath, activeFilePath, t],
   );
 
   const handleSelectTarget = useCallback(
@@ -314,6 +325,18 @@ export function HeaderOpenActions({ workspacePath }: { workspacePath: string }) 
 
   return (
     <div className="flex items-center gap-0.5 px-1.5">
+      {openError && (
+        <ModalShell onClose={() => setOpenError(null)} label={t("openApp.openFailedTitle")}>
+          <p role="alert" className="break-words text-body-medium text-text-error-primary">
+            {openError}
+          </p>
+          <div className="mt-4 flex justify-end">
+            <Button size="small" onClick={() => setOpenError(null)}>
+              {t("common.close")}
+            </Button>
+          </div>
+        </ModalShell>
+      )}
       {OPEN_APP_TARGETS.flatMap((target) => {
         if (!pinnedIdSet.has(target.id)) return [];
         return [
