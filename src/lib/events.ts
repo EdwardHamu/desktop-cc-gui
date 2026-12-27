@@ -28,10 +28,14 @@ export interface EngineEventPayload {
     | "effort"
     | "launch"
     | "served"
+    /** Pi extension state can arrive while the RPC process is idle after done. */
+    | "pi_runtime"
     /** The CLI opened a follow-up turn on its own after `done` (a background
      *  task finished): reopen the settled run. Carries no data. */
     | "turn_resumed";
   data: unknown;
+  /** A failed Pi compact request can leave background jobs running. */
+  awaitingFollowup?: boolean;
   /** Emit-side timestamp (Unix ms), stamped in TurnState::push. Absent from
    *  payloads produced before SDK 0.3.8. */
   ts?: number;

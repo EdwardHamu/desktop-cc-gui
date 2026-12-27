@@ -219,7 +219,7 @@ describe("代理快捷开关", () => {
     expect(getProxyQuickToggleAction({ enabled: true, url: "not-a-url" })).toBe("toggle");
   });
 });
-describe("代理快捷开关文案", () => {
+describe("StatusBar", () => {
   let container: HTMLDivElement;
   let root: Root;
 
@@ -236,6 +236,35 @@ describe("代理快捷开关文案", () => {
     container.remove();
     vi.restoreAllMocks();
   });
+  it("refreshes native auto-compaction on each context popover open, not on render or close", async () => {
+    vi.spyOn(ipc, "getAppSettings").mockResolvedValue({ systemProxyEnabled: false } as AppSettings);
+    const onOpen = vi.fn();
+    const render = async () => {
+      await act(async () => {
+        root.render(
+          <HashRouter>
+            <StatusBar autoCompact={{ native: true, enabled: false, threshold: 91.81, onOpen }} />
+          </HashRouter>,
+        );
+      });
+    };
+    await render();
+    const trigger = container.querySelector<HTMLButtonElement>(
+      `button[aria-label="${i18n.t("chat.contextWindow")}"]`,
+    )!;
+    expect(onOpen).not.toHaveBeenCalled();
+    await act(async () => trigger.click());
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    expect(document.querySelector<HTMLInputElement>('[data-testid="auto-compact-threshold"]')?.value).toBe("91.81");
+    await render();
+    await act(async () => {
+      document.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    });
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    await act(async () => trigger.click());
+    expect(onOpen).toHaveBeenCalledTimes(2);
+  });
+
   // 回归：已配置地址但代理关闭时，按钮的 aria-label 必须落到真实文案上。
   // proxyOff/proxyTipOff 曾被误删而组件仍引用它们，纯函数测试发现不了——
   // 只有真的渲染这个状态才能钉住。代理开关挂在 StatusBar 上。

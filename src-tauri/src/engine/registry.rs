@@ -56,6 +56,7 @@ pub struct ChildEntry {
 /// differ must not be written into it — it falls back to a fresh process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FollowupPrefs {
+    pub engine: String,
     pub workspace: std::path::PathBuf,
     pub bin: String,
     pub signature: Option<[u8; 32]>,
@@ -424,6 +425,16 @@ impl ProcessRegistry {
         if let Ok(mut map) = self.2.lock() {
             map.retain(|_, waiting| waiting.identity.run_id != run_id);
         }
+    }
+
+    /// A parked process is live for callbacks, but not a streaming chat turn.
+    pub(crate) fn pi_parked_runs(&self) -> HashMap<String, String> {
+        let parked = self.2.lock().unwrap_or_else(|e| e.into_inner());
+        parked
+            .iter()
+            .filter(|(_, turn)| turn.identity.prefs.engine == "pi")
+            .map(|(id, turn)| (id.clone(), turn.identity.run_id.clone()))
+            .collect()
     }
 
     pub(crate) fn awaiting_followup(&self, session_id: &str) -> Option<Arc<AwaitingFollowup>> {
@@ -884,6 +895,7 @@ mod registry_tests {
     fn awaiting_followup_is_taken_once_per_session_and_cleared_by_run() {
         let registry = ProcessRegistry::default();
         let prefs = || FollowupPrefs {
+            engine: "claude".into(),
             workspace: Default::default(),
             bin: "claude".into(),
             signature: Some([0; 32]),
@@ -1198,6 +1210,7 @@ mod registry_tests {
         // Parked for a background follow-up: the process lives on, but its
         // turn already sent done — an observer that missed it must recover.
         let prefs = FollowupPrefs {
+            engine: "claude".into(),
             workspace: Default::default(),
             bin: "claude".into(),
             signature: Some([0; 32]),

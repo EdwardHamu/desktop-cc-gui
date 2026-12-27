@@ -17,7 +17,7 @@ import {
 } from "@/components/base/action-feedback";
 import { cx } from "@/utils/cx";
 import { formatTokens } from "@/utils/format-tokens";
-import { normalizeAutoCompactThreshold } from "@/features/chat/auto-compact-context";
+import { normalizeAutoCompactThreshold, type AutoCompactSettings } from "@/features/chat/auto-compact-context";
 
 /** Series colours: explicit `color` (+ optional `activeColor`) wins;
  * otherwise the `chart-n` token palette cycles in an order that keeps
@@ -80,6 +80,20 @@ export type UsageLimit = {
   resets: string;
 };
 
+export interface AutoCompactControlSettings extends AutoCompactSettings {
+  /** Native thresholds are derived percentages, not per-session integers. */
+  native?: boolean;
+  enabledDisabled?: boolean;
+  thresholdDisabled?: boolean;
+  /** No effective settings to display yet (loading or read failed). */
+  unavailable?: boolean;
+  /** The switch is known but the model's context window is not. */
+  thresholdUnknown?: boolean;
+  hint?: string;
+  error?: string;
+  onOpen?: () => void;
+}
+
 export interface AgentLimitsCardProps {
   context: {
     /** Window size in tokens (e.g. 1_000_000). */
@@ -118,9 +132,7 @@ export interface AgentLimitsCardProps {
   compacting?: boolean;
   refreshing?: boolean;
   canCompact?: boolean;
-  autoCompact?: {
-    enabled: boolean;
-    threshold: number;
+  autoCompact?: AutoCompactControlSettings & {
     /** No active session: render the controls but keep them inert. */
     disabled?: boolean;
     onEnabledChange: (enabled: boolean) => void;
@@ -364,6 +376,10 @@ function CardActionButton({
   );
 }
 
+function nativeThreshold(value: number) {
+  return Math.round(Math.max(0, Math.min(100, value)) * 100) / 100;
+}
+
 function AutoCompactControls({
   settings,
   text,
@@ -371,54 +387,59 @@ function AutoCompactControls({
   settings: NonNullable<AgentLimitsCardProps["autoCompact"]>;
   text: AgentLimitsCardProps["text"];
 }) {
-  const [draft, setDraft] = useState(String(settings.threshold));
+  const threshold = settings.native ? nativeThreshold(settings.threshold) : settings.threshold;
+  const [draft, setDraft] = useState<string | null>(null);
+  const thresholdDisabled = settings.disabled || settings.thresholdDisabled || settings.thresholdUnknown;
+  const enabledDisabled = settings.disabled || settings.enabledDisabled;
 
-  // No threshold-sync effect: the parent keys this component by threshold, so
-  // a change from outside remounts it with the right draft.
-
-  const commitThreshold = (value = draft) => {
-    const next = normalizeAutoCompactThreshold(value, settings.threshold);
-    setDraft(String(next));
-    settings.onThresholdChange(next);
+  const commitThreshold = (value: number) => {
+    // The caller owns the effective value, including after a failed write.
+    setDraft(null);
+    if (thresholdDisabled || !Number.isFinite(value)) return;
+    const next = settings.native ? nativeThreshold(value) : normalizeAutoCompactThreshold(value, threshold);
+    // Compare at display precision: converting a rounded percentage back to
+    // reserve tokens on an untouched blur could silently change the reserve.
+    if (next !== threshold) settings.onThresholdChange(next);
   };
 
   const toggleLabel = settings.enabled
     ? text.autoCompactDisable ?? "关闭自动压缩"
     : text.autoCompactEnable ?? "开启自动压缩";
-  // No session to bind to: the controls stay visible (the row keeps its shape
-  // from the first launch) but cannot be edited until a chat exists.
-  const disabled = settings.disabled === true;
-  const hint = disabled ? text.autoCompactNoSession ?? toggleLabel : toggleLabel;
+  const hint = enabledDisabled
+    ? settings.hint ?? (settings.disabled ? text.autoCompactNoSession : undefined) ?? toggleLabel
+    : toggleLabel;
 
   return (
     <div className="mr-auto flex items-center gap-1.5">
       <div
         className={cx(
-          "flex h-6 w-11 items-center rounded-md border border-border-button-default bg-background-primary-default px-1.5",
-          disabled && "cursor-not-allowed opacity-50",
+          "flex h-6 items-center rounded-md border border-border-button-default bg-background-primary-default px-1.5",
+          settings.native ? "w-16" : "w-11",
+          thresholdDisabled && "cursor-not-allowed opacity-50",
         )}
       >
         <input
           type="number"
-          min={1}
+          min={settings.native ? 0 : 1}
           max={100}
-          step={1}
-          inputMode="numeric"
-          disabled={disabled}
+          step={settings.native ? 0.01 : 1}
+          inputMode={settings.native ? "decimal" : "numeric"}
+          disabled={thresholdDisabled}
+          placeholder={settings.thresholdUnknown ? "—" : undefined}
           data-testid="auto-compact-threshold"
           aria-label={text.autoCompactThreshold ?? "自动压缩阈值"}
-          value={draft}
+          value={settings.thresholdUnknown ? "" : draft ?? String(threshold)}
           onChange={(event) => setDraft(event.target.value)}
-          onBlur={(event) => commitThreshold(event.currentTarget.value)}
+          onBlur={(event) => commitThreshold(event.currentTarget.valueAsNumber)}
           onKeyDown={(event) => {
-            if (event.key === "Enter") {
-              commitThreshold(event.currentTarget.value);
+            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              event.preventDefault();
               event.currentTarget.blur();
             }
           }}
           className="min-w-0 flex-1 bg-transparent text-right text-caption-1-medium tabular-nums text-text-secondary outline-none disabled:cursor-not-allowed"
         />
-        <span className="pl-0.5 text-caption-1-medium text-text-tertiary">%</span>
+        {!settings.thresholdUnknown && <span className="pl-0.5 text-caption-1-medium text-text-tertiary">%</span>}
       </div>
       <Tooltip>
         <AriaButton
@@ -427,17 +448,16 @@ function AutoCompactControls({
           // neither hover nor focus, so its tooltip could never be read — and
           // this hint is exactly what explains the inert state. The press is
           // guarded instead.
-          aria-disabled={disabled || undefined}
+          aria-disabled={enabledDisabled || undefined}
           aria-label={toggleLabel}
           aria-pressed={settings.enabled}
           onPress={() => {
-            if (disabled) return;
+            if (enabledDisabled) return;
             settings.onEnabledChange(!settings.enabled);
           }}
           className={cx(
             "flex size-6 items-center justify-center rounded-md border border-border-button-default outline-none transition-colors focus-visible:ring-2 focus-visible:ring-border-focus-ring",
-            disabled && "cursor-not-allowed opacity-50",
-            !disabled && "cursor-pointer",
+            enabledDisabled ? "cursor-not-allowed opacity-50" : "cursor-pointer",
             settings.enabled
               ? "bg-background-tertiary-default text-text-primary"
               : "text-text-tertiary hover:bg-background-secondary-hover hover:text-text-secondary",
@@ -451,7 +471,7 @@ function AutoCompactControls({
   );
 }
 
-/** Compact / refresh actions and the per-session auto-compaction controls. */
+/** Compact / refresh actions and auto-compaction controls. */
 function ContextActions({
   text,
   onCompact,
@@ -473,11 +493,10 @@ function ContextActions({
   if (!onCompact && !onRefresh && !autoCompact) return null;
   return (
     <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-border-button-default/40 pt-2.5">
-      {autoCompact ? (
-        // Keyed by threshold: an external change (settings sync, another
-        // surface) remounts the control instead of syncing state in an effect.
+      {autoCompact && !autoCompact.unavailable ? (
+        // Discard an in-progress draft if the value or its authority changes.
         <AutoCompactControls
-          key={autoCompact.threshold}
+          key={`${!!autoCompact.native}:${autoCompact.threshold}:${!!(autoCompact.disabled || autoCompact.thresholdDisabled || autoCompact.thresholdUnknown)}`}
           settings={autoCompact}
           text={text}
         />
@@ -679,6 +698,17 @@ export function AgentLimitsCard({
         canCompact={canCompact}
         autoCompact={autoCompact}
       />
+
+      {autoCompact?.hint && (
+        <p className="mt-1.5 text-caption-1-regular text-text-tertiary [overflow-wrap:anywhere]">
+          {autoCompact.hint}
+        </p>
+      )}
+      {autoCompact?.error && (
+        <p role="alert" className="mt-1.5 text-caption-1-medium text-text-error-primary [overflow-wrap:anywhere]">
+          {autoCompact.error}
+        </p>
+      )}
 
       {/* ------------------------------------------------- plan limits */}
       <PlanLimitsSection

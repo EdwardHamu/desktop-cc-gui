@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import { useChatStore } from "../store";
+import { piRuntime, type PiRuntimeDelta } from "../store/pi-runtime";
 import { useGitStore } from "@/features/git/store";
 import { RunStatusStrip } from "./RunStatusStrip";
 import { deriveTodoList } from "./agent-task-steps";
@@ -711,6 +712,219 @@ describe("RunStatusStrip", () => {
     expect(container.querySelector("[data-testid='todo-detail-overlay']")).toBeNull();
     expect(container.querySelectorAll("[data-todo-item-key]")).toHaveLength(1);
     expect(document.activeElement?.getAttribute("data-todo-item-key")).toBe("定位页面查询零条数原因");
+  });
+});
+
+describe("Pi runtime strip", () => {
+  const id = "workspace/thread";
+  const key = "pi/" + id;
+  const runId = "parked-RPC";
+  let seq = 0;
+
+  function emit(data: PiRuntimeDelta, kind: "pi_runtime" | "done" | "turn_resumed" = "pi_runtime") {
+    act(() => {
+      piRuntime.accept(id, {
+        runId, engine: "pi", sessionId: id, seq: ++seq, kind,
+        data: kind === "done" ? { awaitingFollowup: true } : data,
+      });
+    });
+  }
+
+  function show(sessionKey = key, engine = "pi") {
+    act(() => {
+      root.render(<RunStatusStrip sessionKey={sessionKey} engine={engine} workspacePath={WS} />);
+    });
+  }
+
+  function button(label: string, parent: ParentNode = container) {
+    const found = [...parent.querySelectorAll("button")].find((el) => el.textContent === label);
+    expect(found, label).toBeTruthy();
+    return found!;
+  }
+
+  const panel = () => container.querySelector('[role="tabpanel"]')!;
+  const dialog = () => document.querySelector('[role="dialog"]')!;
+
+  afterEach(() => {
+    act(() => piRuntime.forget(id));
+  });
+
+  it("keeps composer glass outside the scrolling content for both transcript and Pi panels", async () => {
+    useChatStore.setState({ bySession: { [key]: { messages: TURN, streaming: false } as never } });
+    emit({ status: "Planning" });
+    show();
+    for (const label of ["已编辑", "子代理", "目标"]) {
+      await click(pill(label));
+      const surface = panel();
+      expect([...surface.classList]).toEqual(expect.arrayContaining(["chat-glass-surface", "relative", "bg-transparent"]));
+      expect(surface.className).not.toMatch(/surface-frosted|bg-background-primary-default|overflow-y-auto/);
+      expect(surface.firstElementChild?.classList.contains("overflow-y-auto")).toBe(true);
+    }
+  });
+
+  it("uses the raw Pi session id and clears goal details when switching or receiving explicit nulls", async () => {
+    emit({ status: "Budget 5/20" });
+    show("new:pi:/ws");
+    expect(container.textContent).toBe("");
+    show("omp/" + id, "omp");
+    expect(container.textContent).toBe("");
+    show();
+    expect(pill("目标").textContent).toContain("Budget 5/20");
+    await click(pill("目标"));
+    emit({ goal: { objective: "迁移 API", status: "active", doneWhen: ["验证 CLI", "验证 GUI"] } });
+    for (const text of ["迁移 API", "active", "Budget 5/20", "验证 CLI", "验证 GUI"]) {
+      expect(panel().textContent).toContain(text);
+    }
+    show("pi/other");
+    expect(container.textContent).toBe("");
+    show();
+    expect(pill("目标").getAttribute("aria-expanded")).toBe("false");
+    emit({ status: null, goal: null });
+    expect(container.textContent).toBe("");
+  });
+
+  it("replaces only matching transcript pills, shows dependencies and respects an explicit clear", async () => {
+    const messages = [...TURN, todoMsg(4, {
+      replace: true, items: [{ content: "旧任务", status: "pending" }],
+    })];
+    useChatStore.setState({ bySession: { [key]: { messages, streaming: false } as never } });
+    emit({ status: "Planning" });
+    show();
+    expect(pill("任务").textContent).toContain("0/1");
+    expect(pill("子代理")).toBeTruthy();
+    emit({
+      todos: [
+        { id: "A", step: "分析", status: "completed" },
+        { id: "B", step: "修改", status: "in_progress" },
+        { id: "C", step: "验证", status: "blocked", dependsOn: ["B"] },
+      ],
+      jobs: [{ kind: "subagent", id: "helper", state: "running" }],
+    });
+    expect(container.querySelectorAll('[role="tab"]')).toHaveLength(4);
+    expect(pill("已编辑")).toBeTruthy();
+    expect(pill("子代理").textContent).toContain("运行中");
+    expect(pill("任务").textContent).toContain("1/3");
+    await click(pill("任务"));
+    expect(panel().querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("1");
+    expect(panel().textContent).toContain("依赖：B");
+    expect(panel().textContent).toContain("已阻塞");
+    expect(panel().textContent).not.toContain("旧任务");
+    emit({ todos: null });
+    expect(container.querySelectorAll('[role="tab"]')).toHaveLength(3);
+    expect(panel().textContent).toBe("");
+  });
+
+  it("does not count Pi management calls or a historical spawn result as completed jobs", async () => {
+    const messages = [
+      { ...msg(1, "tool", "subagent_spawn · inspect"), result: { details: { jobId: "first", state: "queued" } } },
+      { ...msg(2, "tool", "subagent_wait"), result: { details: { jobId: "first", state: "running", timedOut: true } } },
+      { ...msg(3, "tool", "subagent_inspect"), result: { details: { jobs: [{ jobId: "second", state: "completed" }] } } },
+      { ...msg(4, "tool", "subagent_spawn"), result: { isError: true } },
+      msg(5, "assistant", "done"),
+    ];
+    useChatStore.setState({ bySession: { [key]: { messages, streaming: false } as never } });
+    show();
+    expect(pill("子代理").textContent).toContain("1/2");
+    await click(pill("子代理"));
+    expect(panel().textContent).toContain("状态未知");
+    expect(panel().textContent).not.toContain("运行中");
+    expect(panel().textContent).toContain("first");
+    expect(panel().textContent).toContain("second");
+    emit({ jobs: [{ id: "first", kind: "subagent", state: "running" }] });
+    expect(pill("子代理").textContent).toContain("运行中");
+    expect(panel().textContent).not.toContain("状态未知");
+  });
+
+  it("keeps same-id jobs separate and never treats an RPC exit or exit code as completion", async () => {
+    emit({ jobs: [
+      { id: "1", kind: "subagent", state: "running", label: "检查", model: "test-model" },
+      { id: "1", kind: "background", state: "completed", label: "打包", exitCode: 0, startedAt: 0, endedAt: 1200 },
+      { id: "2", kind: "background", state: "queued", startedAt: Number.MAX_SAFE_INTEGER },
+      { id: "3", kind: "background", state: "waiting" },
+      { id: "4", kind: "background", state: "cancelled" },
+      { id: "5", kind: "background", state: "failed", summary: "<b>not HTML</b>" },
+    ] });
+    show();
+    await click(pill("子代理"));
+    expect(panel().textContent).toContain("test-model");
+    expect(panel().textContent).not.toContain("打包");
+    await click(pill("后台任务"));
+    expect(panel().querySelector("button, b")).toBeNull();
+    for (const text of ["打包", "退出码：0", "耗时：1.2s", "排队中", "等待中", "已取消", "失败", "<b>not HTML</b>"]) {
+      expect(panel().textContent).toContain(text);
+    }
+    emit({ closed: true });
+    expect(pill("后台任务").textContent).toContain("1/5");
+    expect(pill("子代理").textContent).toContain("状态未知");
+    await click(pill("子代理"));
+    expect(panel().textContent).toContain("状态未知");
+    expect(panel().textContent).not.toContain("运行中");
+  });
+
+  it("shares a single visible-panel clock and releases it on hide, collapse and RPC exit", async () => {
+    const setTimer = vi.spyOn(window, "setInterval");
+    const clearTimer = vi.spyOn(window, "clearInterval");
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    const startedAt = Date.now() - 5000;
+    emit({ jobs: [
+      { id: "A", kind: "background", state: "running", startedAt },
+      { id: "B", kind: "background", state: "waiting", startedAt },
+    ] });
+    show();
+    expect(setTimer).not.toHaveBeenCalled();
+    await click(pill("后台任务"));
+    expect(setTimer).toHaveBeenCalledTimes(1);
+    expect(panel().textContent).toContain("耗时");
+    hidden.mockReturnValue(true);
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(clearTimer).toHaveBeenCalledWith(setTimer.mock.results[0].value);
+    hidden.mockReturnValue(false);
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(setTimer).toHaveBeenCalledTimes(2);
+    await click(pill("后台任务"));
+    expect(clearTimer).toHaveBeenCalledWith(setTimer.mock.results[1].value);
+    await click(pill("后台任务"));
+    expect(setTimer).toHaveBeenCalledTimes(3);
+    emit({ closed: true });
+    expect(clearTimer).toHaveBeenCalledWith(setTimer.mock.results[2].value);
+    expect(panel().textContent).not.toContain("耗时");
+  });
+
+  it("confirms the whole parked RPC and allows retry on false or rejection, not on an accepted stop", async () => {
+    const stop = vi.spyOn(ipc, "interruptSession").mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(new Error("disconnected")).mockResolvedValueOnce(true);
+    emit({ jobs: [{ id: "job", kind: "background", state: "running" }] });
+    show();
+    expect(container.textContent).not.toContain("结束后台会话");
+    emit({}, "done");
+    await click(button("结束后台会话"));
+    expect(dialog().textContent).toContain("所有子代理和后台任务");
+    await click(button("取消", dialog()));
+    expect(stop).not.toHaveBeenCalled();
+    for (const attempt of [1, 2, 3]) {
+      await click(button("结束后台会话"));
+      await click(button("结束后台会话", dialog()));
+      expect(stop).toHaveBeenCalledTimes(attempt);
+      expect(stop).toHaveBeenLastCalledWith(runId);
+      if (attempt < 3) expect(container.querySelector('[role="alert"]')).not.toBeNull();
+    }
+    expect(button("正在结束…").disabled).toBe(true);
+    expect(pill("后台任务").textContent).toContain("运行中");
+    emit({ closed: true });
+    expect(container.textContent).not.toContain("正在结束");
+    expect(pill("后台任务").textContent).toContain("状态未知");
+  });
+
+  it("drops the stop prompt when the parked run resumes, even without job details", async () => {
+    const stop = vi.spyOn(ipc, "interruptSession").mockResolvedValue(true);
+    emit({}, "done");
+    show();
+    await click(button("结束后台会话"));
+    expect(dialog()).not.toBeNull();
+    emit({}, "turn_resumed");
+    expect(dialog()).toBeNull();
+    expect(container.textContent).toBe("");
+    expect(stop).not.toHaveBeenCalled();
   });
 });
 

@@ -1,6 +1,7 @@
 import { ipc } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { newId } from "@/lib/id";
+import { piRuntime } from "./pi-runtime";
 import i18n from "@/lib/i18n";
 import {
   dedupeTabs,
@@ -685,6 +686,7 @@ export function createMessagingActions(
         // the id back would resurrect a dead pending key on the next event.
         void reapOrphanedRuns(set, routeRun(result.runId, key));
       }
+      if (engine === "pi" && result.sessionId) piRuntime.bind(result.runId, result.sessionId);
       replayBufferedEngineEvents(result.runId, replayDeps);
       // Stop can precede native spawn while invoke is still in flight; retry
       // the interrupt now that the backend has registered the child.
@@ -694,6 +696,7 @@ export function createMessagingActions(
           ? sessionKey(engine, result.sessionId, tab.workspacePath)
           : key);
       if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
+        if (engine === "pi") piRuntime.close(result.runId);
         finishRunLifecycle(result.runId, "cancelled");
         patchSession(set, liveKey, { settledRunIds: rememberSettledRun(get().bySession[liveKey], result.runId) });
         runRouting.delete(result.runId);
@@ -714,10 +717,12 @@ export function createMessagingActions(
       if (settledRuns.has(requestedRunId)) return false;
       const failedKey = runRouting.get(requestedRunId) ?? key;
       runRouting.delete(requestedRunId);
-      const conflict = String(error).includes("CCGUI_FOLLOWUP_CHANGED");
+      const settingsConflict = String(error).includes("CCGUI_PI_FOLLOWUP_SETTINGS");
+      const conflict = settingsConflict || String(error).includes("CCGUI_FOLLOWUP_CHANGED");
       const uncertain = String(error).includes("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
       const recoveryFailed = (error instanceof Error ? error.message : error) === "CCGUI_CODEX_HISTORY_RECOVERY_FAILED";
       const sendError = uncertain ? i18n.t("chat.followupDeliveryUnknown")
+        : settingsConflict ? i18n.t("chat.piFollowupSettings")
         : conflict ? i18n.t("chat.followupChanged") : recoveryFailed ? errorText(error) : String(error);
       const resumed = routedRunsFor(failedKey).some(id => !priorRoutes.has(id));
       const ownsSend = !pendingSend.cancelled && pendingSends.get(key) === pendingSend;
@@ -814,6 +819,7 @@ export function createMessagingActions(
   }
 
   function settleInterruptedRun(key: string, runId: string) {
+    if (key.startsWith("pi/") || key.startsWith("new:pi:")) piRuntime.close(runId);
     finishRunLifecycle(runId, "cancelled");
     const session = get().bySession[key];
     if (session) patchSession(set, key, { settledRunIds: rememberSettledRun(session, runId) });
@@ -1225,6 +1231,8 @@ export function createMessagingActions(
             sessionKey(t.engine, t.sessionId, t.workspacePath) === targetKey,
         ) ?? active;
       if (!targetTab) return;
+      // Pi alone owns thresholds and continuation, including in a parked RPC.
+      if (targetTab.engine === "pi" && options?.trigger === "threshold") return;
 
       // The tail status strip swaps its label for the whole run. `automatic`
       // stays false: this is a /compact turn we own, so the settle path below

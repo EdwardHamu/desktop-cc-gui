@@ -870,6 +870,7 @@ pub(super) async fn dispatch(
         }
         // The remote UI runs the same orphan sweep over the runs it observes;
         // without this case every silent run there would stay "running".
+        "pi_parked_runs" => ser(crate::engine::pi_parked_runs(app.state()).await),
         "live_runs" => {
             let a: RunIdsArgs = parse_args(&raw)?;
             ser(crate::engine::live_runs(app.state(), a.run_ids).await)

@@ -2,7 +2,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
-import { ipc } from "@/lib/ipc";
+import { ipc, type PiCompactionSnapshot } from "@/lib/ipc";
+import type { AutoCompactControlSettings } from "@/components/application/agent-limits/agent-limits-card";
 import { useChatStore } from "../store";
 import { sessionKey } from "../store/persistence";
 import { EMPTY_SESSION } from "../store/stream";
@@ -14,6 +15,8 @@ import { ConversationFooter } from "./ConversationFooter";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
+    piCompactionRead: vi.fn(),
+    piCompactionWrite: vi.fn(),
     sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
     interruptSession: vi.fn(async () => true),
     rememberSessionModel: vi.fn(async () => {}),
@@ -31,6 +34,9 @@ vi.mock("@/lib/ipc", () => ({
     updateAppSettings: vi.fn(async () => {}),
     rescanSessions: vi.fn(async () => {}),
   },
+}));
+vi.mock("@/lib/transport", async importOriginal => ({
+  ...await importOriginal<typeof import("@/lib/transport")>(), isWeb: false,
 }));
 vi.mock("@/lib/events", () => ({
   listenEngineEvents: vi.fn(async () => () => {}),
@@ -145,6 +151,117 @@ afterEach(async () => {
   container.remove();
   useChatStore.setState({ compactContext: originalCompactContext });
   vi.restoreAllMocks();
+});
+
+describe("Pi 原生压缩", () => {
+  const tab = { ...TAB_A, engine: "pi" };
+  const key = "pi/s-a";
+  const snapshot: PiCompactionSnapshot = {
+    enabled: true, reserveTokens: 16384, model: "p/a", revision: "v1",
+    enabledScope: "global", reserveScope: "global",
+  };
+  const controls = () => statusBarProps.current!.autoCompact as AutoCompactControlSettings;
+  const render = async (model = "p/a", remote = false) => {
+    const piCatalog = { authoritative: true, remote, models: [
+      { id: "p/a", provider: "p", contextWindow: 128000 },
+      { id: "p/b", provider: "p", contextWindow: 256000 },
+    ] };
+    await act(async () => root.render(
+      <ConversationFooter {...footerProps()} active={tab} piModel={model} piCatalog={piCatalog} />,
+    ));
+  };
+  beforeEach(() => {
+    vi.mocked(ipc.piCompactionRead).mockReset().mockResolvedValue(snapshot);
+    vi.mocked(ipc.piCompactionWrite).mockReset();
+    useChatStore.setState({ active: tab, openTabs: [tab], bySession: { [key]: { ...EMPTY_SESSION } } });
+    setAutoCompactEnabled(key, true);
+    setAutoCompactThreshold(key, 10);
+  });
+
+  it("ignores the session threshold and never sends a continuation after a manual request", async () => {
+    const compact = vi.fn(async () => {});
+    const send = vi.spyOn(useChatStore.getState(), "send");
+    useChatStore.setState({ compactContext: compact });
+    await render();
+    expect(compact).not.toHaveBeenCalled();
+    await act(async () => { (statusBarProps.current!.onCompactContext as () => void)(); });
+    expect(compact).toHaveBeenCalledExactlyOnceWith(key, { trigger: "manual" });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("converts using only the selected model window and sends a revisioned single-field patch", async () => {
+    await render();
+    expect(ipc.piCompactionRead).toHaveBeenCalledWith(WS, "p/a");
+    expect(controls()).toMatchObject({ native: true, enabled: true, threshold: 87.2 });
+    const toggle = statusBarProps.current!.onAutoCompactEnabledChange as (v: boolean) => void;
+    vi.mocked(ipc.piCompactionWrite).mockResolvedValueOnce({ ...snapshot, enabled: false, revision: "v2" });
+    await act(async () => { toggle(false); toggle(false); });
+    expect(ipc.piCompactionWrite).toHaveBeenCalledExactlyOnceWith(WS, "p/a", "v1", { enabled: false });
+    expect(controls().enabled).toBe(false);
+    const change = statusBarProps.current!.onAutoCompactThresholdChange as (v: number) => void;
+    vi.mocked(ipc.piCompactionWrite).mockResolvedValueOnce({ ...snapshot, reserveTokens: 12352 });
+    await act(async () => { change(87.2); change(90.35); });
+    expect(ipc.piCompactionWrite).toHaveBeenCalledTimes(2);
+    expect(ipc.piCompactionWrite).toHaveBeenLastCalledWith(WS, "p/a", "v2", { reserveTokens: 12352 });
+    expect(controls().threshold).toBe(90.35);
+  });
+
+  it("discards stale reads and respects project-controlled fields", async () => {
+    const old = Promise.withResolvers<PiCompactionSnapshot>();
+    vi.mocked(ipc.piCompactionRead).mockReturnValueOnce(old.promise).mockResolvedValueOnce({
+      ...snapshot, model: "p/b", enabledScope: "project", reserveScope: "projectModel",
+    });
+    await render();
+    await render("p/b");
+    await act(async () => { old.resolve(snapshot); });
+    expect(controls()).toMatchObject({ threshold: 93.6, thresholdDisabled: true, enabledDisabled: true });
+    (statusBarProps.current!.onAutoCompactEnabledChange as (v: boolean) => void)(false);
+    (statusBarProps.current!.onAutoCompactThresholdChange as (v: number) => void)(95);
+    expect(ipc.piCompactionWrite).not.toHaveBeenCalled();
+  });
+
+  it("does not use the gauge fallback or write a guessed threshold, and skips remote IPC", async () => {
+    vi.mocked(ipc.piCompactionRead).mockResolvedValueOnce({ ...snapshot, model: "p/other" });
+    await render("p/other");
+    expect(controls()).toMatchObject({ enabled: true, thresholdUnknown: true });
+    (statusBarProps.current!.onAutoCompactThresholdChange as (v: number) => void)(50);
+    expect(ipc.piCompactionWrite).not.toHaveBeenCalled();
+    await render("p/a", true);
+    expect(controls().unavailable).toBe(true);
+    expect(ipc.piCompactionRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not substitute a default model when an alias lacks a provider", async () => {
+    await render("alias");
+    expect(ipc.piCompactionRead).toHaveBeenCalledWith(WS, null);
+    expect(controls()).toMatchObject({ enabled: true, thresholdUnknown: true });
+  });
+
+  it("reloads after switching away and back during a write", async () => {
+    const write = Promise.withResolvers<PiCompactionSnapshot>();
+    vi.mocked(ipc.piCompactionWrite).mockReturnValueOnce(write.promise);
+    await render();
+    await act(async () => { (statusBarProps.current!.onAutoCompactEnabledChange as (v: boolean) => void)(false); });
+    await render("p/b");
+    await render();
+    const saved = { ...snapshot, enabled: false, revision: "new" };
+    vi.mocked(ipc.piCompactionRead).mockResolvedValueOnce(saved);
+    await act(async () => { write.resolve(saved); });
+    expect(controls()).toMatchObject({ enabled: false, unavailable: false, threshold: 87.2 });
+    expect(ipc.piCompactionRead).toHaveBeenLastCalledWith(WS, "p/a");
+  });
+
+  it("never reports a conflicting save as committed and re-reads on open", async () => {
+    vi.mocked(ipc.piCompactionRead).mockRejectedValueOnce(new Error("private path"));
+    await render();
+    expect(controls().error).toBe(i18n.t("chat.piCompactReadFailed"));
+    await act(async () => { controls().onOpen?.(); });
+    vi.mocked(ipc.piCompactionWrite).mockRejectedValueOnce(new Error("revision"));
+    await act(async () => { (statusBarProps.current!.onAutoCompactEnabledChange as (v: boolean) => void)(false); });
+    expect(controls()).toMatchObject({ unavailable: true, error: i18n.t("chat.piCompactWriteFailed") });
+    await act(async () => { controls().onOpen?.(); });
+    expect(controls()).toMatchObject({ unavailable: false, enabled: true });
+  });
 });
 
 describe("ConversationFooter 自动压缩续接", () => {

@@ -83,6 +83,7 @@ import {
 } from "@/features/plugins/runtime/hooks";
 import { normalizeEngineEvent, type EngineTerminalFact } from "../normalized-runtime-events";
 import { workspaceMetadata } from "./lifecycle";
+import { piRuntime } from "./pi-runtime";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { sessionSelection } from "./selection";
 import type { AfterTurnEvent, InternalMessageCapture, WorkspaceMetadata } from "@ccgui/plugin-sdk";
@@ -1239,10 +1240,9 @@ function onSession(
   migrateSelectedBot(workspacePath, nativeId);
   // The auto-compaction threshold/toggle follows the draft too: a value set on
   // a brand-new chat must survive the adoption of the native session id.
-  migrateAutoCompactSettings(
-    sessionKey(event.engine, null, workspacePath),
-    newKey,
-  );
+  if (event.engine !== "pi") {
+    migrateAutoCompactSettings(sessionKey(event.engine, null, workspacePath), newKey);
+  }
   // Sidebar row + tab title pick the new session up immediately instead of
   // waiting for the post-turn rescan.
   const firstUser = (deps.get().bySession[newKey]?.messages ?? []).find(
@@ -1315,6 +1315,7 @@ export function settleOrphanedRuns(
     runRouting.delete(runId);
     untrackRun(runId);
     recordTerminal(runId, "error", true);
+    if (key.startsWith("pi/") || key.startsWith("new:pi:")) piRuntime.close(runId);
     if (askLoops.get(key)?.runId === runId) askLoops.delete(key);
     const ids = byKey.get(key);
     if (ids) ids.push(runId);
@@ -1414,7 +1415,7 @@ function usageSnapshot(totals: ParsedUsage): Record<string, number> {
 // the ACK). Settle the old rows, but leave the composer and queue to the
 // registered send. Remember the overlap even after the old route is gone.
 function hasLocalSuccessor(event: ChatEngineEvent, key: string): boolean {
-  if (event.engine !== "claude") return false;
+  if (event.engine !== "claude" && event.engine !== "pi") return false;
   for (const [id, lifecycle] of runLifecycles) {
     if (id !== event.runId && runRouting.get(id) === key && !stoppingRuns.has(id)) {
       lifecycle.priorTurnSettled = true;
@@ -1517,6 +1518,9 @@ function localizedEngineError(message: string): string {
   if (message === "CCGUI_FOLLOWUP_TIMEOUT") return i18n.t("chat.followupTimeout");
   if (message === "CCGUI_FOLLOWUP_REPLY_FAILED") return i18n.t("chat.followupReplyFailed");
   if (message === "CCGUI_FOLLOWUP_CHANGED") return i18n.t("chat.followupChanged");
+  const piCompact = "pi 压缩失败:";
+  if (message.startsWith(piCompact)) return i18n.t("chat.piCompactFailure", { detail: message.slice(piCompact.length) });
+  if (message === "CCGUI_PI_FOLLOWUP_SETTINGS") return i18n.t("chat.piFollowupSettings");
   const permissionFailure = "CCGUI_OPENCODE_PERMISSION_REPLY_FAILED: ";
   if (message.startsWith(permissionFailure)) {
     return i18n.t("chat.opencodePermissionReplyFailed", { detail: message.slice(permissionFailure.length) });
@@ -2027,7 +2031,7 @@ function clearRetry(key: string, deps: EngineEventDeps) {
   }
 }
 
-/** Engine-reported compaction progress (omp rpc-ui `auto_compaction_*`):
+/** Engine-reported compaction progress (Pi `compaction_*`, OMP `auto_compaction_*`):
  *  automatic mid-turn summarization, surfaced as the tail indicator's label
  *  swap. `active: false` clears only an automatic flag — a manual compact
  *  turn owns its flag until the turn settles. */
@@ -2192,20 +2196,22 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
 function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
   const state = deps.get();
   const evictedKey = settledRuns.get(event.runId)?.evictedKey;
+  const piSession = event.engine === "pi" ? event.sessionId ?? piRuntime.sessionFor(event.runId) : null;
   const key =
     runRouting.get(event.runId) ??
     Object.keys(state.bySession).find((candidate) =>
       state.bySession[candidate]?.settledRunIds?.includes(event.runId),
-    ) ?? evictedKey;
-  if (key) noteSessionActivity(key);
+    ) ?? evictedKey ?? (piSession ? sessionKey("pi", piSession, "") : undefined);
   if (!key || state.archivedSessionKeys?.[key]) return;
+  if (event.engine === "pi" && !piRuntime.accept(key.startsWith("pi/") ? key.slice(3) : event.sessionId, event)) return;
+  noteSessionActivity(key);
   settledRuns.delete(event.runId);
   deps.set((s) => {
     const cur = s.bySession[key];
     // Only the follow-up will be in memory. A later tab selection must
     // still read the missing transcript, even after new messages arrive.
     const partial = key === evictedKey && cur?.loading;
-    if (!partial && !cur?.settledRunIds?.includes(event.runId)) return {};
+    if (!partial && !cur?.settledRunIds?.includes(event.runId) && !(event.engine === "pi" && cur)) return {};
     return {
       bySession: {
         ...s.bySession,
@@ -2326,10 +2332,26 @@ export function handleEngineEvents(
       }
       continue;
     }
+    // Side-channel progress does not start a chat turn. It may precede
+    // session discovery or follow done, even after tab/history eviction.
+    if (event.kind === "pi_runtime") {
+      if (event.engine !== "pi") continue;
+      const route = runRouting.get(event.runId);
+      const terminal = settledRuns.get(event.runId);
+      const sessionId = route?.startsWith("pi/") ? route.slice(3)
+        : event.sessionId ?? terminal?.sessionId ?? piRuntime.sessionFor(event.runId);
+      const key = sessionId ? sessionKey("pi", sessionId, "") : route;
+      if (key && deps.get().archivedSessionKeys?.[key]) continue;
+      const settled = !!terminal || !!(key && deps.get().bySession[key]?.settledRunIds?.includes(event.runId));
+      if (!settled && awaitingOwner(event)) bufferEarlyEvent(event);
+      else if (piRuntime.accept(sessionId, event, settled) && route) touchRun(event.runId);
+      continue;
+    }
     if (event.kind === "turn_resumed") {
       reopenSettledRun(event, deps);
       continue;
     }
+    if (event.engine === "pi" && !isCardSettlement && piRuntime.retired(event.sessionId, event.runId)) continue;
     const terminal = settledRuns.get(event.runId);
     const settled = terminal?.kind;
     // EOF stderr/failure can follow Done, and the turn's final usage report
@@ -2369,6 +2391,12 @@ export function handleEngineEvents(
         bufferEarlyEvent(event);
       }
       continue;
+    }
+    if (event.engine === "pi" && !settled && !isCardSettlement && !isPlanEvent &&
+        !state.bySession[key]?.settledRunIds?.includes(event.runId)) {
+      const sessionId = event.kind === "session" && typeof event.data === "string"
+        ? event.data : key.startsWith("pi/") ? key.slice(3) : event.sessionId;
+      if (!piRuntime.accept(sessionId, event)) continue;
     }
     // An open refresh check for this session must not trust its answer now.
     noteSessionActivity(key);

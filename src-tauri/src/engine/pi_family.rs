@@ -35,7 +35,7 @@ fn attach_context_window(mut usage: Value) -> Value {
 }
 
 /// pi and omp are the same CLI protocol (omp is a fork of pi), but they
-/// diverge at spawn: pi runs one-shot `--print --mode json`, while omp runs
+/// diverge at spawn: pi runs `--mode rpc` with a question bridge, while omp runs
 /// `--mode rpc-ui` — the only headless mode where the CLI registers its `ask`
 /// tool (hasUI gate) and bridges the question dialogs as `extension_ui_request`
 /// frames we can answer over stdin.
@@ -716,12 +716,9 @@ impl Engine for PiFamilyEngine {
             // 命令按序执行:get_state 拿 sessionId(json 模式的 session 头帧
             // 在 rpc 没有等价物)→下发任务;omp 额外先协商 v2 分片。早写无
             // 害:输入循环在 session 就绪后才启动,管道会缓冲这些行。
-            let is_omp_compact =
-                self.id == "omp" && req.native_compact && req.images.is_empty();
-            // OMP 将 /compact 作为本地 RPC 命令处理。用普通 prompt 会得到
-            // agentInvoked:false 和 command_output,但不会发 agent_end,宿主因此
-            // 永远等不到回合终态。原生命令的 response 在压缩完成后才返回。
-            let request = if is_omp_compact {
+            // Both RPCs finish manual compaction with a command response, not
+            // agent_end. Never reinterpret a user-defined /compact or drop images.
+            let request = if req.native_compact && req.images.is_empty() {
                 serde_json::json!({ "id": "ccgui-compact", "type": "compact" })
             } else {
                 let mut prompt = serde_json::json!({
@@ -829,49 +826,6 @@ impl Engine for PiFamilyEngine {
     }
 }
 
-fn parse_pi_family_line_for_engine(
-    id: &str,
-    sidecar: Option<&std::path::Path>,
-    line: &str,
-    out: &mut Vec<EngineEvent>,
-) {
-    // Avoid a second JSON parse for normal OMP stream frames; only compact
-    // responses need the OMP-specific terminal mapping below.
-    if id == "omp"
-        && line.contains("\"command\"")
-        && line.contains("\"compact\"")
-        && parse_omp_compact_response(line, out)
-    {
-        return;
-    }
-    parse_pi_family_line_with_sidecar(line, out, sidecar);
-}
-
-fn parse_omp_compact_response(line: &str, out: &mut Vec<EngineEvent>) -> bool {
-    let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return false;
-    };
-    if value.get("type").and_then(Value::as_str) != Some("response")
-        || value.get("command").and_then(Value::as_str) != Some("compact")
-    {
-        return false;
-    }
-
-    if value.get("success").and_then(Value::as_bool) == Some(true) {
-        out.push(EngineEvent::Done {
-            session_id: None,
-            usage: None,
-        });
-    } else {
-        let error = value
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("未知错误");
-        out.push(EngineEvent::Error(format!("omp 压缩失败:{error}")));
-    }
-    true
-}
-
 impl PiFamilyEngine {
     /// 重组一条 v2 `rpc_chunk` 序列;收齐时返回完整帧文本。乱序/重复分片
     /// 都接受;count 自相矛盾的序列整条丢弃。
@@ -961,15 +915,17 @@ pub(crate) fn extension_ui_answer_frame(
     })
 }
 
-/// Shared NDJSON parser for pi and omp (`--mode json`).
+#[cfg(test)]
 fn parse_pi_family_line(line: &str, out: &mut Vec<EngineEvent>) {
-    parse_pi_family_line_with_sidecar(line, out, None);
+    parse_pi_family_line_for_engine("pi", None, line, out);
 }
 
-fn parse_pi_family_line_with_sidecar(
+/// Shared NDJSON parser for Pi RPC and OMP RPC-UI.
+fn parse_pi_family_line_for_engine(
+    engine: &str,
+    sidecar: Option<&std::path::Path>,
     line: &str,
     out: &mut Vec<EngineEvent>,
-    sidecar: Option<&std::path::Path>,
 ) {
     // Stream updates can include the entire growing message twice (message
     // and assistantMessageEvent.partial). Skip those snapshots without
@@ -1002,7 +958,13 @@ fn parse_pi_family_line_with_sidecar(
         }
         return;
     }
-    let event_type = envelope.kind.as_str();
+    // Pi RPC forwards manual and automatic progress under the same names.
+    // Keep accepting the auto_* frames used by OMP and older Pi versions.
+    let event_type = match (engine, envelope.kind.as_str()) {
+        ("pi", "compaction_start") => "auto_compaction_start",
+        ("pi", "compaction_end") => "auto_compaction_end",
+        (_, kind) => kind,
+    };
     if !matches!(
         event_type,
         "session"
@@ -1050,10 +1012,8 @@ fn parse_pi_family_line_with_sidecar(
                 }
             }
         }
-        // omp rpc-ui 的命令响应:get_state 带回 sessionId(json 模式的
-        // session 头帧在 rpc 模式没有等价物);prompt 下发失败和 OMP compact
-        // 失败是致命的,其余命令失败仅告警。negotiate_protocol 失败 = 服务端
-        // 只讲 v1,大帧可能截断降级,但会话本身不受影响。
+        // get_state supplies the session id. Only a compact response settles
+        // manual compaction: compaction_end can also precede an automatic retry.
         "response" => {
             let command = value.get("command").and_then(Value::as_str).unwrap_or("");
             let success = value
@@ -1061,7 +1021,12 @@ fn parse_pi_family_line_with_sidecar(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if success {
-                if command == "get_state" {
+                if command == "compact" {
+                    out.push(EngineEvent::Done {
+                        session_id: None,
+                        usage: None,
+                    });
+                } else if command == "get_state" {
                     if let Some(id) = value
                         .pointer("/data/sessionId")
                         .and_then(Value::as_str)
@@ -1076,10 +1041,13 @@ fn parse_pi_family_line_with_sidecar(
                     .and_then(Value::as_str)
                     .unwrap_or("未知错误");
                 match command {
-                    "prompt" => out.push(EngineEvent::Error(format!("omp 任务下发失败:{error}"))),
+                    "compact" => out.push(EngineEvent::Error(format!("{engine} 压缩失败:{error}"))),
+                    "prompt" => {
+                        out.push(EngineEvent::Error(format!("{engine} 任务下发失败:{error}")))
+                    }
                     "negotiate_protocol" => {}
                     _ => out.push(EngineEvent::Warn(format!(
-                        "omp 命令 {command} 失败:{error}"
+                        "{engine} 命令 {command} 失败:{error}"
                     ))),
                 }
             }
@@ -1193,9 +1161,6 @@ fn parse_pi_family_line_with_sidecar(
             }
         }
         "auto_compaction_start" => {
-            // Forwarded by rpc-ui (omp) only — pi's rpc whitelist carries
-            // just the end event, which harmlessly clears a never-shown
-            // indicator.
             out.push(EngineEvent::Compaction {
                 active: true,
                 reason: value
@@ -1347,7 +1312,7 @@ fn nested_error_text(value: &Value, prefix: &[&str]) -> Option<String> {
 /// 退化为逐题 select/editor 链(多选是 CLI 侧的多轮 select 循环),所以线
 /// 上只有单选与自由文本;每个需应答的 method 映射为一张问题卡,应答帧由
 /// `extension_ui_answer_frame` 构造。cancel 是撤销通知(无需应答,关掉卡片即可);
-/// notify/setStatus/setWidget 等 fire-and-forget method 不在此出现。
+/// 无需应答的 setStatus 等由 Pi 运行状态适配层独立处理。
 fn parse_ui_request(value: &Value, out: &mut Vec<EngineEvent>) {
     let method = value.get("method").and_then(Value::as_str).unwrap_or("");
     if method == "cancel" {
@@ -1693,23 +1658,23 @@ export default function () {{ appendFileSync(process.env.CCGUI_MARKER, "{name}")
     }
 
     #[test]
-    fn omp_native_compact_uses_the_rpc_command_and_nothing_else_does() {
-        // ccgui 的内置 /compact：OMP 改走原生 compact 命令。
-        let mut req = plan_req(None);
-        req.prompt = "/compact".to_string();
-        req.native_compact = true;
-        assert_eq!(rpc_command_types(&omp(), &req), vec!["compact"]);
-        // pi 没有这条命令，保持普通 prompt。
-        assert_eq!(rpc_command_types(&pi(), &req), vec!["prompt"]);
+    fn pi_and_omp_only_compact_marked_requests_without_images() {
+        for engine in [pi(), omp()] {
+            let mut req = plan_req(None);
+            req.prompt = "/compact".to_string();
+            req.native_compact = true;
+            assert_eq!(rpc_command_types(&engine, &req), vec!["compact"]);
 
-        // 用户自定义的同名目录命令由 CLI 自己展开：文本一样，但没有标记，
-        // 绝不能被改写成压缩命令（否则该命令永远执行不到）。
-        req.native_compact = false;
-        assert_eq!(rpc_command_types(&omp(), &req), vec!["prompt"]);
+            req.images.push("data:image/png;base64,iVBORw0KGgo=".into());
+            assert_eq!(rpc_command_types(&engine, &req), vec!["prompt"]);
+            req.images.clear();
 
-        // 带参数的 /compact 聚焦改动 同样是 CLI 的命令，不是宿主按钮。
-        req.prompt = "/compact 聚焦改动".to_string();
-        assert_eq!(rpc_command_types(&omp(), &req), vec!["prompt"]);
+            // The same text can name a user-defined command owned by the CLI.
+            req.native_compact = false;
+            assert_eq!(rpc_command_types(&engine, &req), vec!["prompt"]);
+            req.prompt = "/compact 聚焦改动".to_string();
+            assert_eq!(rpc_command_types(&engine, &req), vec!["prompt"]);
+        }
     }
 
     /// stdin 上除协商/状态等固定前缀外，本次下发的命令类型。
@@ -1896,10 +1861,11 @@ export default function () {{ appendFileSync(process.env.CCGUI_MARKER, "{name}")
         sidecar: &std::path::Path,
     ) -> Vec<EngineEvent> {
         let mut out = Vec::new();
-        parse_pi_family_line_with_sidecar(
+        parse_pi_family_line_for_engine(
+            "pi",
+            Some(sidecar),
             &serde_json::json!({ "type": "message_end", "message": message }).to_string(),
             &mut out,
-            Some(sidecar),
         );
         out
     }
@@ -1972,14 +1938,13 @@ export default function () {{ appendFileSync(process.env.CCGUI_MARKER, "{name}")
     #[test]
     fn message_end_without_a_sidecar_reports_no_served_model() {
         let mut out = Vec::new();
-        parse_pi_family_line_with_sidecar(
+        parse_pi_family_line(
             &serde_json::json!({
                 "type": "message_end",
                 "message": { "model": "requested-model", "responseId": "gen-1" }
             })
             .to_string(),
             &mut out,
-            None,
         );
         assert_eq!(served_model_of(&out), None, "{out:?}");
     }
@@ -2246,12 +2211,6 @@ export default function () {{ appendFileSync(process.env.CCGUI_MARKER, "{name}")
         );
         assert!(matches!(&out[..], [EngineEvent::Error(_)]), "got {out:?}");
 
-        // The shared Pi-family parser must not make Pi treat an OMP-only
-        // response as a terminal event.
-        let mut out = Vec::new();
-        pi().parse_line(&compact_success, &mut out);
-        assert!(out.is_empty(), "got {out:?}");
-
         // Unrelated command failures remain non-terminal warnings.
         let mut out = Vec::new();
         omp().parse_line(
@@ -2278,9 +2237,83 @@ export default function () {{ appendFileSync(process.env.CCGUI_MARKER, "{name}")
     }
 
     #[test]
+    fn pi_manual_compaction_settles_only_on_the_command_response() {
+        let engine = pi();
+        for success in [true, false] {
+            let mut out = Vec::new();
+            engine.parse_line(r#"{"type":"compaction_start","reason":"manual"}"#, &mut out);
+            let mut end = serde_json::json!({
+                "type": "compaction_end", "reason": "manual", "aborted": false, "willRetry": false,
+            });
+            let mut response = serde_json::json!({
+                "type": "response", "id": "ccgui-compact", "command": "compact", "success": success,
+            });
+            if success {
+                end["result"] = serde_json::json!({ "summary": "summary", "tokensBefore": 100 });
+                response["data"] = end["result"].clone();
+            } else {
+                end["errorMessage"] = "Compaction failed: busy".into();
+                response["error"] = "busy".into();
+            }
+            engine.parse_line(&end.to_string(), &mut out);
+            assert!(matches!(
+                &out[..],
+                [
+                    EngineEvent::Compaction { active: true, reason: Some(reason) },
+                    EngineEvent::Compaction { active: false, reason: None },
+                ] if reason == "manual"
+            ));
+
+            out.clear();
+            engine.parse_line(&response.to_string(), &mut out);
+            if success {
+                assert!(matches!(
+                    &out[..],
+                    [EngineEvent::Done {
+                        session_id: None,
+                        usage: None
+                    }]
+                ));
+            } else {
+                assert!(matches!(
+                    &out[..],
+                    [EngineEvent::Error(error)] if error == "pi 压缩失败:busy"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn pi_automatic_compaction_reports_progress_without_settling_the_turn() {
+        for reason in ["threshold", "overflow"] {
+            let start = serde_json::json!({ "type": "compaction_start", "reason": reason });
+            let end = serde_json::json!({
+                "type": "compaction_end", "reason": reason,
+                "aborted": false, "willRetry": reason == "overflow",
+            });
+            for engine in [pi(), omp()] {
+                let mut out = Vec::new();
+                engine.parse_line(&start.to_string(), &mut out);
+                engine.parse_line(&end.to_string(), &mut out);
+                if engine.id == "omp" {
+                    assert!(out.is_empty(), "Pi-only progress leaked into OMP: {out:?}");
+                } else {
+                    assert!(matches!(
+                        &out[..],
+                        [
+                            EngineEvent::Compaction { active: true, reason: Some(actual) },
+                            EngineEvent::Compaction { active: false, reason: None },
+                        ] if actual == reason
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn auto_compaction_events_map_to_compaction_progress() {
         let mut out = Vec::new();
-        parse_pi_family_line(
+        omp().parse_line(
             &serde_json::json!({
                 "type": "auto_compaction_start", "reason": "threshold", "action": "compact",
             })
@@ -2293,7 +2326,7 @@ export default function () {{ appendFileSync(process.env.CCGUI_MARKER, "{name}")
         );
 
         let mut out = Vec::new();
-        parse_pi_family_line(
+        omp().parse_line(
             &serde_json::json!({ "type": "auto_compaction_end" }).to_string(),
             &mut out,
         );

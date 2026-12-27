@@ -7,12 +7,13 @@ import {
 } from "@/components/application/ai-chat/ai-chat-composer";
 import { MessageQueue } from "@/components/application/ai-chat/message-queue";
 import type { ContextSegment } from "@/components/application/agent-limits/agent-limits-card";
-import type { BranchInfo, Workspace } from "@/lib/ipc";
+import type { BranchInfo, EngineCatalog, Workspace } from "@/lib/ipc";
 import type { ActiveSession, QueuedMessage, QueueMoveDirection } from "../store";
 import { useChatStore } from "../store";
 import { ImageLightbox } from "@/components/base/image-lightbox";
 import { imageMetaText } from "@/utils/image-meta";
 import type { AttachmentPreview } from "./use-composer-images";
+import { usePiCompaction } from "./use-pi-compaction";
 import { RunStatusStrip } from "./RunStatusStrip";
 import { QuestionDock, usePendingQuestion } from "./QuestionDock";
 import { PlanReviewDock, usePendingPlanReview } from "./PlanReviewDock";
@@ -229,6 +230,8 @@ function FooterStatusBar({
   workspaces,
   sessionUsage,
   contextMax,
+  piModel,
+  piCatalog,
   branch,
   branches,
   branchRepoName,
@@ -240,6 +243,8 @@ function FooterStatusBar({
   workspaces: Workspace[];
   sessionUsage: unknown;
   contextMax: number;
+  piModel?: string;
+  piCatalog?: EngineCatalog;
   branch: string | undefined;
   branches: BranchInfo[] | undefined;
   branchRepoName: string | undefined;
@@ -278,7 +283,9 @@ function FooterStatusBar({
     () => new Set(),
   );
   const compacting = sessionKeyValue !== "" && compactingKeys.has(sessionKeyValue);
-  const autoCompact = useAutoCompactSettings(sessionKeyValue);
+  const isPi = active?.engine === "pi";
+  const autoCompact = useAutoCompactSettings(isPi ? "" : sessionKeyValue);
+  const native = usePiCompaction(isPi ? active : null, piModel, piCatalog, streaming);
   const autoCompactLatch = useRef<{
     sessionKey: string;
     attemptedAtPct: number | null;
@@ -309,7 +316,7 @@ function FooterStatusBar({
         parked: hasPendingUserInput(session?.messages ?? []),
         sessionId: tab?.sessionId ?? null,
       });
-      if (!shouldResume || !tab) return;
+      if (!shouldResume || !tab || tab.engine === "pi") return;
       void state
         .send(
           t("chat.autoCompactResume"),
@@ -349,14 +356,14 @@ function FooterStatusBar({
   );
 
   const handleCompact = useCallback(() => {
-    if (usage?.pct !== undefined && usage.pct >= autoCompact.threshold) {
+    if (!isPi && usage?.pct !== undefined && usage.pct >= autoCompact.threshold) {
       autoCompactLatch.current = {
         sessionKey: sessionKeyValue,
         attemptedAtPct: usage.pct,
       };
     }
     void compactSession("manual").catch(() => {});
-  }, [autoCompact.threshold, compactSession, sessionKeyValue, usage?.pct]);
+  }, [isPi, autoCompact.threshold, compactSession, sessionKeyValue, usage?.pct]);
 
   useEffect(() => {
     if (autoCompactLatch.current.sessionKey !== sessionKeyValue) {
@@ -369,7 +376,7 @@ function FooterStatusBar({
       autoCompactLatch.current.attemptedAtPct = null;
     }
     if (
-      !sessionKeyValue ||
+      isPi || !sessionKeyValue ||
       !shouldAutoCompact({
         enabled: autoCompact.enabled,
         threshold: autoCompact.threshold,
@@ -388,6 +395,7 @@ function FooterStatusBar({
     autoCompactLatch.current.attemptedAtPct = usagePct ?? null;
     void compactSession("threshold").catch(() => {});
   }, [
+    isPi,
     autoCompact.enabled,
     autoCompact.threshold,
     compactSession,
@@ -461,10 +469,10 @@ function FooterStatusBar({
         compacting={compacting}
         refreshing={refreshing}
         canCompact={Boolean(active) && !streaming && !compacting}
-        autoCompact={autoCompact}
+        autoCompact={isPi ? native.controls : autoCompact}
         autoCompactDisabled={!sessionKeyValue}
-        onAutoCompactEnabledChange={(enabled) => setAutoCompactEnabled(sessionKeyValue, enabled)}
-        onAutoCompactThresholdChange={(threshold) => setAutoCompactThreshold(sessionKeyValue, threshold)}
+        onAutoCompactEnabledChange={isPi ? native.setEnabled : (value) => setAutoCompactEnabled(sessionKeyValue, value)}
+        onAutoCompactThresholdChange={isPi ? native.setThreshold : (value) => setAutoCompactThreshold(sessionKeyValue, value)}
       />
     </div>
   );
@@ -517,6 +525,8 @@ export function ConversationFooter({
   onDropFiles,
   sessionUsage,
   contextMax,
+  piModel,
+  piCatalog,
   branch,
   branches,
   branchRepoName,
@@ -560,6 +570,8 @@ export function ConversationFooter({
   onDropFiles?: (files: File[]) => void;
   sessionUsage: unknown;
   contextMax: number;
+  piModel?: string;
+  piCatalog?: EngineCatalog;
   branch: string | undefined;
   branches: BranchInfo[] | undefined;
   onBranchSelect: (name: string) => void;
@@ -646,6 +658,8 @@ export function ConversationFooter({
           workspaces={workspaces}
           sessionUsage={sessionUsage}
           contextMax={contextMax}
+          piModel={piModel}
+          piCatalog={piCatalog}
           branch={branch}
           branches={branches}
           branchRepoName={branchRepoName}

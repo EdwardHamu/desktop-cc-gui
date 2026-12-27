@@ -191,6 +191,7 @@ pub(super) fn redact_secrets(text: &str) -> String {
     }
     out
 }
+mod pi;
 /// Mutable per-run streaming state shared by the reader loop's dispatch.
 pub(crate) struct TurnState {
     seq: u64,
@@ -217,6 +218,7 @@ pub(crate) struct TurnState {
     gen_ms: u64,
     /// Background tasks the CLI reported as still running.
     pending_background_tasks: usize,
+    pi: Option<Box<pi::PiSession>>,
     /// `done` went out while a background task was still running and the CLI
     /// is kept alive: its self-started follow-up turn is still to come.
     awaiting_followup: bool,
@@ -244,6 +246,7 @@ impl TurnState {
             gen_explicit: false,
             gen_ms: 0,
             pending_background_tasks: 0,
+            pi: None,
             awaiting_followup: false,
             followup_deadline: None,
             followup_rx: None,
@@ -299,6 +302,9 @@ impl TurnState {
             return;
         }
         self.seq += 1;
+        if let Some(pi) = &mut self.pi {
+            pi.seq = self.seq;
+        }
         let mut payload = serde_json::json!({
             "runId": run_id,
             "sessionId": self.native_session_id,
@@ -313,6 +319,9 @@ impl TurnState {
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0),
         });
+        if kind == "error" && engine_id == "pi" && self.awaiting_followup && !self.saw_error {
+            payload["awaitingFollowup"] = Value::Bool(true);
+        }
         if let Some(gen_ms) = gen_ms {
             // Measured generation window (stream open → close, tool execution
             // excluded) for the report that just landed. Absent on every
@@ -370,7 +379,7 @@ pub(crate) struct TurnCore {
     /// 测试构造点没有 db 句柄时为 None——那些路径不产生计划事件。
     pub(crate) db: Option<Arc<crate::db::Db>>,
     /// Launch settings of a chat run eligible for background-follow-up
-    /// parking (`Some` only for chat-sink claude runs). `None` — plugin and
+    /// parking (eligible Claude and local Pi chats only). `None` — plugin and
     /// mission turns, other engines, tests — keeps the old settle behavior:
     /// stdin closes at `done` and the process exits instead of idling.
     pub(crate) followup: Option<FollowupPrefs>,
@@ -569,6 +578,22 @@ impl TurnCore {
         self.dispatch(state, event, false);
     }
 
+    fn resume_followup(&self, state: &mut TurnState) {
+        state.awaiting_followup = false;
+        state.followup_deadline = None;
+        state.followup_rx = None;
+        self.registry.close_followup_input(&self.run_id);
+        state.push(
+            &self.sink,
+            &self.run_id,
+            &self.engine_id,
+            "turn_resumed",
+            Value::Null,
+        );
+        self.sink.flush();
+        self.registry.clear_awaiting_followup(&self.run_id);
+    }
+
     fn park_input(&self, state: &mut TurnState) {
         if let (Some(id), Some(prefs)) = (&state.native_session_id, &self.followup) {
             state.followup_rx = Some(self.registry.set_awaiting_followup(
@@ -628,19 +653,7 @@ impl TurnCore {
                 EngineEvent::Delta(_) | EngineEvent::Thinking(_) | EngineEvent::Message { .. }
             )
         {
-            state.awaiting_followup = false;
-            state.followup_deadline = None;
-            state.followup_rx = None;
-            self.registry.close_followup_input(&self.run_id);
-            state.push(
-                &self.sink,
-                &self.run_id,
-                &self.engine_id,
-                "turn_resumed",
-                Value::Null,
-            );
-            self.sink.flush();
-            self.registry.clear_awaiting_followup(&self.run_id);
+            self.resume_followup(state);
         }
         match event {
             EngineEvent::Delta(text) => {
@@ -996,7 +1009,7 @@ impl TurnCore {
                         usage: None,
                     },
                 };
-                self.dispatch_event(state, event);
+                self.dispatch(state, event, keep_stdin);
             }
             EngineEvent::QuestionSettled { request_id } => {
                 state.permission_deadlines.remove(&request_id);
@@ -1175,13 +1188,19 @@ impl TurnCore {
                 if let Some(id) = session_id {
                     self.adopt_session_id(state, &id, false);
                 }
-                if state.pending_background_tasks > 0 && self.followup.is_some() {
+                if state.pending_background_tasks > 0
+                    && self.followup.is_some()
+                    && state.native_session_id.is_some()
+                {
                     // A background task is still running: the CLI opens a
                     // follow-up turn by itself when it finishes. Settle the
                     // visible turn now so the UI is usable, but keep stdin and
                     // the reader alive (saw_done stays false) so that turn is
                     // still received; `turn_resumed` reopens the run for it.
                     state.awaiting_followup = true;
+                    if self.engine_id == "pi" {
+                        state.followup_deadline = Some(tokio::time::Instant::now() + pi::MAX_IDLE);
+                    }
                     if !keep_stdin {
                         self.park_input(state);
                     }
@@ -1249,6 +1268,12 @@ impl Drop for RunContext {
     fn drop(&mut self) {
         // Also runs when the reader is aborted during interrupt or shutdown.
         super::activity::end(&self.core.run_id);
+        if self.core.engine_id == "pi" && self.core.followup.is_some() {
+            self.core
+                .registry
+                .clear_awaiting_followup(&self.core.run_id);
+            crate::mcp::mark_run_ended(&self.core.run_id);
+        }
         if self.core.engine_id == "claude" && self.core.sink.is_chat() {
             self.core
                 .registry
@@ -1584,16 +1609,31 @@ pub(super) async fn accept_claude_turn(
     let pending = state.pending_background_tasks;
     super::activity::end(&ctx.core.run_id);
     crate::mcp::mark_run_ended(&ctx.core.run_id);
-    ctx.core.run_id = entry.run_id.clone();
+    let previous = std::mem::replace(&mut ctx.core.run_id, entry.run_id.clone());
     ctx.killed = Arc::clone(&entry.killed);
     ctx.preassigned_session_id = Some(session);
     if let Some(prefs) = &ctx.core.followup {
         crate::mcp::register_run(&ctx.core.run_id, &prefs.workspace.to_string_lossy());
     }
+    let pi = state.pi.take();
     *state = begin_process_turn(ctx);
     state.pending_background_tasks = pending;
+    if let Some(mut pi) = pi {
+        pi.run_id = ctx.core.run_id.clone();
+        state.pi = Some(pi);
+        state.push(
+            &ctx.core.sink,
+            &ctx.core.run_id,
+            "pi",
+            "pi_runtime",
+            serde_json::json!({ "continuedFrom": previous }),
+        );
+    }
     if ctx.killed.load(SeqCst) || (!queued && !finish_frame(request).await) {
-        ctx.dispatch_event(state, EngineEvent::Error("Claude stdin closed".into()));
+        ctx.dispatch_event(
+            state,
+            EngineEvent::Error(format!("{} stdin closed", ctx.core.engine_id)),
+        );
     }
     Ok(true)
 }
@@ -1653,6 +1693,12 @@ pub(crate) async fn run_process_reader(
     let mut reader = BufReader::new(stdout);
     let mut line_buf = Vec::new();
     let is_codex = ctx.core.engine_id == "codex";
+    let pi_chat = ctx.core.engine_id == "pi" && ctx.core.followup.is_some();
+    // The provider bridge retains the original path across run-id handoffs.
+    if pi_chat {
+        ctx.cleanup_files
+            .push(super::pi_family::served_models_path(&ctx.core.run_id));
+    }
     let mut usage_tail: Option<codex_usage::UsageTail> = None;
     // Only the stream's own thread id (thread.started) may open the log: a
     // resumed run's preassigned id can name a thread the CLI is no longer
@@ -1810,7 +1856,21 @@ pub(crate) async fn run_process_reader(
                 tokio::time::sleep_until(followup_deadline?).await;
                 Some(())
             } => {
-                ctx.dispatch_event(&mut state, EngineEvent::Error("CCGUI_FOLLOWUP_TIMEOUT".into()));
+                if pi_chat && !state.awaiting_followup {
+                    // Optional goal summary did not start. Settle once.
+                    state.followup_deadline = None;
+                    ctx.core.dispatch(&mut state, EngineEvent::AgentSettled, handoff);
+                    continue;
+                }
+                if pi_chat {
+                    // No callback evidence: close, never infer task success.
+                    ctx.core.registry.close_stdin(&ctx.core.run_id);
+                    let registry = Arc::clone(&ctx.core.registry);
+                    let run = ctx.core.run_id.clone();
+                    tokio::task::spawn_blocking(move || registry.kill(&run));
+                } else {
+                    ctx.dispatch_event(&mut state, EngineEvent::Error("CCGUI_FOLLOWUP_TIMEOUT".into()));
+                }
                 break;
             }
             Some(reply) = declines.join_next(), if !declines.is_empty() => {
@@ -1893,7 +1953,12 @@ pub(crate) async fn run_process_reader(
         }
         state.saw_any_output = true;
         super::activity::output(&ctx.core.run_id, &ctx.core.engine_id);
+        let mut compact_response = false;
         if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+            if pi_chat {
+                compact_response = value["type"] == "response" && value["command"] == "compact";
+                ctx.core.observe_pi(&mut state, &value, handoff);
+            }
             if let Some(deadline) = state.followup_deadline.as_mut() {
                 if value["type"] == "system" && value["subtype"] == "api_retry" {
                     let delay = std::time::Duration::from_millis(
@@ -1918,6 +1983,54 @@ pub(crate) async fn run_process_reader(
             .iter()
             .any(|event| matches!(event, EngineEvent::SessionId(_)));
         for mut event in events {
+            if compact_response && !state.saw_done && !state.saw_error {
+                if state.awaiting_followup {
+                    continue; // Duplicate response after re-parking.
+                }
+                if state.pi.as_ref().is_some_and(|pi| pi.started) {
+                    // A callback began before compact returned. Its agent_settled
+                    // must still own the turn; never close stdin under it.
+                    if let EngineEvent::Error(error) = event {
+                        ctx.dispatch_event(&mut state, EngineEvent::Warn(error));
+                    }
+                    continue;
+                }
+                if state.pending_background_tasks > 0 && state.native_session_id.is_some() {
+                    if let EngineEvent::Error(error) = event {
+                        // This RPC request failed, not the process. Settle the
+                        // UI as failed but retain all pending jobs and controls.
+                        state.gen_end();
+                        state.awaiting_followup = true;
+                        state.followup_deadline = Some(tokio::time::Instant::now() + pi::MAX_IDLE);
+                        ctx.core.park_input(&mut state);
+                        state.push(
+                            &ctx.core.sink,
+                            &ctx.core.run_id,
+                            "pi",
+                            "error",
+                            Value::String(error),
+                        );
+                        continue;
+                    }
+                }
+            }
+            if pi_chat && matches!(event, EngineEvent::AgentSettled) {
+                if state.awaiting_followup
+                    || state.pi.as_ref().is_some_and(|pi| pi.manual_compaction)
+                {
+                    // A duplicate settlement cannot re-park or steal a pending send.
+                    continue;
+                }
+                if state.pending_background_tasks == 0
+                    && state.attempt_error.is_none()
+                    && state.pi.as_ref().is_some_and(|pi| pi.expect_summary)
+                {
+                    state.followup_deadline.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(1)
+                    });
+                    continue;
+                }
+            }
             // Flush the final rollout records BEFORE done/error. Sending them
             // afterwards made observers adopt the already-finished run again.
             if matches!(event, EngineEvent::Done { .. } | EngineEvent::Error(_))
@@ -2176,7 +2289,11 @@ pub(crate) async fn run_process_reader(
                 "done",
                 serde_json::json!({ "usage": null }),
             );
-        } else if failed || !state.saw_any_output || state.attempt_error.is_some() {
+        } else if failed
+            || !state.saw_any_output
+            || state.attempt_error.is_some()
+            || state.pi.as_ref().is_some_and(|pi| pi.manual_compaction)
+        {
             let mut message = state.attempt_error.take().unwrap_or_else(|| {
                 format!(
                     "{} exited with status {}",
@@ -2222,6 +2339,7 @@ pub(crate) async fn run_process_reader(
     if status.is_some() {
         state.confirm_exit(&ctx.core);
     }
+    drop(state.pi.take());
     ctx.core.sink.flush();
     drop(ctx);
     drop(idle_exit);

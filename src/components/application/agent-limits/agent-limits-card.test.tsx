@@ -131,6 +131,93 @@ describe("AgentLimitsCard", () => {
     expect(onThresholdChange).toHaveBeenCalledWith(100);
   });
 
+  describe("native auto-compaction", () => {
+    const settings = () => ({
+      native: true,
+      enabled: false,
+      threshold: 91.808,
+      onEnabledChange: vi.fn(),
+      onThresholdChange: vi.fn(),
+    });
+    const input = () => container.querySelector<HTMLInputElement>("[data-testid='auto-compact-threshold']")!;
+    const toggle = () => container.querySelector<HTMLButtonElement>("[data-testid='auto-compact-toggle']")!;
+
+    it("does not turn a rounded display value into a write on blur or rerender", async () => {
+      const autoCompact = settings();
+      await renderCard({ autoCompact });
+      expect(input().value).toBe("91.81");
+      expect(input().min).toBe("0");
+      expect(input().step).toBe("0.01");
+      await act(async () => input().focus());
+      await renderCard({ autoCompact: { ...autoCompact, enabled: true } });
+      await act(async () => input().blur());
+      for (const threshold of [0, 100, 82.5]) {
+        await renderCard({ autoCompact: { ...autoCompact, threshold } });
+        expect(input().value).toBe(String(threshold));
+        await act(async () => {
+          input().focus();
+          input().blur();
+        });
+      }
+      expect(autoCompact.onThresholdChange).not.toHaveBeenCalled();
+    });
+
+    it("allows decimal edits while switched off and commits only once on Enter", async () => {
+      const autoCompact = settings();
+      await renderCard({ autoCompact: { ...autoCompact, enabledDisabled: true } });
+      expect(toggle().getAttribute("aria-disabled")).toBe("true");
+      expect(input().disabled).toBe(false);
+      await act(async () => {
+        toggle().click();
+        input().focus();
+        input().value = "80.25";
+        input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      });
+      expect(document.activeElement).not.toBe(input());
+      expect(autoCompact.onThresholdChange).toHaveBeenCalledExactlyOnceWith(80.25);
+      expect(autoCompact.onEnabledChange).not.toHaveBeenCalled();
+    });
+
+    it.each([["-5", 0], ["0", 0], ["85.678", 85.68], ["102", 100]] as const)(
+      "normalizes %s to %s on blur",
+      async (value, expected) => {
+        const autoCompact = settings();
+        await renderCard({ autoCompact });
+        await act(async () => {
+          input().focus();
+          input().value = value;
+          input().blur();
+        });
+        expect(autoCompact.onThresholdChange).toHaveBeenCalledExactlyOnceWith(expected);
+      },
+    );
+
+    it("keeps the toggle writable for a read-only or unknown threshold", async () => {
+      const autoCompact = settings();
+      await renderCard({ autoCompact: { ...autoCompact, thresholdDisabled: true, hint: "Project reserve" } });
+      expect(input().disabled).toBe(true);
+      expect(input().value).toBe("91.81");
+      expect(container.textContent).toContain("Project reserve");
+      await renderCard({ autoCompact: { ...autoCompact, thresholdUnknown: true } });
+      expect(input().disabled).toBe(true);
+      expect(input().value).toBe("");
+      await act(async () => toggle().click());
+      expect(autoCompact.onEnabledChange).toHaveBeenCalledExactlyOnceWith(true);
+      expect(autoCompact.onThresholdChange).not.toHaveBeenCalled();
+    });
+
+    it("shows an inline failure instead of invented settings while preserving manual actions", async () => {
+      await renderCard({
+        autoCompact: { ...settings(), unavailable: true, error: "Read failed" },
+        onCompact: vi.fn(),
+      });
+      expect(input()).toBeNull();
+      expect(toggle()).toBeNull();
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe("Read failed");
+      expect(container.querySelector('[data-testid="compact-context-btn"]')).not.toBeNull();
+    });
+  });
+
   it("keeps the auto-compact controls visible but inert without a session", async () => {
     await renderCard({
       autoCompact: {

@@ -595,6 +595,9 @@ export function deriveAgentTaskSteps(
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i];
     if (message.role !== "tool") continue;
+    // Pi extension calls (including inspect/wait/send) are folded by job
+    // identity in the runtime panel, never by the end of a tool invocation.
+    if (engine === "pi" && /^subagent_(spawn|inspect|wait|send|cancel)(?:\s|·|$)/.test(message.text)) continue;
     // Naming ids is itself proof of delegation (`hub` waits carry a generic
     // "hub ·…" label the name heuristic cannot classify).
     const refs = refsByMessage.get(message) ?? [];

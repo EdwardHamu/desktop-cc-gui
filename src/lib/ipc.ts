@@ -1387,6 +1387,15 @@ export interface PiFamilyCustomProviderSummary {
   hasApiKey: boolean;
 }
 
+export interface PiCompactionSnapshot {
+  enabled: boolean;
+  reserveTokens: number;
+  model: string | null;
+  enabledScope: "global" | "project";
+  reserveScope: "global" | "project" | "globalModel" | "projectModel";
+  revision: string;
+}
+
 export interface PiFamilyModelsConfigReadResult {
   file: { path: string; format: "json" | "yaml"; exists: boolean };
   text: string | null;
@@ -1590,6 +1599,11 @@ export const ipc = {
   piFamilyAuthDeleteCredential: (engine: string, providerId: string) =>
     invoke<void>("pi_family_auth_delete_credential", { engine, providerId }),
   // pi/omp custom providers (models.json for pi, models.yml for omp)
+  piCompactionRead: (workspacePath: string, model: string | null) =>
+    invoke<PiCompactionSnapshot>("pi_compaction_read", { workspacePath, model }),
+  piCompactionWrite: (workspacePath: string, model: string | null, revision: string,
+    patch: { enabled: boolean } | { reserveTokens: number }) =>
+    invoke<PiCompactionSnapshot>("pi_compaction_write", { workspacePath, model, revision, ...patch }),
   piFamilyModelsConfigRead: (engine: string) =>
     invoke<PiFamilyModelsConfigReadResult>("pi_family_models_config_read", { engine }),
   piFamilyModelsConfigWrite: (engine: string, text: string) =>
@@ -1722,6 +1736,7 @@ export const ipc = {
     invoke<boolean>("interrupt_session", { sessionId }),
   /** Which of these run ids the host still runs: the orphan sweep asks
    *  before settling a run that has gone silent. */
+  piParkedRuns: () => invoke<Record<string, string>>("pi_parked_runs"),
   liveRuns: (runIds: string[]) => invoke<string[]>("live_runs", { runIds }),
   /** Live activity facts for these runs (run-status panel; polled only while
    *  the panel is open). Runs the host no longer tracks are absent. */

@@ -169,6 +169,43 @@ fn claude_user_mcp_summary(
     serde_json::to_vec(&serde_json::Value::Object(summary)).ok()
 }
 
+/// A resident Pi keeps its startup settings. Changing the compression
+/// policy for future processes must not lock a user out of a parked job.
+/// Keep every other setting (especially tools and extensions) in the guard.
+pub(super) fn pi_digest(
+    command: &tokio::process::Command,
+    files: &[std::path::PathBuf],
+    workspace: &std::path::Path,
+    settings: &std::path::Path,
+) -> Option<[u8; 32]> {
+    let mut root = match read_signature_config(settings) {
+        Ok(bytes) => {
+            let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+            serde_json::from_slice::<serde_json::Value>(json).ok()?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(_) => return None,
+    };
+    root.as_object_mut()?.remove("compaction");
+    let extra = serde_json::to_vec(&canonical_json(&root)).ok()?;
+    digest_with_extra(command, files, workspace, "--session", [], Some(&extra))
+}
+
+#[test]
+fn pi_digest_ignores_only_compaction_policy() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("settings.json");
+    let command = tokio::process::Command::new("pi");
+    let digest = || pi_digest(&command, &[], &dir, &path);
+    let initial = digest().unwrap();
+    std::fs::write(&path, r#"{"compaction":{"enabled":false}}"#).unwrap();
+    assert_eq!(digest(), Some(initial));
+    std::fs::write(&path, r#"{"packages":["changed"]}"#).unwrap();
+    assert_ne!(digest(), Some(initial));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 pub(super) fn claude_digest(
     command: &tokio::process::Command,
     files: &[std::path::PathBuf],

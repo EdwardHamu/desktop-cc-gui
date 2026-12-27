@@ -36,6 +36,7 @@ import {
 } from "./stream";
 import { handleEngineEvents, interruptingRunTerminals, settleOrphanedRuns, upsertSessionMetaInto } from "./engine-events";
 import { computerUseRuns } from "./computer-use";
+import { piRuntime } from "./pi-runtime";
 import {
   mergePlanReviewHistory,
   planReviewsIn,
@@ -948,6 +949,8 @@ export function createSessionActions(
           }),
         ),
       );
+      // Subscribe first: the startup snapshot must not win against newer events.
+      void piRuntime.restore();
       // Settings' CLI enable switch / channel edits: re-filter history and
       // picker options without a restart.
       const onCliConfigChanged = () => void get().refreshEngines();
@@ -1648,6 +1651,7 @@ export function createSessionActions(
       }
       try {
         await ipc.archiveSession(session);
+        if (engine === "pi") piRuntime.forget(sessionId);
         cancelRefreshCheck(key);
       } catch (error) {
         set({ actionError: errorText(error) });
@@ -1696,6 +1700,7 @@ export function createSessionActions(
         return;
       }
       set({ actionError: null });
+      if (engine === "pi") piRuntime.forget(sessionId);
       const key = sessionKey(engine, sessionId, "");
       cancelRefreshCheck(key);
       const tab = get().openTabs.find(

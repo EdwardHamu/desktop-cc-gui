@@ -5,6 +5,8 @@ import { cx } from "@/utils/cx";
 import { useGitStore } from "@/features/git/store";
 import type { GitStatus, Message, TodoItem } from "@/lib/ipc";
 import { useChatStore } from "../store";
+import { piHistoryAgents, usePiRuntime } from "../store/pi-runtime";
+import { PiParkedRun, piRuntimeSections, type PiSection } from "./PiRuntimeStatus";
 import {
   deriveAgentTaskSteps,
   deriveEditedFiles,
@@ -59,7 +61,7 @@ function writeChromeOpen(open: boolean) {
   }
 }
 
-type SectionId = "todo" | "subagent" | "files";
+type SectionId = "todo" | "subagent" | "files" | PiSection["id"];
 
 function baseName(path: string): string {
   const trimmed = path.replace(/[/\\]+$/, "");
@@ -231,10 +233,11 @@ function Pill({
       type="button"
       role="tab"
       aria-selected={selected}
+      aria-expanded={selected}
       title={title}
       onClick={onClick}
       className={cx(
-        "flex h-[26px] cursor-pointer items-center gap-1.5 rounded-[5px] border border-dashed px-2 text-caption-1-medium transition-colors duration-150",
+        "flex min-h-[26px] max-w-full cursor-pointer flex-wrap items-center gap-x-1.5 rounded-[5px] border border-dashed px-2 text-caption-1-medium transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring motion-reduce:transition-none",
         selected
           ? "border-foreground-icon-secondary bg-background-tertiary-default/60 text-text-primary"
           : "border-border-button-default text-text-secondary hover:bg-background-tertiary-default/60",
@@ -659,6 +662,7 @@ function FileRows({
  * list instead of pushing it; collapses via grid-rows animation. */
 function RunStatusPanel({
   section,
+  piPanel,
   steps,
   todos,
   files,
@@ -667,6 +671,7 @@ function RunStatusPanel({
   live,
 }: {
   section: SectionId | null;
+  piPanel: React.ReactNode;
   steps: AgentTaskStep[];
   todos: TodoItem[];
   files: string[];
@@ -677,20 +682,25 @@ function RunStatusPanel({
   return (
     <div
       className={cx(
-        "absolute inset-x-0 bottom-full z-20 grid transition-[grid-template-rows,opacity] duration-200 ease-out",
+        "absolute inset-x-0 bottom-full z-20 grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none",
         section ? "grid-rows-[1fr] opacity-100" : "pointer-events-none grid-rows-[0fr] opacity-0",
       )}
     >
       <div className="min-h-0 overflow-hidden">
         <div
+          key={section}
           role="tabpanel"
-          className="mb-1.5 max-h-[min(40vh,280px)] overflow-y-auto rounded-md border border-dashed border-border-button-default bg-background-primary-default shadow-[0_8px_24px_rgba(0,0,0,0.08)]"
+          className="chat-glass-surface relative mb-1.5 rounded-md border border-dashed border-border-button-default bg-transparent shadow-lg"
         >
-          {section === "subagent" && <SubagentRows steps={steps} />}
-          {section === "todo" && <TodoRows items={todos} live={live} />}
-          {section === "files" && (
-            <FileRows files={files} perFile={perFile} total={total} live={live} />
-          )}
+          {/* Keep the cached glass layer stationary while the list scrolls. */}
+          <div className="max-h-[min(40vh,280px)] overflow-y-auto rounded-[inherit]">
+            {piPanel}
+            {section === "subagent" && <SubagentRows steps={steps} />}
+            {section === "todo" && <TodoRows items={todos} live={live} />}
+            {section === "files" && (
+              <FileRows files={files} perFile={perFile} total={total} live={live} />
+            )}
+          </div>
         </div>
       </div>
     </div>
@@ -698,9 +708,10 @@ function RunStatusPanel({
 }
 
 /** The dashed pill row: one pill per data section, hidden entirely when the
- * section has no data. Counts freeze after a turn completes. */
+ * section has no data. Parked Pi jobs can still update after the turn. */
 function RunStatusPills({
   section,
+  piSections,
   steps,
   todos,
   files,
@@ -709,6 +720,7 @@ function RunStatusPills({
   onToggle,
 }: {
   section: SectionId | null;
+  piSections: PiSection[];
   steps: AgentTaskStep[];
   todos: TodoItem[];
   files: string[];
@@ -722,7 +734,19 @@ function RunStatusPills({
   const todosDone = todos.filter((item) => item.status === "complete").length;
   const todosRunning = streaming && todos.some((item) => item.status === "active");
   return (
-    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5" role="tablist">
+    <div className="flex min-w-0 flex-auto flex-wrap items-center gap-1.5" role="tablist">
+      {piSections.map(({ id, label, icon, count, stats, title }) => (
+        <Pill
+          key={id}
+          selected={section === id}
+          label={label}
+          icon={icon}
+          count={count}
+          stats={stats}
+          title={title}
+          onClick={() => onToggle(id)}
+        />
+      ))}
       {todos.length > 0 && (
         <Pill
           selected={section === "todo"}
@@ -783,6 +807,12 @@ export const RunStatusStrip = memo(function RunStatusStrip({
   engine: string;
   workspacePath: string;
 }) {
+  const { t } = useTranslation();
+  const pi = usePiRuntime(sessionKey.startsWith("pi/") ? sessionKey.slice(3) : null);
+  // Native snapshots supersede transcript inference only for their category.
+  // An explicit empty or cleared list must not resurrect an old todo pill.
+  const nativeTodos = pi?.todos !== undefined;
+  const hasAgentSnapshot = pi?.jobs.some(job => job.kind === "subagent");
   const liveMessages = useChatStore((s) =>
     sessionKey ? (s.bySession[sessionKey]?.messages ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
   );
@@ -813,12 +843,20 @@ export const RunStatusStrip = memo(function RunStatusStrip({
     () => (subagentHistory.length ? [...subagentHistory, ...messages] : messages),
     [subagentHistory, messages],
   );
+  const historyAgents = useMemo(
+    () => engine === "pi" && !hasAgentSnapshot ? piHistoryAgents(allHistory) : [],
+    [engine, hasAgentSnapshot, allHistory],
+  );
+  const piSections = useMemo(() => piRuntimeSections(
+    historyAgents.length ? { ...pi, jobs: [...(pi?.jobs ?? []), ...historyAgents] } : pi, t,
+  ), [pi, historyAgents, t]);
+  const nativeAgents = hasAgentSnapshot || historyAgents.length > 0;
   const steps = useMemo(
-    () => deriveAgentTaskSteps(allHistory, streaming, engine),
-    [allHistory, streaming, engine],
+    () => nativeAgents ? [] : deriveAgentTaskSteps(allHistory, streaming, engine),
+    [nativeAgents, allHistory, streaming, engine],
   );
   const files = useMemo(() => deriveEditedFiles(messages, workspacePath), [messages, workspacePath]);
-  const todos = useMemo(() => deriveTodoList(allHistory), [allHistory]);
+  const todos = useMemo(() => nativeTodos ? [] : deriveTodoList(allHistory), [nativeTodos, allHistory]);
   const buildEditLineStats = useMemo(() => createEditLineStatsBuilder(workspacePath), [sessionKey, workspacePath]);
   const sessionStats = useMemo(() => buildEditLineStats(messages), [buildEditLineStats, messages]);
 
@@ -843,34 +881,34 @@ export const RunStatusStrip = memo(function RunStatusStrip({
   );
 
   const [chromeOpen, setChromeOpen] = useState(readChromeOpen);
-  const [section, setSection] = useState<SectionId | null>(null);
+  const [selection, setSelection] = useState<{ key: string; id: SectionId } | null>(null);
+  const section = selection?.key === sessionKey ? selection.id : null;
+  const piPanel = piSections.find(({ id }) => id === section)?.panel;
 
   // A section whose data vanished collapses itself.
   // Render-time adjustment (React re-renders before paint): an effect would
   // flash the stale panel for a frame first.
-  const sectionData: Record<SectionId, number> = {
-    todo: todos.length,
-    subagent: steps.length,
-    files: files.length,
-  };
-  if (section && sectionData[section] === 0) setSection(null);
+  const hasPanel = piPanel || (section === "todo" && todos.length > 0)
+    || (section === "subagent" && steps.length > 0)
+    || (section === "files" && files.length > 0);
+  if (selection && !hasPanel) setSelection(null);
 
   // Esc collapses the open panel.
   useEffect(() => {
     if (!section) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setSection(null);
+      if (event.key === "Escape" && !event.defaultPrevented) setSelection(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [section]);
 
-  if (steps.length === 0 && files.length === 0 && todos.length === 0) return null;
+  if (!piSections.length && !pi?.parkedRunId && !steps.length && !files.length && !todos.length) return null;
 
   const toggleSection = (id: SectionId) =>
-    setSection((current) => (current === id ? null : id));
+    setSelection((current) => (current?.id === id ? null : { key: sessionKey, id }));
   const toggleChrome = () => {
-    setSection(null);
+    setSelection(null);
     const next = !chromeOpen;
     writeChromeOpen(next);
     setChromeOpen(next);
@@ -880,6 +918,7 @@ export const RunStatusStrip = memo(function RunStatusStrip({
     <div className="relative" data-testid="run-status-strip">
       <RunStatusPanel
         section={section}
+        piPanel={piPanel}
         steps={steps}
         todos={todos}
         files={files}
@@ -889,15 +928,19 @@ export const RunStatusStrip = memo(function RunStatusStrip({
       />
       <div className="flex min-h-7 items-center gap-1.5">
         {chromeOpen ? (
-          <RunStatusPills
-            section={section}
-            steps={steps}
-            todos={todos}
-            files={files}
-            stats={total}
-            streaming={streaming}
-            onToggle={toggleSection}
-          />
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+            <RunStatusPills
+              section={section}
+              piSections={piSections}
+              steps={steps}
+              todos={todos}
+              files={files}
+              stats={total}
+              streaming={streaming}
+              onToggle={toggleSection}
+            />
+            {pi?.parkedRunId && <PiParkedRun key={sessionKey + ":" + pi.parkedRunId} runId={pi.parkedRunId} />}
+          </div>
         ) : (
           <div className="flex-1" />
         )}

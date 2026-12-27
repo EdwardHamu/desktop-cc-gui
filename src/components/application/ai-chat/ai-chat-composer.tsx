@@ -21,6 +21,7 @@ import {
 } from "react-aria-components";
 import {
   AgentLimitsCard,
+  type AutoCompactControlSettings,
   type ContextSegment,
   type UsageLimit,
 } from "@/components/application/agent-limits/agent-limits-card";
@@ -51,7 +52,6 @@ import { ipc } from "@/lib/ipc";
 import { listenSettingsChanged } from "@/lib/events";
 import { useTauriEvent } from "@/hooks/use-tauri-event";
 import { ASSUMED_CONTEXT_WINDOW } from "@/features/chat/usage";
-import type { AutoCompactSettings } from "@/features/chat/auto-compact-context";
 import {
   usePromptCompletion,
   usePromptHistoryNav,
@@ -517,7 +517,7 @@ export function StatusBar({
   compacting?: boolean;
   refreshing?: boolean;
   canCompact?: boolean;
-  autoCompact?: AutoCompactSettings;
+  autoCompact?: AutoCompactControlSettings;
   /** No active session: keep the controls visible but inert. */
   autoCompactDisabled?: boolean;
   onAutoCompactEnabledChange?: (enabled: boolean) => void;
@@ -604,7 +604,11 @@ export function StatusBar({
         {/* Context meter is always on: 0% until the first usage report. */}
         <AriaDialogTrigger
           isOpen={contextOpen}
-          onOpenChange={(o) => allowContextOpenChange(o) && setContextOpen(o)}
+          onOpenChange={(open) => {
+            if (!allowContextOpenChange(open)) return;
+            setContextOpen(open);
+            if (open && !contextOpen) autoCompact?.onOpen?.();
+          }}
         >
           <AriaButton
             ref={contextTriggerRef}

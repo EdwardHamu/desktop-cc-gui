@@ -41,9 +41,11 @@ pub mod omp_daemon;
 pub mod opencode;
 pub mod opencode_server;
 mod opencode_session;
+pub mod pi_compaction;
 pub mod pi_family;
 pub mod pi_family_auth;
 mod pi_family_env;
+mod pi_runtime;
 pub mod plan_review;
 pub mod qoder;
 mod qoder_session;
@@ -581,16 +583,16 @@ fn omp_workspace_extensions_for_launch(
 }
 
 /// Engines that run the host's compact entry as a driver-level command instead
-/// of a chat message: omp has a native `compact` rpc, and the codex app-server
+/// of a chat message: Pi and OMP have a native `compact` RPC, and the codex app-server
 /// has `thread/compact/start`. Every other engine still receives `/compact` as
 /// a prompt and decides for itself what that means.
 fn honors_native_compact(engine: &str) -> bool {
-    matches!(engine, "omp" | "codex")
+    matches!(engine, "pi" | "omp" | "codex")
 }
 
 /// Resolved launch parameters for one send: request, binary, built command.
 struct Launch {
-    claude_signature: Option<[u8; 32]>,
+    followup_signature: Option<[u8; 32]>,
     comparison_model: Option<Option<String>>,
     req: SendRequest,
     bin: String,
@@ -819,7 +821,7 @@ fn prepare_launch(
             wsl,
         )
     });
-    let claude_signature = if engine == "claude" && req.computer_use != Some(true) {
+    let followup_signature = if engine == "claude" && req.computer_use != Some(true) {
         let claude_home = engine_home(Some("CLAUDE_CONFIG_DIR"), ".claude");
         let claude_user_json = crate::mcp::config::claude_user_config_path();
         launch_signature::claude_digest(
@@ -829,11 +831,22 @@ fn prepare_launch(
             &claude_home,
             &claude_user_json,
         )
+    } else if engine == "pi" && !wsl && !req.no_tools && req.allowed_tools.is_none() {
+        // Compare actual launch flags (including model and effort), not the
+        // per-turn prompt. Never read auth.json or discover project resources.
+        pi_family_auth::agent_dir("pi").ok().and_then(|home| {
+            launch_signature::pi_digest(
+                &built.command,
+                &built.cleanup_files,
+                &req.workspace,
+                &home.join("settings.json"),
+            )
+        })
     } else {
         None
     };
     Ok(Launch {
-        claude_signature,
+        followup_signature,
         comparison_model,
         req,
         bin,
@@ -1104,17 +1117,19 @@ async fn send_message_inner_with_sink(
     } else {
         session_id
     };
-    let claude_chat = engine == "claude" && Arc::ptr_eq(&sink, &state.sink);
+    let followup_chat =
+        matches!(engine.as_str(), "claude" | "pi") && Arc::ptr_eq(&sink, &state.sink);
     let parked = session_id
         .as_deref()
-        .filter(|_| claude_chat)
-        .and_then(|id| state.processes.awaiting_followup(id));
+        .filter(|_| followup_chat)
+        .and_then(|id| state.processes.awaiting_followup(id))
+        .filter(|turn| turn.prefs.engine == engine);
     let (killed, reader_abort) = reserve_chat_run(
         &state.processes,
         &engine,
         session_id.as_deref(),
         &run_id,
-        claude_chat && parked.is_none(),
+        followup_chat && parked.is_none(),
         parked.as_ref().map(|p| p.run_id.as_str()),
     )?;
     let reserved = run_id.clone();
@@ -1367,7 +1382,7 @@ async fn send_reserved(
     let db = Arc::clone(&state.db);
     let engine_for_launch = engine.clone();
     let workspace_for_launch = workspace_path.clone();
-    let parked_claude = parked.is_some();
+    let parked_claude = engine == "claude" && parked.is_some();
     let (wsl_tp, mut launch, child_search_path, slash_catalog) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let wsl_tp = wsl_transport::transport_for_workspace(&db, &workspace_for_launch);
@@ -1412,18 +1427,42 @@ async fn send_reserved(
         })
         .await
         .map_err(|e| format!("prepare launch task failed: {e}"))??;
+    let pi_chat = engine == "pi"
+        && wsl_tp.is_none()
+        && !launch.req.no_tools
+        && launch.req.allowed_tools.is_none()
+        && !run_id.starts_with("pa-");
     let followup =
-        (engine == "claude" && Arc::ptr_eq(&sink, &state.sink)).then(|| registry::FollowupPrefs {
-            workspace: launch.req.workspace.clone(),
-            bin: launch.bin.clone(),
-            signature: launch.claude_signature,
-            provider_id: launch.req.provider_id.clone(),
+        ((engine == "claude" || pi_chat) && Arc::ptr_eq(&sink, &state.sink)).then(|| {
+            registry::FollowupPrefs {
+                engine: engine.clone(),
+                workspace: launch.req.workspace.clone(),
+                bin: launch.bin.clone(),
+                signature: launch.followup_signature,
+                provider_id: launch.req.provider_id.clone(),
+            }
         });
     if let Some(waiting) = parked {
         let compatible = followup
             .as_ref()
             .is_some_and(|prefs| waiting.prefs.can_reuse(prefs));
-        let payload = if compatible {
+        let payload = if engine == "pi" {
+            // Hand off only the final prompt or compact command, without
+            // re-sending startup frames or committing a partial line.
+            let command = launch
+                .built
+                .stdin_payload
+                .as_deref()
+                .and_then(|s| s.lines().last());
+            if !compatible || command.is_none() {
+                cleanup_staged_files(&launch.built.cleanup_files);
+                if let Some(restore) = &launch.built.mcp_restore {
+                    restore.restore();
+                }
+                return Err("CCGUI_PI_FOLLOWUP_SETTINGS".into());
+            }
+            command.map(str::to_owned)
+        } else if compatible {
             launch.built.stdin_payload.clone()
         } else {
             None
@@ -1998,6 +2037,13 @@ pub async fn live_runs(
     run_ids: Vec<String>,
 ) -> Result<Vec<String>, String> {
     Ok(state.processes.live_run_ids(&run_ids))
+}
+/// Used only to reattach a Pi activity panel, never to mark the composer busy.
+#[tauri::command]
+pub async fn pi_parked_runs(
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    Ok(state.processes.pi_parked_runs())
 }
 /// Live activity facts for the given runs (see `engine/activity.rs`): when
 /// the CLI last wrote output, whether a model response is open, which tools
@@ -3658,6 +3704,7 @@ mod retry_lifecycle_tests {
 
     fn test_followup_prefs() -> registry::FollowupPrefs {
         registry::FollowupPrefs {
+            engine: "claude".into(),
             workspace: Default::default(),
             bin: "claude".into(),
             signature: Some([0; 32]),
@@ -4257,6 +4304,185 @@ mod retry_lifecycle_tests {
         assert_eq!(kinds.last(), Some(&"done"), "{events:?}");
     }
 
+    fn pi_spawn() -> Value {
+        serde_json::json!({
+            "type":"tool_execution_end", "toolName":"subagent_spawn", "toolCallId":"call-1",
+            "isError":false, "result":{"details":{"jobId":"job-1","state":"queued"}}
+        })
+    }
+
+    #[tokio::test]
+    async fn pi_rpc_parks_until_callback_and_ignores_duplicate_settlement() {
+        use serde_json::json;
+        let events = replay_engine_output(
+            "pi",
+            Box::new(pi_family::pi()),
+            &[
+                json!({"type":"agent_start"}),
+                pi_spawn(),
+                json!({"type":"agent_settled"}),
+                json!({"type":"agent_settled"}),
+                json!({"type":"agent_start"}),
+                json!({"type":"message_end","message":{
+                    "role":"custom","customType":"pi-subagents-completion",
+                    "details":{"jobId":"job-1","state":"completed","timedOut":false}
+                }}),
+                json!({"type":"agent_settled"}),
+            ],
+        )
+        .await;
+        let turns: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e["kind"].as_str()? {
+                "done" if e["data"]["awaitingFollowup"] == true => Some("park"),
+                "turn_resumed" => Some("resume"),
+                "done" => Some("done"),
+                "error" => Some("error"),
+                "pi_runtime" if e["data"]["closed"] == true => Some("closed"),
+                "pi_runtime" if e["data"]["jobs"][0]["state"] == "completed" => Some("job"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            turns,
+            ["park", "resume", "job", "done", "closed"],
+            "{events:?}"
+        );
+        for (i, event) in events.iter().enumerate() {
+            assert_eq!(event["seq"], i + 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn pi_rpc_compact_failure_preserves_the_job_and_allows_its_callback() {
+        use serde_json::json;
+        for success in [true, false] {
+            let response = json!({
+                "type":"response", "command":"compact", "success":success, "error":"too short"
+            });
+            let events = replay_engine_output(
+                "pi",
+                Box::new(pi_family::pi()),
+                &[
+                    json!({"type":"response","command":"get_state","success":true,"data":{
+                        "autoCompactionEnabled":true, "model":{"provider":"p","id":"a/b",
+                        "contextWindow":131072, "headers":{"private":"withheld"}}
+                    }}),
+                    pi_spawn(),
+                    json!({"type":"compaction_start","reason":"manual"}),
+                    json!({"type":"compaction_end","reason":"manual"}),
+                    json!({"type":"agent_settled"}),
+                    response.clone(),
+                    response,
+                    json!({"type":"agent_start"}),
+                    json!({"type":"message_end","message":{
+                        "role":"custom","customType":"pi-subagents-completion",
+                        "details":{"jobId":"job-1","state":"completed"}
+                    }}),
+                    json!({"type":"agent_settled"}),
+                ],
+            )
+            .await;
+            let context = events
+                .iter()
+                .find(|e| e["data"]["context"].is_object())
+                .unwrap();
+            assert_eq!(
+                context["data"]["context"],
+                json!({
+                    "model":"p/a/b","window":131072,"autoCompactionEnabled":true
+                })
+            );
+            let turns: Vec<_> = events
+                .iter()
+                .filter_map(|e| match e["kind"].as_str()? {
+                    "done" if e["data"]["awaitingFollowup"] == true => Some("park"),
+                    "error" if e["awaitingFollowup"] == true => Some("failed"),
+                    "compaction" if e["data"]["active"] == true => Some("start"),
+                    "compaction" => Some("end"),
+                    "done" => Some("done"),
+                    "turn_resumed" => Some("resume"),
+                    "error" => Some("error"),
+                    _ => None,
+                })
+                .collect();
+            let result = if success { "park" } else { "failed" };
+            assert_eq!(
+                turns,
+                ["start", "end", result, "resume", "done"],
+                "{events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pi_rpc_eof_without_callback_invalidates_the_job_without_fake_completion() {
+        let events = replay_engine_output(
+            "pi",
+            Box::new(pi_family::pi()),
+            &[pi_spawn(), serde_json::json!({"type":"agent_settled"})],
+        )
+        .await;
+        assert_eq!(events.last().unwrap()["data"]["closed"], true);
+        assert_eq!(events.iter().filter(|e| e["kind"] == "done").count(), 1);
+        assert!(events.iter().any(|e| e["data"]["awaitingFollowup"] == true));
+        assert!(!events
+            .iter()
+            .any(|e| e["data"]["jobs"][0]["state"] == "completed"));
+    }
+
+    #[tokio::test]
+    async fn pi_rpc_goal_summary_can_start_after_agent_settled() {
+        use serde_json::json;
+        let events = replay_engine_output(
+            "pi",
+            Box::new(pi_family::pi()),
+            &[
+                json!({"type":"agent_start"}),
+                json!({"type":"tool_execution_end","toolName":"goal_complete","isError":false}),
+                json!({"type":"agent_settled"}),
+                json!({"type":"agent_start"}),
+                json!({"type":"tool_execution_start","toolName":"read","toolCallId":"summary"}),
+                json!({"type":"agent_settled"}),
+            ],
+        )
+        .await;
+        let kinds: Vec<_> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        // The goal result is a tool-row patch. The summary must follow that
+        // patch, with no intervening done and no duplicate settlement.
+        assert_eq!(kinds, ["message", "message", "done"], "{events:?}");
+        assert_eq!(events[0]["data"]["patch"], true);
+        assert_eq!(events[0]["data"]["text"], "goal_complete");
+        assert_eq!(events[1]["data"]["toolCallId"], "summary");
+    }
+
+    #[tokio::test]
+    async fn pi_rpc_handoff_preserves_jobs_and_changes_the_interrupt_owner() {
+        let (mut ctx, mut state) = parked_claude().await;
+        ctx.core.engine_id = "pi".into();
+        ctx.core.followup.as_mut().unwrap().engine = "pi".into();
+        ctx.core.observe_pi(&mut state, &pi_spawn(), false);
+        let settle = |ctx: &RunContext, state: &mut TurnState| {
+            ctx.core.dispatch_event(state, EngineEvent::AgentSettled);
+        };
+        settle(&ctx, &mut state);
+        let registry = Arc::clone(&ctx.core.registry);
+        assert_eq!(registry.pi_parked_runs()["session"], "old");
+        let payload = serde_json::json!({"type":"prompt","message":"next"}).to_string();
+        assert!(submit_parked(&mut ctx, &mut state, Some(payload))
+            .await
+            .unwrap());
+        assert!(registry.get("old").is_none());
+        assert!(registry.pi_parked_runs().is_empty());
+        assert_eq!(registry.get("new").unwrap().pid, ctx.pid);
+        settle(&ctx, &mut state);
+        assert_eq!(registry.pi_parked_runs()["session"], "new");
+        assert!(registry.live_run_ids(&["new".into()]).is_empty());
+        drop(ctx);
+        assert!(registry.pi_parked_runs().is_empty());
+        assert!(registry.get("new").is_none());
+    }
+
     async fn parked_claude() -> (RunContext, TurnState) {
         let registry = Arc::new(ProcessRegistry::default());
         let mut child = tokio::process::Command::new(if cfg!(windows) { "sort" } else { "cat" })
@@ -4656,7 +4882,8 @@ mod native_compact_tests {
     fn only_engines_with_a_native_compact_command_take_the_flag() {
         assert!(honors_native_compact("omp"));
         assert!(honors_native_compact("codex"));
-        for engine in ["claude", "pi", "grok", "kimi", "opencode", "qoder"] {
+        assert!(honors_native_compact("pi"));
+        for engine in ["claude", "grok", "kimi", "opencode", "qoder"] {
             assert!(!honors_native_compact(engine), "{engine}");
         }
     }
