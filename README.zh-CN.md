@@ -34,6 +34,8 @@
 | Windows x64 | `-setup.exe` 安装程序 |
 | Linux x86_64 | `.AppImage` 或 `.rpm`（需要 rpm 4.14 及以上） |
 
+<img src="https://i0.wp.com/tva1.sinaimg.cn/large/9448bbf8gy1ikfrwy63z8j212w0p4asx.jpg" alt="CC GUI 界面预览" width="800" />
+
 <img src="https://i0.wp.com/tva1.sinaimg.cn/large/9448bbf8gy1ih6huiag5kj212w0p01kx.jpg" alt="ccgui 界面预览" width="800" />
 
 1. **连接引擎。** 安装一个[支持的 CLI](#支持的引擎)，按它的说明登录，或在 **设置 → CLI 管理** 中配置可用的供应商渠道。
