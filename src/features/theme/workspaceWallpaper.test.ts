@@ -44,6 +44,14 @@ describe("path helpers", () => {
     expect(wallpaperFileName("/home/u/b.mp4")).toBe("b.mp4");
   });
 
+  it.each([
+    "relative.png", "../a.png", "/tmp/../a.png", "//host/share/a.png",
+    "\\\\host\\share\\a.jpg", "/\\host/share/a.jpg", "\\\\?\\C:\\img.png",
+    "\\\\.\\pipe\\img.png", "C:/NUL.png", "D:/file:stream.png",
+  ])("does not send unsafe local paths to the asset protocol: %s", (mediaPath) => {
+    expect(resolveWorkspaceWallpaper({ mode: "custom", mediaPath }).mode).toBe("none");
+  });
+
   it("classifies media kinds", () => {
     expect(isVideoWallpaper("/x/a.mp4")).toBe(true);
     expect(isVideoWallpaper("/x/a.png")).toBe(false);

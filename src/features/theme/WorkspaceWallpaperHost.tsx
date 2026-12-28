@@ -18,8 +18,14 @@ import {
 
 export function WorkspaceWallpaperHost({
   wallpaper,
+  ready,
+  onReady,
+  onError,
 }: {
   wallpaper: WorkspaceWallpaperSettings;
+  ready: boolean;
+  onReady: () => void;
+  onError: () => void;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const { mode, mediaPath, blur, darken, objectFit, paused } = wallpaper;
@@ -54,7 +60,13 @@ export function WorkspaceWallpaperHost({
   } satisfies React.CSSProperties;
 
   return (
-    <div key={src} className="workspace-wallpaper-host" aria-hidden="true" data-media-kind={isVideo ? "video" : "image"}>
+    <div
+      key={mediaPath}
+      className="workspace-wallpaper-host"
+      aria-hidden="true"
+      data-media-kind={isVideo ? "video" : "image"}
+      style={{ visibility: ready ? "visible" : "hidden" }}
+    >
       {isVideo ? (
         <video
           ref={videoRef}
@@ -64,11 +76,9 @@ export function WorkspaceWallpaperHost({
           loop
           muted
           playsInline
-          // A wallpaper that fails to decode should vanish, not show a broken
-          // media chrome over the canvas.
-          onError={(e) => {
-            e.currentTarget.style.display = "none";
-          }}
+          preload="auto"
+          onLoadedData={onReady}
+          onError={onError}
         />
       ) : (
         <img
@@ -76,12 +86,11 @@ export function WorkspaceWallpaperHost({
           src={src}
           alt=""
           style={mediaStyle}
-          onError={(e) => {
-            e.currentTarget.style.display = "none";
-          }}
+          onLoad={onReady}
+          onError={onError}
         />
       )}
-      {darken > 0 ? (
+      {ready && darken > 0 ? (
         <div className="workspace-wallpaper-scrim" style={{ opacity: darken / 100 }} />
       ) : null}
     </div>

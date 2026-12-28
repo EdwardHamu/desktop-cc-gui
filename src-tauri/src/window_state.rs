@@ -487,6 +487,20 @@ pub(crate) fn flush() {
     }
 }
 
+/// 正常恢复和恢复失败后的兜底都要在首次显示前对齐主视图。
+pub(crate) fn show_main_window(window: &WebviewWindow) -> tauri::Result<()> {
+    #[cfg(target_os = "windows")]
+    if let Err(error) = crate::main_webview::sync_current(window) {
+        eprintln!("[window] sync hidden main webview: {error}");
+    }
+    window.show()?;
+    #[cfg(target_os = "windows")]
+    if let Err(error) = crate::main_webview::install(window) {
+        eprintln!("[window] keep automatic main webview resizing: {error}");
+    }
+    Ok(())
+}
+
 /// 建窗后调用：应用恢复结论、显示窗口，然后开始跟踪后续变化。
 ///
 /// 窗口以 `visible(false)` 建出来，几何与标志先应用再 `show()`，避免先闪一下
@@ -515,7 +529,7 @@ pub(crate) fn apply_and_track(
             .maximize()
             .map_err(|e| format!("maximize window: {e}"))?;
     }
-    window.show().map_err(|e| format!("show window: {e}"))?;
+    show_main_window(window).map_err(|e| format!("show window: {e}"))?;
     #[cfg(target_os = "macos")]
     {
         window

@@ -965,6 +965,12 @@ pub(crate) fn update_app_settings_merged<R: tauri::Runtime>(
             settings = merge(settings, current);
         }
         let current = current.ok();
+        crate::wallpaper::guard_update(
+            &app,
+            &mut settings,
+            current.as_ref(),
+            remote_merge.is_some(),
+        )?;
         // A typo in the executable picker must not commit a warning that
         // silently clears the previous override. Unchanged, stale paths can
         // still be discarded by the usual settings migration below.

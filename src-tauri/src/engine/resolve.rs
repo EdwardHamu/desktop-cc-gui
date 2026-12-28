@@ -248,16 +248,7 @@ fn build_windows_extra_search_paths(
         paths.push(user_profile.join("scoop\\apps\\nodejs-lts\\current"));
         paths.push(user_profile.join("scoop\\persist\\nodejs"));
         paths.push(user_profile.join("scoop\\persist\\nodejs\\bin"));
-        // fnm (Fast Node Manager).
-        let fnm_root = user_profile.join("AppData\\Local\\fnm\\node-versions");
-        if let Ok(entries) = std::fs::read_dir(&fnm_root) {
-            for entry in entries.flatten() {
-                let bin_path = entry.path().join("installation");
-                if bin_path.is_dir() {
-                    paths.push(bin_path);
-                }
-            }
-        }
+        add_fnm_installations(&mut paths, &user_profile.join("AppData\\Local\\fnm"));
         // nvm-windows.
         let nvm_root = user_profile.join("AppData\\Roaming\\nvm");
         if let Ok(entries) = std::fs::read_dir(&nvm_root) {
@@ -283,13 +274,11 @@ fn build_windows_extra_search_paths(
         paths.push(local_app_data.join("Volta\\bin"));
         paths.push(local_app_data.join("pnpm"));
         paths.push(local_app_data.join("mise\\shims"));
-        let fnm_multishells = local_app_data.join("fnm_multishells");
-        if let Ok(entries) = std::fs::read_dir(&fnm_multishells) {
+        // Custom fnm roots can be reachable only through a multishell junction.
+        // Keep its stable target, not a transient PATH entry for every terminal.
+        if let Ok(entries) = std::fs::read_dir(local_app_data.join("fnm_multishells")) {
             for entry in entries.flatten() {
-                let candidate = entry.path();
-                if candidate.is_dir() {
-                    paths.push(candidate);
-                }
+                add_fnm_target(&mut paths, &entry.path());
             }
         }
         // User-scoped Node.js installs (common when not installed to Program Files).
@@ -316,6 +305,11 @@ fn build_windows_extra_search_paths(
             }
         }
     }
+    // Roaming installations remain discoverable even when no shell is open.
+    // Check these after existing candidates so they don't override active shims.
+    if let Some(appdata) = appdata {
+        add_fnm_installations(&mut paths, &appdata.join("fnm"));
+    }
     if let Some(program_files) = program_files {
         paths.push(program_files.join("nodejs"));
     }
@@ -324,6 +318,24 @@ fn build_windows_extra_search_paths(
     }
 
     paths
+}
+
+#[cfg(any(windows, test))]
+fn add_fnm_target(paths: &mut Vec<PathBuf>, candidate: &Path) {
+    if let Ok(target) = dunce::canonicalize(candidate) {
+        if target.is_dir() {
+            push_unique_path(paths, target);
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn add_fnm_installations(paths: &mut Vec<PathBuf>, root: &Path) {
+    if let Ok(entries) = std::fs::read_dir(root.join("node-versions")) {
+        for entry in entries.flatten() {
+            add_fnm_target(paths, &entry.path().join("installation"));
+        }
+    }
 }
 
 /// Well-known CLI install locations on Unix. `adopt_login_shell_path` already
@@ -512,17 +524,50 @@ fn build_seed_search_paths(custom_bin: Option<&str>, extra_paths: &[PathBuf]) ->
             push_unique_path(&mut all_paths, parent.to_path_buf());
         }
     }
-    if let Ok(system_path) = std::env::var("PATH") {
+    if let Some(system_path) = std::env::var_os("PATH") {
         for p in std::env::split_paths(&system_path) {
             push_unique_path(&mut all_paths, p);
         }
     }
-    for extra in extra_paths {
-        if extra.is_dir() {
-            push_unique_path(&mut all_paths, extra.clone());
-        }
-    }
+    append_search_paths(
+        &mut all_paths,
+        extra_paths.iter().filter(|p| p.is_dir()).cloned(),
+    );
     all_paths
+}
+
+// cmd.exe can discard an inherited PATH longer than 8191 UTF-16 units.
+// Limit what we add, never truncate a caller's own PATH or split a directory.
+// Keep the complete discovery list for direct binary lookup.
+fn append_search_paths(paths: &mut Vec<PathBuf>, additions: impl Iterator<Item = PathBuf>) {
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStrExt;
+
+    #[cfg(windows)]
+    const MAX_CMD_PATH_UNITS: usize = 8191;
+    #[cfg(windows)]
+    let mut used = std::env::join_paths(paths.iter())
+        .map(|value| value.encode_wide().count())
+        .unwrap_or_default();
+
+    for path in additions {
+        if paths.iter().any(|existing| paths_equal(existing, &path)) {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            // join_paths quotes entries containing semicolons on Windows.
+            let Ok(entry) = std::env::join_paths([&path]) else {
+                continue;
+            };
+            let next = used + usize::from(!paths.is_empty()) + entry.encode_wide().count();
+            if next > MAX_CMD_PATH_UNITS {
+                continue;
+            }
+            used = next;
+        }
+        paths.push(path);
+    }
 }
 
 fn build_search_paths(custom_bin: Option<&str>) -> std::ffi::OsString {
@@ -548,9 +593,7 @@ pub(crate) fn merge_cli_search_path(base: Option<&std::ffi::OsStr>) -> std::ffi:
             push_unique_path(&mut all_paths, p);
         }
     }
-    for p in std::env::split_paths(&cli_search_path()) {
-        push_unique_path(&mut all_paths, p);
-    }
+    append_search_paths(&mut all_paths, std::env::split_paths(&cli_search_path()));
     std::env::join_paths(&all_paths).unwrap_or_default()
 }
 
@@ -1062,6 +1105,80 @@ mod tests {
 
         assert!(windows_wrapper(r"C:\npm\claude.exe").is_none());
         assert!(windows_wrapper("/usr/local/bin/claude").is_none());
+    }
+
+    #[test]
+    fn fnm_multishell_links_share_one_stable_target_per_installation() {
+        use crate::plugins::test_support::{create_dir_link, Scratch};
+
+        let tmp = Scratch::new();
+        let local = tmp.path("Local");
+        let roaming = tmp.path("Roaming");
+        let shells = local.join("fnm_multishells");
+        let versions = roaming.join("fnm").join("node-versions");
+        let node = versions.join("v24.16.0").join("installation");
+        let older = versions.join("v22.19.0").join("installation");
+        let custom = tmp.path("custom node");
+        for dir in [&shells, &node, &older, &custom] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(node.join("pi.cmd"), b"").unwrap();
+        std::fs::write(shells.join("not a shell"), b"").unwrap();
+        let discover =
+            || build_windows_extra_search_paths(Some(&roaming), None, Some(&local), None, None);
+        let before = discover();
+        assert!(before.contains(&node) && before.contains(&older));
+        for (name, target) in [("shell-1", &node), ("shell-2", &node), ("shell-3", &custom)] {
+            assert!(create_dir_link(&shells.join(name), target));
+        }
+        let paths = discover();
+        assert_eq!(paths.len(), before.len() + 1);
+        assert!(paths.contains(&custom));
+        assert!(!paths.iter().any(|p| p.starts_with(&shells)));
+        assert_eq!(
+            paths.iter().filter(|p| p.join("pi.cmd").is_file()).count(),
+            1
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_budget_counts_quotes_separators_and_surrogate_pairs() {
+        use std::os::windows::ffi::OsStrExt;
+
+        let quoted = PathBuf::from(r"C:\工具;🚀");
+        let suffix = std::env::join_paths([&quoted])
+            .unwrap()
+            .encode_wide()
+            .count();
+        for length in [8190, 8191, 8192] {
+            let first = PathBuf::from("x".repeat(length - suffix - 1));
+            let mut dirs = vec![first.clone()];
+            append_search_paths(&mut dirs, [first.clone(), quoted.clone()].into_iter());
+            assert_eq!(dirs[0], first);
+            assert_eq!(dirs.contains(&quoted), length <= 8191);
+            assert!(std::env::join_paths(dirs).unwrap().encode_wide().count() <= 8191);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_budget_preserves_priority_and_skips_whole_directories() {
+        let mut dirs = vec![PathBuf::from(r"C:\plugin")];
+        let mut extras = vec![PathBuf::from(r"C:\PLUGIN"), PathBuf::from("x".repeat(8192))];
+        extras.push(PathBuf::from(r"C:\node"));
+        extras.extend((0..610).map(|n| PathBuf::from(format!(r"C:\fnm_multishells\{n}"))));
+        append_search_paths(&mut dirs, extras.into_iter());
+        assert_eq!(dirs[0], Path::new(r"C:\plugin"));
+        assert_eq!(dirs[1], Path::new(r"C:\node"));
+        let joined = std::env::join_paths(&dirs).unwrap();
+        assert!(joined.len() <= 8191);
+        assert_eq!(std::env::split_paths(&joined).collect::<Vec<_>>(), dirs);
+
+        let inherited = vec![PathBuf::from("y".repeat(8200))];
+        let mut dirs = inherited.clone();
+        append_search_paths(&mut dirs, std::iter::once(PathBuf::from(r"C:\extra")));
+        assert_eq!(dirs, inherited);
     }
 
     #[test]

@@ -16,11 +16,17 @@ fn sync_size(window: &WebviewWindow, size: PhysicalSize<u32>) -> tauri::Result<(
     Ok(())
 }
 
+// on_window_event 通过事件队列异步注册，可能错过 setup 内的尺寸事件。
+pub(crate) fn sync_current(window: &WebviewWindow) -> tauri::Result<()> {
+    sync_size(window, window.inner_size()?)
+}
+
 pub(crate) fn install(window: &WebviewWindow) -> tauri::Result<()> {
     // tauri-runtime-wry 2.12 的 unstable 路径把主视图也建成 child。
     // 默认自动跟随会把 WM_SIZE 的最小化占位尺寸（实测 144×19）传给
     // 仍报告 visible 的 WebView2，导致整页重排并替换共享毛玻璃纹理。
-    // 必须在恢复窗口几何之前接管，不能等前端收到 resize 后再纠正。
+    // 原生标题栏可能到 show 时才真正最大化，接管前再核对一次实际客户区。
+    sync_current(window)?;
     window.as_ref().set_auto_resize(false)?;
     let main = window.clone();
     window.on_window_event(move |event| {

@@ -55,6 +55,7 @@ pub mod translate;
 pub mod updater;
 pub mod usage_limits;
 pub mod usage_stats;
+mod wallpaper;
 pub mod web;
 pub mod window_state;
 mod workspace_extensions;
@@ -340,6 +341,7 @@ pub fn run() {
             // 一致）。放在 manage(state) 之后：窗口一开始加载前端就会 invoke 命令，
             // 状态必须已经就位。设置改动需重启应用。
             let settings = settings::read_settings().unwrap_or_default();
+            wallpaper::restore_scope(app.handle(), &settings);
             let internal_titlebar = settings.titlebar != "native"
                 && (!cfg!(target_os = "windows") || settings.titlebar != "mac");
             // 窗口大小/位置/最大化/全屏跨启动记忆（issue #1381）。窗口以隐藏
@@ -378,15 +380,11 @@ pub fn run() {
             let main_window = window_builder
                 .build()
                 .expect("failed to create main window");
-            #[cfg(target_os = "windows")]
-            if let Err(error) = main_webview::install(&main_window) {
-                eprintln!("[window] keep automatic main webview resizing: {error}");
-            }
             if let Err(error) =
                 window_state::apply_and_track(&main_window, &window_restore, saved_window)
             {
                 eprintln!("[window] restore failed, showing default window: {error}");
-                let _ = main_window.show();
+                let _ = window_state::show_main_window(&main_window);
             }
             // Replace the automatic macOS menu with the same one minus its
             // Close Window (⌘W) item; the frontend shortcut runtime owns that
