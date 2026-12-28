@@ -41,6 +41,14 @@ pnpm bench:reveal
 | 插件文件事件 | 同包和分包的单文件写入以解析后的路径为准。失败项不报修改，多目标编辑不把合并预览发给单个文件 | [事件对照](../src/features/chat/normalized-runtime-events.test.ts) 覆盖路径别名、非文件目标、逐文件结果、两种错误标记和结果重放 |
 | 插件生命周期 | 卸载清理宿主管理的注册与样式，旧加载不得激活、覆盖或隔离新实例。旧实例不能重新订阅或替换新命令。同一管理窗口内同一插件的重试、开关和卸载按操作顺序写入 | [加载器](../src/features/plugins/runtime/loader.test.ts) 与 [插件管理](../src/features/plugins/manager/usePlugins.test.ts) 使用假插件、事件总线和可控异步返回。该队列不协调跨窗口和安装写入。浏览器已经开始执行的模块顶层代码无法撤回 |
 
+### Windows 主窗口最小化与毛玻璃
+
+升级 Tauri / Wry 或调整多 WebView 配置时，除 `cargo test --manifest-path src-tauri/Cargo.toml --lib main_webview::` 外，还需实测主窗口。当前启用 `unstable`，主视图也走 child 路径；若运行时忽略 `set_auto_resize(false)`，仅测尺寸判断函数无法发现回归。
+
+1. 选用明显不对称的静态壁纸，等 `document.documentElement.dataset.glassCache` 为 `ready`。记录页面的 resize 事件及根样式中 `--glass-wallpaper-image` 的变化次数，无需记录壁纸内容。
+2. 普通与最大化窗口分别最小化至少 1 秒再还原。自绘标题栏下曾实测视口缩至 `144×19` 且仍是 `visible`，原生标题栏下则为 `0×0`。两者都不应传入主 WebView；同尺寸还原不应有页面 resize、纹理替换或毛玻璃跳变。
+3. 真正调整窗口尺寸，确认 WebView 仍铺满客户区，稳定后生成对应尺寸的纹理。内嵌浏览器应保留独立的位置和尺寸。
+
 ## 把历史缺陷转成回归
 
 1. 沿本次涉及的路径找真实修复。例如用 `git log --no-merges --oneline --grep='^fix' -- src/features/chat` 选出影响多个入口的缺陷。记录触发条件和允许的例外。

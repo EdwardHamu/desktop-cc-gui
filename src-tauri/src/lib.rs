@@ -23,6 +23,8 @@ pub mod git;
 pub mod git_ignore;
 pub mod git_worktree;
 pub mod history;
+#[cfg(target_os = "windows")]
+mod main_webview;
 pub mod mcp;
 pub mod mcp_server;
 pub mod memory;
@@ -376,6 +378,10 @@ pub fn run() {
             let main_window = window_builder
                 .build()
                 .expect("failed to create main window");
+            #[cfg(target_os = "windows")]
+            if let Err(error) = main_webview::install(&main_window) {
+                eprintln!("[window] keep automatic main webview resizing: {error}");
+            }
             if let Err(error) =
                 window_state::apply_and_track(&main_window, &window_restore, saved_window)
             {
