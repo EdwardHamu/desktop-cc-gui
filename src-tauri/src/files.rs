@@ -781,6 +781,131 @@ pub async fn create_dir(
     .await
     .map_err(|e| e.to_string())?
 }
+/// Export one reply as UTF-8. The caller chooses a workspace, never a filename:
+/// even a question that looks like a path cannot redirect the write.
+#[tauri::command]
+pub async fn save_reply_markdown(
+    db: tauri::State<'_, Arc<crate::db::Db>>,
+    workspace_path: String,
+    content: String,
+    question: Option<String>,
+) -> Result<String, String> {
+    let db = Arc::clone(db.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        save_reply_in(
+            &db,
+            &workspace_path,
+            &content,
+            question.as_deref().unwrap_or_default(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Never accept a path from the transcript. Leave room for a numeric suffix
+/// and .md even on filesystems with a 255-byte component limit.
+fn reply_stem(question: &str) -> String {
+    let mut name = String::new();
+    let mut space = false;
+    for ch in question.chars() {
+        if ch.is_control()
+            || ch.is_whitespace()
+            || r#"<>:"/\|?*"#.contains(ch)
+            || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            space = !name.is_empty();
+            continue;
+        }
+        if ch == '.' && name.is_empty() {
+            continue;
+        }
+        if name.len() + usize::from(space) + ch.len_utf8() > 200 {
+            break;
+        }
+        if space {
+            name.push(' ');
+            space = false;
+        }
+        name.push(ch);
+    }
+    let name = name.trim_end_matches([' ', '.']);
+    if name.is_empty() {
+        return chrono::Local::now()
+            .format("reply-%Y%m%d-%H%M%S")
+            .to_string();
+    }
+
+    // Windows also treats device names with an extension as reserved.
+    let device = name
+        .split('.')
+        .next()
+        .unwrap()
+        .trim_end()
+        .to_ascii_uppercase();
+    let port = device
+        .strip_prefix("COM")
+        .or_else(|| device.strip_prefix("LPT"));
+    if matches!(
+        device.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || port.is_some_and(|s| s.chars().count() == 1 && "0123456789¹²³".contains(s))
+    {
+        format!("_{name}")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn save_reply_in(
+    db: &crate::db::Db,
+    workspace: &str,
+    content: &str,
+    question: &str,
+) -> Result<String, String> {
+    use crate::workspace_extensions::wsl_share;
+    use std::io::Write;
+
+    if !Path::new(workspace).is_absolute()
+        || wsl_share(workspace)
+        || !db.local_workspace_paths()?.iter().any(|p| p == workspace)
+    {
+        return Err("CCGUI_REPLY_LOCAL_WORKSPACE_REQUIRED".into());
+    }
+    let dir = std::fs::canonicalize(workspace).map_err(|e| e.to_string())?;
+    if !dir.is_dir() || dir.to_str().is_some_and(wsl_share) {
+        return Err("CCGUI_REPLY_LOCAL_WORKSPACE_REQUIRED".into());
+    }
+    if content.trim().is_empty() {
+        return Err("empty reply".into());
+    }
+
+    // Two panes can save the same question concurrently.
+    let stem = reply_stem(question);
+    for index in 1..=1000 {
+        let name = if index == 1 {
+            format!("{stem}.md")
+        } else {
+            format!("{stem}-{index}.md")
+        };
+        let path = dir.join(&name);
+        let mut file = match std::fs::File::create_new(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{name}: {e}")),
+        };
+        if let Err(e) = file
+            .write_all(content.as_bytes())
+            .and_then(|_| file.sync_data())
+        {
+            drop(file);
+            return Err(remove_partial_copy(&path, false, format!("{name}: {e}")));
+        }
+        return Ok(name);
+    }
+    Err("too many files with the same reply name".into())
+}
+
 /// "New file" from the tree context menu: `create_new` fails instead of
 /// clobbering when the name is taken (write_file overwrites by design).
 #[tauri::command]
@@ -1724,6 +1849,63 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn reply_markdown_names_are_safe_single_components() {
+        assert_eq!(reply_stem("  这是什么？\n  🙂   "), "这是什么？ 🙂");
+        assert_eq!(reply_stem("../a\\b:<c>|*?\"...\0"), "a b c");
+        assert_eq!(reply_stem("cOn .txt"), "_cOn .txt");
+        assert_eq!(reply_stem("LPT¹"), "_LPT¹");
+        assert_eq!(reply_stem("com10"), "com10");
+        assert_eq!(reply_stem(&"中🙂".repeat(200)), "中🙂".repeat(28) + "中");
+        for q in ["", "  ", "../..", "?:<>|*"] {
+            assert!(reply_stem(q).starts_with("reply-"));
+        }
+    }
+
+    #[test]
+    fn reply_markdown_preserves_source_and_never_overwrites() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("test.db")).unwrap();
+        let dir = scratch.0.join("工作区 A");
+        std::fs::create_dir(&dir).unwrap();
+        let root = dir.to_str().unwrap();
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('a', ?1, 'ws')",
+                [root],
+            )
+            .unwrap();
+        let source = "# ../标题 🙂  \r\n\r\n```ts\nconst x = 1;\n```\n";
+        let save = |text: &str| save_reply_in(&db, root, text, "../如何解决闪烁？").unwrap();
+        let first = save(source);
+        let second = save("second");
+        assert_eq!(first, "如何解决闪烁？.md");
+        assert_eq!(second, "如何解决闪烁？-2.md");
+        assert_eq!(std::fs::read(dir.join(first)).unwrap(), source.as_bytes());
+        assert_eq!(std::fs::read_to_string(dir.join(second)).unwrap(), "second");
+        assert!(save_reply_in(&db, root, "  ", "empty").is_err());
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn reply_markdown_rejects_missing_unregistered_and_remote_workspaces() {
+        let scratch = Scratch::new();
+        let outside = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("test.db")).unwrap();
+        let root = outside.0.to_str().unwrap();
+        for path in ["", ".", root] {
+            assert!(save_reply_in(&db, path, "text", "test").is_err());
+        }
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name, meta) VALUES('a', ?1, 'ws', ?2)",
+                [root, r#"{"wsl":{"distro":"Ubuntu"}}"#],
+            )
+            .unwrap();
+        assert!(save_reply_in(&db, root, "text", "test").is_err());
+        assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 0);
     }
 
     #[test]

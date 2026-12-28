@@ -544,6 +544,13 @@ struct SetWorkspaceGroupArgs {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SaveReplyArgs {
+    workspace_path: String,
+    content: String,
+    question: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct WriteFileArgs {
     path: String,
     content: String,
@@ -1235,6 +1242,16 @@ pub(super) async fn dispatch(
         "create_dir" => {
             let a: PathArgs = parse_args(&raw)?;
             ser(crate::files::create_dir(app.state(), a.path).await)
+        }
+        "save_reply_markdown" => {
+            let a: SaveReplyArgs = parse_args(&raw)?;
+            ser(crate::files::save_reply_markdown(
+                app.state(),
+                a.workspace_path,
+                a.content,
+                a.question,
+            )
+            .await)
         }
         "create_file" => {
             let a: PathArgs = parse_args(&raw)?;

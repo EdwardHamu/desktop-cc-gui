@@ -4,20 +4,22 @@ import { Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, use
 import { useVirtualizer, type Virtualizer } from "@tanstack/react-virtual";
 import { useTranslation } from "react-i18next";
 import Copy from "lucide-react/dist/esm/icons/copy";
+import FileDown from "lucide-react/dist/esm/icons/file-down";
 import Check from "lucide-react/dist/esm/icons/check";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import GitFork from "lucide-react/dist/esm/icons/git-fork";
-import type { Message } from "@/lib/ipc";
+import { ipc, type Message } from "@/lib/ipc";
+import { errorText } from "@/lib/errors";
 
 import type { SessionState } from "../store";
 import { useChatStore } from "../store";
-import { turnStartIndex } from "../internal-rows";
+import { isCompactCommandRow, isResumeNudgeRow, turnStartIndex } from "../internal-rows";
 import { centerColumnClass } from "../chat-column";
 import { parseUsage } from "../usage";
 import { formatTokens } from "@/utils/format-tokens";
 import { cx } from "@/utils/cx";
 import { AgentThinking } from "@/components/application/agent-thinking/agent-thinking";
-import { useCopied } from "@/hooks/use-copied";
+import { COPY_FEEDBACK_MS, useCopied } from "@/hooks/use-copied";
 import { sha256Hex } from "@/lib/sha256";
 import { useScopedSession } from "../split/session-scope";
 import { sessionKey } from "../store/persistence";
@@ -150,6 +152,7 @@ const TimelineRowView = memo(function TimelineRowView({
   alwaysShowReplyDetails,
   seenTools,
   searchTarget,
+  question,
   forkAnchor,
   sessionRemote,
   forkPending,
@@ -175,6 +178,7 @@ const TimelineRowView = memo(function TimelineRowView({
   alwaysShowReplyDetails: boolean;
   seenTools: Set<string>;
   searchTarget?: ProcessSearchTarget;
+  question: string;
   /** 这一行自己的分叉锚点（`resolveForkAnchors` 预先算好）。**不要**改回传整份
    *  消息列表：它在每次流式 flush 时都是新数组，行级 `memo` 会全部失效。 */
   forkAnchor: ForkAnchorTarget | null;
@@ -223,6 +227,7 @@ const TimelineRowView = memo(function TimelineRowView({
       message={row.message}
       workspacePath={workspacePath}
       turnFinal={row.turnFinal}
+      question={question}
       turnLive={turnLive}
       turnStartSeq={turnStartSeq}
       alwaysShowMeta={alwaysShowReplyDetails}
@@ -358,7 +363,7 @@ function MessageMeta({ message, alwaysVisible = false }: { message: Message; alw
   );
 }
 
-/** 消息操作按钮的共用外观。复制常驻；分叉只在该轮最后一个分段、悬停或获焦时
+/** 消息操作按钮的共用外观。复制和保存常驻；分叉只在该轮最后一个分段、悬停或获焦时
  *  显形（design §4.3.1）。元信息默认走 hover，可在设置中切为常驻。`focus-visible` 是可达性要求（ui-ux-spec §3：按钮类
  *  控件的焦点环只走 focus-visible）——分叉靠 hover 显形，`focus-visible` 让它
  *  在键盘 Tab 到时同样可见，不能只有悬停一条路。
@@ -404,6 +409,65 @@ function CopyButton({
         <Check className="size-3.5 text-lime-500" aria-hidden />
       ) : (
         <Copy className="size-3.5" aria-hidden />
+      )}
+    </button>
+  );
+}
+
+function SaveReplyButton({ text, question, workspacePath, live }: {
+  text: string;
+  question: string;
+  workspacePath: string | null;
+  live: boolean;
+}) {
+  const { t } = useTranslation();
+  const inFlight = useRef(false);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState<string | null>(null);
+  useEffect(() => {
+    if (!saved) return;
+    const timer = window.setTimeout(() => setSaved(null), COPY_FEEDBACK_MS);
+    return () => window.clearTimeout(timer);
+  }, [saved]);
+
+  const save = async () => {
+    if (live || !workspacePath || inFlight.current || saved) return;
+    inFlight.current = true;
+    setSaving(true);
+    try {
+      const prompt = stripAgentBlock(question).text;
+      const name = await ipc.saveReplyMarkdown(workspacePath, text, prompt);
+      setSaved(name);
+      void useFilesStore.getState().invalidateDir(workspacePath);
+    } catch (error) {
+      const reason = errorText(error);
+      useChatStore.setState({
+        actionError: reason === "CCGUI_REPLY_LOCAL_WORKSPACE_REQUIRED"
+          ? t("chat.saveReplyLocalOnly")
+          : t("chat.saveReplyFailed", { error: reason }),
+      });
+    } finally {
+      inFlight.current = false;
+      setSaving(false);
+    }
+  };
+
+  const label = saved ? t("chat.replySaved", { name: saved })
+    : saving ? t("chat.savingReply") : t("chat.saveReplyMarkdown");
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={workspacePath ? label : t("chat.saveReplyLocalOnly")}
+      aria-disabled={!workspacePath || !!saved || undefined}
+      disabled={live || saving}
+      onClick={save}
+      className={cx(ICON_BTN, "message-save-md-btn", saving ? ICON_BTN_BUSY : ICON_BTN_FROZEN)}
+    >
+      {saved ? (
+        <Check className="size-3.5 text-notification-success-foreground" aria-hidden />
+      ) : (
+        <FileDown className="size-3.5" aria-hidden />
       )}
     </button>
   );
@@ -463,17 +527,21 @@ function ForkButton({
   );
 }
 
-/** Assistant message actions: 复制常驻（高频、成功反馈靠图标），分叉只在
+/** Assistant message actions: 复制和保存常驻（高频、成功反馈靠图标），分叉只在
  *  悬停 / 聚焦时显形（低频、图标本身没有成功反馈，常驻只会给长对话加噪声）。 */
 function MessageActions({
   text,
+  question,
+  saveDirectory,
   live,
   showFork,
   forkUnavailable,
   onFork,
 }: {
   text: string;
-  /** 本轮还在流式：复制与分叉**一起**禁用（规范要求两个按钮同源），避免复制到半句话。 */
+  question: string;
+  saveDirectory: string | null | undefined;
+  /** 本轮还在流式：复制、保存与分叉一起禁用，避免拿到半句话。 */
   live: boolean;
   /** 这一行是回合末尾且能回溯到该轮用户消息；不能时只撤掉分支按钮，复制仍在。 */
   showFork: boolean;
@@ -483,6 +551,9 @@ function MessageActions({
   return (
     <div className="flex items-center gap-0.5">
       <CopyButton text={text} disabled={live} />
+      {saveDirectory !== undefined && (
+        <SaveReplyButton key={saveDirectory} text={text} question={question} workspacePath={saveDirectory} live={live} />
+      )}
       {showFork && (
         <ForkButton
           unavailable={forkUnavailable}
@@ -612,6 +683,7 @@ export const MessageRow = memo(function MessageRow({
   message,
   workspacePath,
   turnFinal,
+  question = "",
   forkAnchor,
   turnLive = false,
   turnStartSeq = null,
@@ -622,6 +694,7 @@ export const MessageRow = memo(function MessageRow({
   message: Message;
   workspacePath: string;
   turnFinal: boolean;
+  question?: string;
   /** 这条消息的分叉锚点（`resolveForkAnchors` 预先算好）。`null` 表示这条消息
    *  回溯不到「该轮的用户消息」——此时不显示分叉入口，而不是猜一个位置。 */
   forkAnchor?: ForkAnchorTarget | null;
@@ -674,7 +747,7 @@ export const MessageRow = memo(function MessageRow({
   // 可见性只看"能否定位到这一轮"，**不**看这一轮有没有文本：纯图片轮定位得到但没有
   // 可用的文本摘要，那是"不可用"（置灰 + 说明），不是"看不见"。
   const showFork = forkTarget !== null;
-  // 「本轮还在流式」的**唯一**判据：复制禁用、分叉禁用与元信息抑制共用它，
+  // 「本轮还在流式」的**唯一**判据：复制、保存、分叉禁用与元信息抑制共用它，
   // 避免几处各写一份而漂移。
   // 「本轮还在流式」只对**正在输出的这一轮**成立：`turnLive` 是会话级标志（整段时间
   // 都为 true），直接拿它判断会把**所有历史轮**的复制/分叉一起禁用、也会把历史已完成
@@ -702,11 +775,13 @@ export const MessageRow = memo(function MessageRow({
   return (
     <div className="group flex flex-col text-left">
       <Markdown text={message.text} workspacePath={workspacePath} streaming={message.live} />
-      {/* 复制常驻、分叉悬停显形，元信息默认悬停（可切常驻）（design §4.3.1）。分叉入口由 `TimelineRowView`
+      {/* 复制和保存常驻、分叉悬停显形，元信息默认悬停（可切常驻）（design §4.3.1）。分叉入口由 `TimelineRowView`
           只发给本轮最后一个分段——同轮各分段解析出来的是同一个锚点。 */}
       <div className="mt-1 flex items-center gap-2">
         <MessageActions
           text={message.text}
+          question={question}
+          saveDirectory={message.role !== "assistant" ? undefined : sessionRemote || !workspacePath ? null : workspacePath}
           live={messageLive}
           showFork={showFork}
           forkUnavailable={forkUnavailable}
@@ -1342,6 +1417,16 @@ export const MessageTimeline = memo(function MessageTimeline({
             {virtualizer.getVirtualItems().map((item) => {
               const isTail = item.index >= rows.length;
               const row = currentRows[item.index];
+              const forkAnchor = isTail ? null : forkAnchorFor(rows[item.index], forkAnchors);
+              // Save all segments under the user's visible question. Only forks
+              // use a hidden compaction request as their transcript anchor.
+              let question = "";
+              if (row?.kind === "msg" && row.message.role === "assistant" && forkAnchor) {
+                const prompt = { role: "user", text: forkAnchor.text } as const;
+                question = isResumeNudgeRow(prompt) || isCompactCommandRow(prompt)
+                  ? anchors.findLast((a) => a.rowIndex < item.index)?.text ?? ""
+                  : prompt.text;
+              }
               return (
                 <div
                   key={item.key}
@@ -1415,7 +1500,8 @@ export const MessageTimeline = memo(function MessageTimeline({
                       alwaysShowReplyDetails={alwaysShowReplyDetails}
                       seenTools={seenTools}
                       searchTarget={item.index === currentSearchRow ? processSearchTarget : undefined}
-                      forkAnchor={forkAnchorFor(rows[item.index], forkAnchors)}
+                      forkAnchor={forkAnchor}
+                      question={question}
                       sessionRemote={sessionRemote}
                       forkPending={forkPending}
                     />

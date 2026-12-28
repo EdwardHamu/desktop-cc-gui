@@ -272,6 +272,11 @@ export const en: Messages = {
     sessionRevealRemote: "This session file is remote, so its folder cannot be opened here. Use \"Copy file path\" to find it in its own environment.",
     sessionRevealFailed: "Failed to open the session file location: {{error}}",
     loadEarlier: "Load earlier messages",
+    saveReplyMarkdown: "Save as Markdown",
+    savingReply: "Saving reply…",
+    replySaved: "Saved: {{name}}",
+    saveReplyLocalOnly: "Saving requires a registered local workspace",
+    saveReplyFailed: "Failed to save reply: {{error}}",
     /** Fork conversation: derive a new session that inherits the context up to
      *  a chosen message. */
     forkConversation: "Fork conversation",

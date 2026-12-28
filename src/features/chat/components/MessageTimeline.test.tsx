@@ -8,7 +8,7 @@ import { MessageRow, MessageTimeline, resolveForkAnchors } from "./MessageTimeli
 import { buildBotBlock } from "./agent-block";
 import { useChatStore } from "../store";
 import { useBotStore } from "@/features/bots/bot-store";
-import type { BotConfig, Message } from "@/lib/ipc";
+import { ipc, type BotConfig, type Message } from "@/lib/ipc";
 import { EMPTY_SESSION, runRouting, untrackRun, type SessionState } from "../store/stream";
 import { handleEngineEvents, settledRuns } from "../store/engine-events";
 import { sha256Hex } from "@/lib/sha256";
@@ -606,6 +606,80 @@ describe("assistant message actions", () => {
     expect(fork!.querySelector("line")).toBeNull();
   });
 
+  it("saves just this reply's Markdown to its own workspace once, then refreshes the tree", async () => {
+    const source = "# 标题 🙂  \r\n\r\n```ts\nconst x = 1;\n```\n";
+    const pending = Promise.withResolvers<string>();
+    const save = vi.spyOn(ipc, "saveReplyMarkdown").mockReturnValue(pending.promise);
+    const refresh = vi.spyOn(useFilesStore.getState(), "invalidateDir").mockResolvedValue();
+    try {
+      await act(async () => root.render(
+        <>
+          <MessageRow message={{ ...reply, text: source }} workspacePath="/work A" turnFinal={false} />
+          <MessageRow message={reply} workspacePath="/work B" turnFinal />
+        </>,
+      ));
+      const buttons = container.querySelectorAll<HTMLButtonElement>(".message-save-md-btn");
+      expect(buttons).toHaveLength(2);
+      const button = buttons[0]!;
+      expect(button.previousElementSibling?.classList.contains("message-copy-btn")).toBe(true);
+      act(() => { button.click(); button.click(); });
+      expect(button.disabled).toBe(true);
+      expect(save).toHaveBeenCalledExactlyOnceWith("/work A", source, "");
+      expect(refresh).not.toHaveBeenCalled();
+      await act(async () => pending.resolve("reply-20261228-120000.md"));
+      expect(button.title).toContain("reply-20261228-120000.md");
+      expect(refresh).toHaveBeenCalledExactlyOnceWith("/work A");
+      act(() => button.click());
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(buttons[1]!.title).not.toContain("reply-20261228-120000.md");
+    } finally {
+      save.mockRestore();
+      refresh.mockRestore();
+    }
+  });
+
+  it("reports write errors without claiming success and allows retry", async () => {
+    const save = vi.spyOn(ipc, "saveReplyMarkdown")
+      .mockRejectedValueOnce("disk full").mockResolvedValue("retry.md");
+    const previous = useChatStore.getState().actionError;
+    try {
+      await act(async () => root.render(<MessageRow message={reply} workspacePath="/ws" turnFinal />));
+      const button = container.querySelector<HTMLButtonElement>(".message-save-md-btn")!;
+      const label = button.title;
+      await act(async () => button.click());
+      expect(useChatStore.getState().actionError).toContain("disk full");
+      expect(button.title).toBe(label);
+      await act(async () => button.click());
+      expect(button.title).toContain("retry.md");
+    } finally {
+      save.mockRestore();
+      useChatStore.setState({ actionError: previous });
+    }
+  });
+
+  it("never saves user text, remote replies or a reply without a workspace", async () => {
+    const save = vi.spyOn(ipc, "saveReplyMarkdown").mockResolvedValue("unexpected.md");
+    try {
+      await act(async () => root.render(
+        <>
+          <MessageRow message={{ ...reply, role: "user" }} workspacePath="/ws" turnFinal />
+          <MessageRow message={reply} workspacePath="/ws" turnFinal sessionRemote />
+          <MessageRow message={reply} workspacePath="" turnFinal />
+        </>,
+      ));
+      const buttons = container.querySelectorAll<HTMLButtonElement>(".message-save-md-btn");
+      expect(buttons).toHaveLength(2);
+      for (const button of buttons) {
+        expect(button.getAttribute("aria-disabled")).toBe("true");
+        expect(button.title).toBe(i18n.t("chat.saveReplyLocalOnly"));
+        act(() => button.click());
+      }
+      expect(save).not.toHaveBeenCalled();
+    } finally {
+      save.mockRestore();
+    }
+  });
+
   it("keeps history actions usable while only the current turn streams", async () => {
     // 真机反馈：回复途中，**历史轮**的复制/分叉也被一起禁用了（`turnLive` 是会话级
     // 标志）。正确语义是只有「当前正在输出的这一轮」不可操作。
@@ -627,8 +701,10 @@ describe("assistant message actions", () => {
 
     // 历史轮（seq < 当前轮起点）：可用。
     expect((await renderRow(2)).disabled).toBe(false);
+    expect(container.querySelector(".message-save-md-btn")).toHaveProperty("disabled", false);
     // 当前轮（seq ≥ 起点）：禁用。
     expect((await renderRow(7)).disabled).toBe(true);
+    expect(container.querySelector(".message-save-md-btn")).toHaveProperty("disabled", true);
   });
 
   it("disables copy and fork together while the turn streams", async () => {
@@ -983,6 +1059,35 @@ describe("fork entry through the real row build", () => {
       { userTextSha256: sha256Hex(conversation[0].text), seqHint: 1, tailOccurrence: 1 },
       { userTextSha256: sha256Hex(conversation[0].text), seqHint: 3, tailOccurrence: 0 },
     ]);
+  });
+
+  it("names each saved segment after its preceding visible question, not a later prompt or a hidden nudge", async () => {
+    const save = vi.spyOn(ipc, "saveReplyMarkdown").mockResolvedValue("answer.md");
+    const refresh = vi.spyOn(useFilesStore.getState(), "invalidateDir").mockResolvedValue();
+    try {
+      await renderTimeline(false, [
+        { seq: 1, role: "user", text: "第一问\n\n## Agent Role and Instructions\n\nAgent Name: helper", ts: null },
+        { seq: 2, role: "assistant", text: "第一段", ts: null },
+        { seq: 3, role: "tool", text: "Read", ts: null },
+        { seq: 4, role: "assistant", text: "第二段", ts: null },
+        { seq: 5, role: "user", text: "/compact", ts: null },
+        { seq: 6, role: "user", text: i18n.t("chat.autoCompactResume"), ts: null },
+        { seq: 7, role: "assistant", text: "续答", ts: null },
+        { seq: 8, role: "user", text: "第二问", ts: null },
+        { seq: 9, role: "assistant", text: "最后一答", ts: null },
+      ]);
+      const buttons = container.querySelectorAll<HTMLButtonElement>(".message-save-md-btn");
+      await act(async () => buttons.forEach((button) => button.click()));
+      expect(save.mock.calls).toEqual([
+        ["/ws", "第一段", "第一问"],
+        ["/ws", "第二段", "第一问"],
+        ["/ws", "续答", "第一问"],
+        ["/ws", "最后一答", "第二问"],
+      ]);
+    } finally {
+      save.mockRestore();
+      refresh.mockRestore();
+    }
   });
 
   it("offers exactly one fork entry per turn, on its final assistant segment", async () => {

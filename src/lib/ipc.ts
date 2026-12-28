@@ -2024,6 +2024,9 @@ export const ipc = {
       lineEnding: lineEnding ?? null,
     })),
   createDir: (path: string) => withGrantRetry(() => invoke<void>("create_dir", { path })),
+  /** Returns the new file's basename. Only registered local workspaces qualify. */
+  saveReplyMarkdown: (workspacePath: string, content: string, question: string) =>
+    invoke<string>("save_reply_markdown", { workspacePath, content, question }),
   /** Fails when the file already exists (unlike write_file, which overwrites). */
   createFile: (path: string) => withGrantRetry(() => invoke<void>("create_file", { path })),
   renameItem: (from: string, to: string) =>

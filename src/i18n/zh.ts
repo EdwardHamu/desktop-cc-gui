@@ -268,6 +268,11 @@ export const zh = {
     sessionRevealRemote: "远端会话文件不在本机，无法打开所在目录；可用「复制文件路径」到所属环境中查看。",
     sessionRevealFailed: "打开会话文件所在目录失败：{{error}}",
     loadEarlier: "加载更早的消息",
+    saveReplyMarkdown: "保存为 Markdown 文件",
+    savingReply: "正在保存回复…",
+    replySaved: "已保存：{{name}}",
+    saveReplyLocalOnly: "只能保存到已登记的本地工作区",
+    saveReplyFailed: "保存回复失败：{{error}}",
     /** 会话分叉：以某条消息为分叉点派生一个继承上下文的新会话。 */
     forkConversation: "创建分支",
     forkFailed: "创建分支失败：{{reason}}",

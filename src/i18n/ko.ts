@@ -72,6 +72,11 @@ export const ko: Messages = {
   },
   chat: {
     "copied": "복사됨",
+    saveReplyMarkdown: "Markdown 파일로 저장",
+    savingReply: "답변 저장 중…",
+    replySaved: "저장됨: {{name}}",
+    saveReplyLocalOnly: "등록된 로컬 작업 공간에만 저장할 수 있습니다",
+    saveReplyFailed: "답변 저장 실패: {{error}}",
     "forkConversation": "대화 분기",
     "forkFailed": "대화 분기에 실패했습니다: {{reason}}",
     "forkUnavailableRemote": "원격(WSL) 세션은 아직 대화 분기를 지원하지 않습니다",

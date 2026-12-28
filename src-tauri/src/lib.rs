@@ -613,6 +613,7 @@ pub fn run() {
             files::duplicate_item,
             files::paste_item,
             files::paste_clipboard_items,
+            files::save_reply_markdown,
             files::create_file,
             files::search_text,
             files::list_file_index,
