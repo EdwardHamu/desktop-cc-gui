@@ -28,7 +28,7 @@
 
 <img src="https://i0.wp.com/tva1.sinaimg.cn/large/9448bbf8gy1ikfrwy63z8j212w0p4asx.jpg" alt="CC GUI desktop preview" width="800" />
 
-<img src="https://i0.wp.com/tva1.sinaimg.cn/large/9448bbf8gy1ih6huiag5kj212w0p01kx.jpg" alt="ccgui screenshot" width="800" />
+
 
 Download CC GUI from [GitHub Releases][download] or the [AtomGit mirror][mirror]. You only need one coding CLI to get started.
 
