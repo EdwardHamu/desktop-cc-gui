@@ -90,7 +90,7 @@ export function ContextMenu({
       ref={menuRef}
       role="menu"
       aria-label={ariaLabel}
-      className="fixed z-120 flex w-52 flex-col gap-0.5 rounded-xl border border-border-button-default bg-background-primary-default p-1.5 shadow-dropdown"
+      className="chat-glass-surface fixed z-120 flex w-52 flex-col gap-0.5 rounded-xl border border-border-button-default bg-transparent p-1.5 shadow-dropdown"
       style={{ left: pos.x, top: pos.y }}
       onContextMenu={(e) => e.preventDefault()}
     >

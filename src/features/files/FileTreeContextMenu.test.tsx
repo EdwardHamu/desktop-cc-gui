@@ -61,6 +61,18 @@ describe("FileTreeContextMenu open in browser", () => {
     container.remove();
   });
 
+  it("uses the shared wallpaper glass on the fixed menu portal", () => {
+    render({ path: "/repo/README.md", isDir: false });
+    const menu = document.body.querySelector<HTMLElement>('[role="menu"]')!;
+    expect(menu.parentElement).toBe(document.body);
+    expect(menu.classList).toContain("fixed");
+    expect(menu.classList).toContain("chat-glass-surface");
+    expect(menu.classList).toContain("bg-transparent");
+    expect(menu.classList).not.toContain("bg-background-primary-default");
+    expect(menu.style.left).toBe("10px");
+    expect(menu.style.top).toBe("10px");
+  });
+
   it("offers it for an HTML file, between send-path and reveal", () => {
     render({ path: "/repo/docs/pr-flow-design.html", isDir: false });
 
