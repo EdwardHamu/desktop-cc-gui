@@ -151,6 +151,13 @@ describe("PluginSpotlight", () => {
       [featured(), featured({ id: "auto-title", tagline: "再也不用起名字" })],
     );
     expect(progress()).not.toBeNull();
+    const dots = carousel()!.querySelectorAll('[role="tablist"] > button[role="tab"]');
+    expect(dots).toHaveLength(2);
+    for (const dot of dots) {
+      expect(dot.classList.contains("chat-glass-surface")).toBe(false);
+      expect(dot.firstElementChild?.matches(".chat-glass-surface.relative")).toBe(true);
+      expect(dot.firstElementChild?.classList.contains("h-[3px]")).toBe(true);
+    }
 
     await act(async () => {
       progress()!.dispatchEvent(new Event("animationend", { bubbles: true }));

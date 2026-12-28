@@ -322,19 +322,36 @@ function QuestionOptions({
 
 type ScopedCardProps = { message: Message; sessionKey: string };
 
+function isAgyPermission(question: Message["question"]) {
+  return question?.kind === "permission" && question.requestId.startsWith("agy-acp-perm-");
+}
+
 function ToolPermissionCard({ message, sessionKey }: ScopedCardProps) {
   const { t } = useTranslation();
   const respond = useChatStore((s) => s.respondToToolPermission);
+  const respondToQuestion = useChatStore((s) => s.respondToQuestion);
   const [submitting, setSubmitting] = useState(false);
   const question = message.question;
-  if (!question?.permission || question.status !== "pending") return null;
+  if (!question || question.status !== "pending") return null;
   const { permission, runId, requestId } = question;
+  const approval = isAgyPermission(question) ? question.questions[0] : undefined;
+  const toolName = permission?.toolName ?? approval?.question;
+  const details = permission ? JSON.stringify(permission.input, null, 2)
+    : approval && "agyOperation" in approval && typeof approval.agyOperation === "string"
+      ? approval.agyOperation : undefined;
+  const offered = (decision: string) => Boolean(permission || (details &&
+    approval?.options.some((option) => option.label === decision)));
 
-  const decide = async (allow: boolean) => {
+  const decide = async (allow: boolean | null) => {
     if (!sessionKey || submitting) return;
     setSubmitting(true);
     try {
-      await respond(sessionKey, runId, requestId, allow);
+      if (permission) {
+        if (allow !== null) await respond(sessionKey, runId, requestId, allow);
+        return;
+      }
+      const answer = allow === null ? null : { decision: allow ? "allow_once" : "reject_once" };
+      await respondToQuestion(sessionKey, message.actionSeq ?? message.seq, answer, { runId, requestId });
     } finally {
       setSubmitting(false);
     }
@@ -343,21 +360,27 @@ function ToolPermissionCard({ message, sessionKey }: ScopedCardProps) {
   return (
     <div className="flex flex-col gap-2.5 text-left">
       <div className="text-caption-1-medium text-text-primary">
-        {t("chat.grantTitleAction")} · <bdi>{permission.toolName}</bdi>
+        {t("chat.grantTitleAction")} · <bdi>{toolName}</bdi>
       </div>
       <pre dir="ltr" className="max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-md bg-background-tertiary-default p-2 text-caption-1-regular text-text-primary">
-        {JSON.stringify(permission.input, null, 2)?.replace(/\p{Bidi_Control}/gu, (char) =>
+        {details?.replace(/\p{Bidi_Control}/gu, (char) =>
           `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`)}
       </pre>
       <div className="flex justify-end gap-2">
-        <button type="button" disabled={submitting} onClick={() => void decide(false)}
+        {!permission && (
+          <button type="button" disabled={submitting} onClick={() => void decide(null)}
+            className="mr-auto rounded-md px-2.5 py-1 text-caption-1-medium text-text-secondary hover:bg-background-tertiary-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-border-focus-ring active:opacity-80 disabled:opacity-50">
+            {t("chat.questionSkip")}
+          </button>
+        )}
+        {offered("reject_once") && <button type="button" disabled={submitting} onClick={() => void decide(false)}
           className="rounded-md bg-background-tertiary-default px-2.5 py-1 text-caption-1-medium text-text-secondary hover:bg-background-tertiary-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-border-focus-ring active:opacity-80 disabled:opacity-50">
           {t("chat.toolPermissionDeny")}
-        </button>
-        <button type="button" disabled={submitting} onClick={() => void decide(true)}
+        </button>}
+        {offered("allow_once") && <button type="button" disabled={submitting} onClick={() => void decide(true)}
           className="rounded-md bg-button-primary px-2.5 py-1 text-caption-1-medium text-text-white hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-border-focus-ring active:opacity-80 disabled:opacity-50">
-          {t(permission.scope === "turn" ? "chat.toolPermissionAllowTurn" : "chat.toolPermissionAllowOnce")}
-        </button>
+          {t(permission?.scope === "turn" ? "chat.toolPermissionAllowTurn" : "chat.toolPermissionAllowOnce")}
+        </button>}
       </div>
     </div>
   );
@@ -368,9 +391,10 @@ export function QuestionCard({ message }: { message: Message }) {
   const question = message.question;
   // A bridge re-ask can change requestId on the same row, and a history
   // reload can renumber it. Keep local answers only for that pane's action.
-  const action = question?.permission ? question.requestId : message.actionSeq ?? message.seq;
+  const approval = question?.permission || isAgyPermission(question);
+  const action = approval ? question?.requestId : message.actionSeq ?? message.seq;
   const key = JSON.stringify([sessionKey, question?.runId, action]);
-  return question?.permission
+  return approval
     ? <ToolPermissionCard key={key} message={message} sessionKey={sessionKey} />
     : <AskQuestionCard key={key} message={message} sessionKey={sessionKey} />;
 }
@@ -489,16 +513,21 @@ export function QuestionRecord({ message }: { message: Message }) {
   const question = message.question;
   if (!question) return null;
   const { status, questions, permission } = question;
-  if (permission) {
+  if (permission || isAgyPermission(question)) {
+    const decision = question.answers?.decision;
+    const answered = permission
+      ? permission.scope === "turn" ? "chat.toolPermissionAllowedTurn" : "chat.toolPermissionAllowed"
+      : decision === "allow_once" ? "chat.toolPermissionAllowed"
+      : decision === "reject_once" ? "chat.toolPermissionDenied" : "chat.questionAnswered";
     const label = {
       pending: "chat.questionWaiting",
-      answered: permission.scope === "turn" ? "chat.toolPermissionAllowedTurn" : "chat.toolPermissionAllowed",
-      dismissed: "chat.toolPermissionDenied",
+      answered,
+      dismissed: permission ? "chat.toolPermissionDenied" : "chat.questionSkipped",
       cancelled: "chat.questionCancelled",
     } as const;
     return (
       <div className="rounded-xl border border-border-secondary bg-background-secondary-default px-3.5 py-2.5 text-caption-1-regular text-text-secondary">
-        {t("chat.grantTitleAction")} · <bdi>{permission.toolName}</bdi> · {t(label[status])}
+        {t("chat.grantTitleAction")} · <bdi>{permission?.toolName ?? questions[0]?.question}</bdi> · {t(label[status])}
       </div>
     );
   }

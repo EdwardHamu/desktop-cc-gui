@@ -59,9 +59,43 @@ impl Engine for AgyEngine {
     }
 
     fn supported_permissions(&self) -> &'static [&'static str] {
-        &["auto", "plan", "bypass"]
+        &["auto", "manual", "plan", "bypass"]
     }
 
+    fn drives_own_transport(&self) -> bool {
+        true
+    }
+
+    fn transport_for(&self, wsl: bool) -> super::Transport {
+        if wsl {
+            super::Transport::Child
+        } else {
+            super::Transport::Own
+        }
+    }
+
+    fn host_command(&self, req: &SendRequest, bin: &str) -> Result<BuiltCommand, String> {
+        let mut command = command_for_binary(bin);
+        // No workspace-provided plugins, hooks or MCP. The conversation and
+        // image bytes travel only over stdin, never as process arguments.
+        command.args(["acp", "--stdio", "--include-default-customizations=false"]);
+        if self.resolve_permission(req.permission.as_deref()) == "bypass" {
+            command.arg("--dangerously-skip-permissions");
+        }
+        for dir in &req.additional_dirs {
+            command.arg("--add-dir").arg(dir);
+        }
+        Ok(BuiltCommand {
+            command,
+            stdin_payload: None,
+            keep_stdin_open: true,
+            cleanup_files: Vec::new(),
+            mcp_restore: None,
+            preassigned_session_id: None,
+        })
+    }
+
+    // Compatibility transport for WSL only; never retry a submitted ACP turn.
     fn build_command(&self, req: &SendRequest, bin: &str) -> Result<BuiltCommand, String> {
         let mut cmd = command_for_binary(bin);
         cmd.arg("--output-format");
@@ -75,6 +109,7 @@ impl Engine for AgyEngine {
             "bypass" => {
                 cmd.arg("--dangerously-skip-permissions");
             }
+            "manual" => return Err("AGY interactive approvals require local ACP".into()),
             "plan" => {
                 cmd.arg("--mode");
                 cmd.arg("plan");
@@ -288,11 +323,11 @@ fn parse_result(result: &Value, out: &mut Vec<EngineEvent>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn req(permission: Option<&str>) -> SendRequest {
+    pub(in crate::engine) fn req(permission: Option<&str>) -> SendRequest {
         SendRequest {
             session_id: None,
             workspace: PathBuf::from("/tmp/ws"),
@@ -333,6 +368,24 @@ mod tests {
     #[test]
     fn declares_image_support() {
         assert!(AgyEngine.supports_images());
+    }
+
+    #[test]
+    fn local_acp_does_not_expose_prompts_or_grant_image_directories() {
+        assert!(AgyEngine.transport_for(false) == super::super::Transport::Own);
+        assert!(AgyEngine.transport_for(true) == super::super::Transport::Child);
+        for permission in ["auto", "plan", "bypass"] {
+            let mut request = req(Some(permission));
+            request.images.push("/private/image.png".into());
+            let built = AgyEngine.host_command(&request, "agy").unwrap();
+            let args: Vec<_> = built.command.as_std().get_args().collect();
+            assert_eq!(
+                &args[..3],
+                ["acp", "--stdio", "--include-default-customizations=false"]
+            );
+            assert_eq!(args.len(), if permission == "bypass" { 4 } else { 3 });
+            assert!(built.keep_stdin_open);
+        }
     }
 
     #[test]

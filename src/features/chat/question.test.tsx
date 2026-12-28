@@ -406,6 +406,82 @@ describe("QuestionCard free-form Other", () => {
     expect(container.textContent).not.toContain("pwd");
   });
 
+  function agyApproval() {
+    return {
+      question: "agy · execute", header: "agy", answerKey: "decision", allowOther: false,
+      options: [{ label: "reject_once" }, { label: "allow_once" }],
+      agyOperation: JSON.stringify({ rawInput: { CommandLine: "echo \u202e.txt", Cwd: "/ws" } }),
+    };
+  }
+
+  it.each([
+    ["仅允许本次", { decision: "allow_once" }, "已允许本次调用"],
+    ["拒绝", { decision: "reject_once" }, "已拒绝本次调用"],
+    ["忽略", null, "已跳过"],
+  ] as const)("renders the agy operation and sends only the explicit %s decision", async (label, decision, record) => {
+    const active = { engine: "agy", sessionId: "acp", workspacePath: "/ws" };
+    const key = sessionKey(active.engine, active.sessionId, active.workspacePath);
+    const runId = "agy-run";
+    const requestId = "agy-acp-perm-1";
+    const rows = () => useChatStore.getState().bySession[key].messages;
+    useChatStore.setState({ active, openTabs: [active], bySession: { [key]: { ...EMPTY_SESSION } } });
+    runRouting.set(runId, key);
+    try {
+      handleEngineEvents([{
+        ...questionEvent(), ...active, runId,
+        data: { requestId, input: { questions: [agyApproval()] } },
+      }], deps());
+      const approval = rows()[0];
+      expect(approval.question?.kind).toBe("permission");
+      const forged = { decision: "allow_once" };
+      const { respondToQuestion } = useChatStore.getState();
+      await respondToQuestion(key, approval.seq, forged);
+      await respondToQuestion(key, approval.seq, forged, { requestId, runId: "old" });
+      await respondToQuestion(key, approval.seq, forged, { requestId: "old", runId });
+      useChatStore.setState({ bySession: {
+        [key]: { ...EMPTY_SESSION, messages: [
+          { ...cardMessage(), seq: approval.seq },
+          { ...approval, actionSeq: approval.seq, seq: 33 },
+        ] },
+      } });
+      act(() => root.render(<QuestionDock />));
+      expect(container.textContent).toContain("需要权限");
+      expect(container.textContent).toContain("agy · execute");
+      expect(container.querySelector("pre")?.textContent).toContain("echo \\u202e.txt");
+      expect(container.querySelector("pre")?.textContent).toContain("/ws");
+      expect(container.querySelector("input")).toBeNull();
+      expect(buttonByText("提交")).toBeUndefined();
+      expect(ipc.answerQuestion).not.toHaveBeenCalled();
+      await act(async () => buttonByText(label)!.click());
+      expect(ipc.answerQuestion).toHaveBeenCalledExactlyOnceWith(runId, requestId, decision);
+      expect(rows()[0].question?.status).toBe("pending");
+      expect(rows()[1].question?.questions[0]).not.toHaveProperty("agyOperation");
+      act(() => root.render(<QuestionRecord message={rows()[1]} />));
+      expect(container.textContent).toContain(record);
+      expect(container.textContent).not.toContain("echo");
+    } finally {
+      runRouting.delete(runId);
+    }
+  });
+
+  it("cannot turn a form into an agy approval or add an unoffered grant", () => {
+    const message = cardMessage();
+    const spec = agyApproval();
+    message.question.requestId = "agy-acp-form-1";
+    message.question.questions = [spec];
+    act(() => root.render(<QuestionCard message={message} />));
+    expect(container.querySelector("pre")).toBeNull();
+    expect(buttonByText("仅允许本次")).toBeUndefined();
+    expect(buttonByText("提交")?.disabled).toBe(true);
+    message.question.requestId = "agy-acp-perm-2";
+    message.question.kind = "permission";
+    spec.options = [{ label: "reject_once" }];
+    act(() => root.render(<QuestionCard message={message} />));
+    expect(buttonByText("仅允许本次")).toBeUndefined();
+    expect(buttonByText("拒绝")).toBeDefined();
+    expect(ipc.answerQuestion).not.toHaveBeenCalled();
+  });
+
   it("clears approval details when Stop finishes before the settle event", async () => {
     handleEngineEvents([{
       ...questionEvent(),

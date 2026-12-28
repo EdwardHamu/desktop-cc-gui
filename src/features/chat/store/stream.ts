@@ -23,6 +23,16 @@ export interface QueuedMessage {
  *  send order), "down" toward the composer (= sooner). */
 export type QueueMoveDirection = "up" | "down";
 
+/** One ACP connection. Each field can arrive in a different event. */
+export interface AgyUsage {
+  runId: string;
+  workspacePath: string;
+  used?: number;
+  size?: number;
+  tier?: string;
+  seq: Partial<Record<"used" | "size" | "tier", number>>;
+}
+
 export interface SessionState {
   messages: Message[];
   /** Older delegation metadata kept outside the paginated message window. */
@@ -72,6 +82,11 @@ export interface SessionState {
   computerUseRunId?: string;
   /** Newest single report: the context meter reads occupancy from it. */
   usage: unknown;
+  /** Last ACP read, retained on disconnect and never added to turnUsage. */
+  agyUsage?: AgyUsage;
+  /** ACP can report *higher* usage after /compact. Require another
+   * below-threshold read before allowing a new automatic attempt. */
+  agyCompactBlocked?: boolean;
   /** Running total of the reply in flight (sum of its reports), so the tail
    *  indicator counts this reply instead of showing one request's slice. */
   turnUsage: unknown;
@@ -362,6 +377,18 @@ export function noteSessionActivity(key: string) {
   if (check) check.dirty = true;
 }
 
+/** Approval arguments exist only while the operation is actionable. */
+export function cancelQuestion(question: NonNullable<Message["question"]>): NonNullable<Message["question"]> {
+  return {
+    ...question,
+    status: "cancelled",
+    ...(question.permission ? { permission: { toolName: question.permission.toolName } } : {}),
+    ...(question.kind === "permission" && question.requestId.startsWith("agy-acp-perm-") && {
+      questions: question.questions.map(({ question, header }) => ({ question, header, options: [] })),
+    }),
+  };
+}
+
 /** Mark the pending questions and tool approvals of the given runs (or of
  * every run, without `runIds`) as cancelled: nothing can answer them. */
 export function cancelPendingQuestions(messages: Message[], runIds?: readonly string[]): Message[] {
@@ -370,14 +397,7 @@ export function cancelPendingQuestions(messages: Message[], runIds?: readonly st
     const question = message.question;
     if (question?.status !== "pending" || (runIds && !runIds.includes(question.runId))) return message;
     changed = true;
-    return {
-      ...message,
-      question: {
-        ...question,
-        status: "cancelled" as const,
-        ...(question.permission ? { permission: { toolName: question.permission.toolName } } : {}),
-      },
-    };
+    return { ...message, question: cancelQuestion(question) };
   });
   return changed ? next : messages;
 }

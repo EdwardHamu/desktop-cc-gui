@@ -237,10 +237,10 @@ function Pill({
       title={title}
       onClick={onClick}
       className={cx(
-        "flex min-h-[26px] max-w-full cursor-pointer flex-wrap items-center gap-x-1.5 rounded-[5px] border border-dashed px-2 text-caption-1-medium transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring motion-reduce:transition-none",
+        "chat-glass-surface relative flex min-h-[26px] max-w-full cursor-pointer flex-wrap items-center gap-x-1.5 rounded-[5px] border border-dashed px-2 text-caption-1-medium transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring motion-reduce:transition-none",
         selected
-          ? "border-foreground-icon-secondary bg-background-tertiary-default/60 text-text-primary"
-          : "border-border-button-default text-text-secondary hover:bg-background-tertiary-default/60",
+          ? "border-foreground-icon-secondary text-text-primary"
+          : "border-border-button-default text-text-secondary",
       )}
     >
       {running && <BreathingDot active={true} className="mr-0.5" />}

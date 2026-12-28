@@ -381,6 +381,11 @@ describe("BotsPane", () => {
   it("keeps 记忆 in the tab bar and hides the other unshipped sections", async () => {
     await render();
     await openEditor();
+    const tabs = document.querySelectorAll('[role="tablist"] > button[role="tab"][id^="bot-tab-"]');
+    expect(tabs).toHaveLength(4);
+    for (const tab of tabs) {
+      expect(tab.matches(".chat-glass-surface.relative")).toBe(true);
+    }
     // 记忆已上线，页签常驻；运行后端 / 定时任务 / 协作 仍隐藏。
     expect(findButton((el) => el.textContent?.startsWith("记忆"))).toBeTruthy();
     for (const label of ["运行后端", "定时任务", "协作"] as const) {

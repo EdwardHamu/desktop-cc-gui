@@ -21,6 +21,7 @@ import {
 } from "react-aria-components";
 import {
   AgentLimitsCard,
+  ContextActions,
   type AutoCompactControlSettings,
   type ContextSegment,
   type UsageLimit,
@@ -492,6 +493,9 @@ export function StatusBar({
   usagePct,
   contextMax,
   contextSegments,
+  contextExtra,
+  customContext,
+  contextLabel,
   onCompactContext,
   onRefreshUsage,
   compacting,
@@ -509,9 +513,15 @@ export function StatusBar({
   folders?: string[];
   selectedFolder?: string;
   onFolderSelect?: (index: number) => void;
-  usagePct?: number;
+  /** null = no reading; undefined retains the ordinary empty 0% meter. */
+  usagePct?: number | null;
   contextMax?: number;
   contextSegments?: ContextSegment[];
+  /** Mounted only while the user has the context popover open. */
+  contextExtra?: ReactNode;
+  /** Extra panel owns the context reading; retain just the standard actions. */
+  customContext?: boolean;
+  contextLabel?: string;
   onCompactContext?: () => void;
   onRefreshUsage?: () => void;
   compacting?: boolean;
@@ -543,7 +553,7 @@ export function StatusBar({
   );
   const limitsText = useMemo(
     () => ({
-      contextWindow: t("chat.contextWindow"),
+      contextWindow: contextLabel ?? t("chat.contextWindow"),
       freeSpace: t("chat.freeSpace"),
       planUsageLimits: t("chat.planUsageLimits"),
       managePlan: t("chat.managePlan"),
@@ -558,8 +568,22 @@ export function StatusBar({
       autoCompactDisable: t("chat.autoCompactDisable"),
       autoCompactNoSession: t("chat.autoCompactNoSession"),
     }),
-    [t],
+    [contextLabel, t],
   );
+  const actions = {
+    text: limitsText,
+    onCompact: onCompactContext,
+    onRefresh: onRefreshUsage,
+    compacting: compacting ?? false,
+    refreshing: refreshing ?? false,
+    canCompact: canCompact ?? true,
+    autoCompact: autoCompact && {
+      ...autoCompact,
+      disabled: autoCompactDisabled === true,
+      onEnabledChange: onAutoCompactEnabledChange ?? (() => {}),
+      onThresholdChange: onAutoCompactThresholdChange ?? (() => {}),
+    },
+  };
   return (
     <div className="flex h-[26px] w-full items-center justify-between select-none">
       <div className="flex min-w-0 items-center gap-3">
@@ -601,7 +625,7 @@ export function StatusBar({
       </div>
       <div className="flex shrink-0 items-center gap-3">
         <ProxyQuickToggle />
-        {/* Context meter is always on: 0% until the first usage report. */}
+        {/* Keep the quota/snapshot entry reachable even before a reading. */}
         <AriaDialogTrigger
           isOpen={contextOpen}
           onOpenChange={(open) => {
@@ -612,12 +636,13 @@ export function StatusBar({
         >
           <AriaButton
             ref={contextTriggerRef}
-            aria-label={t("chat.contextWindow")}
+            aria-label={limitsText.contextWindow}
             className="flex cursor-pointer items-center gap-1 rounded-[40px] py-1 pr-2 pl-1.5 outline-none transition-colors duration-150 ease focus-visible:ring-2 focus-visible:ring-border-focus-ring"
           >
             <ContextRing pct={usagePct ?? 0} />
-            <span className="text-body-2-medium whitespace-nowrap text-text-secondary">
-              {usagePct ?? 0}%
+            <span title={customContext ? limitsText.contextWindow : undefined}
+              className="text-body-2-medium whitespace-nowrap text-text-secondary">
+              {usagePct === null ? "—" : `${usagePct ?? 0}%`}
             </span>
           </AriaButton>
           <AriaPopover
@@ -627,28 +652,25 @@ export function StatusBar({
             offset={8}
             className={CONTEXT_POPOVER_CLASSES}
           >
-            <AriaDialog aria-label={t("chat.contextWindow")} className="outline-none">
-              <AgentLimitsCard
-                context={limitsContext}
-                plan={EMPTY_PLAN}
-                limits={EMPTY_LIMITS}
-                text={limitsText}
-                onCompact={onCompactContext}
-                onRefresh={onRefreshUsage}
-                compacting={compacting}
-                refreshing={refreshing}
-                canCompact={canCompact}
-                autoCompact={
-                  autoCompact
-                    ? {
-                        ...autoCompact,
-                        disabled: autoCompactDisabled === true,
-                        onEnabledChange: onAutoCompactEnabledChange ?? (() => {}),
-                        onThresholdChange: onAutoCompactThresholdChange ?? (() => {}),
-                      }
-                    : undefined
-                }
-              />
+            <AriaDialog
+              aria-label={limitsText.contextWindow}
+              className={contextExtra
+                ? "flex max-h-[min(75vh,var(--available-height,75vh))] flex-col gap-2 overflow-y-auto rounded-[inherit] outline-none"
+                : "outline-none"}
+            >
+              {contextOpen && contextExtra}
+              {customContext ? (
+                <div className="px-4 pb-3">
+                  <ContextActions {...actions} />
+                </div>
+              ) : (
+                <AgentLimitsCard
+                  context={limitsContext}
+                  plan={EMPTY_PLAN}
+                  limits={EMPTY_LIMITS}
+                  {...actions}
+                />
+              )}
             </AriaDialog>
           </AriaPopover>
         </AriaDialogTrigger>

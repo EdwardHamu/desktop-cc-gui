@@ -774,6 +774,117 @@ describe("stop during an in-flight send", () => {
   });
 });
 
+describe("Antigravity ACP events", () => {
+  const tab = { engine: "agy", sessionId: "acp", workspacePath: WS };
+  const key = "agy/acp";
+  const e = { engine: "agy", sessionId: "acp", runId: "acp-run" };
+  const report = (seq: number, data: unknown) => ({ ...e, kind: "agy_usage" as const, seq, data });
+  const session = () => useChatStore.getState().bySession[key];
+
+  beforeEach(() => {
+    resetStore();
+    useChatStore.setState({ active: tab, openTabs: [tab], bySession: { [key]: { ...EMPTY_SESSION } } });
+  });
+
+  it("keeps incremental occupancy apart from billing across pending → native adoption and done", () => {
+    const pending = { ...tab, sessionId: null };
+    const pendingKey = sessionKey("agy", null, WS);
+    useChatStore.setState({
+      active: { ...tab, workspacePath: "/unrelated", sessionId: "other" },
+      openTabs: [pending], bySession: { [pendingKey]: { ...EMPTY_SESSION, streaming: true } },
+    });
+    routeRun(e.runId, pendingKey);
+    handleEngineEvents([
+      { ...report(1, { tier: " Pro " }), sessionId: null },
+      { ...e, seq: 2, kind: "session", data: "acp" },
+      report(5, { used: 0 }),
+      report(4, { used: 123, size: 4096 }),
+      report(6, { used: -1, size: 0, tier: " " }),
+    ], engineDeps());
+    expect(session().agyUsage).toMatchObject({ workspacePath: WS, runId: e.runId, used: 0, size: 4096, tier: "Pro" });
+    expect(session().usage).toBeNull();
+    expect(session().turnUsage).toBeNull();
+    const usage = { input_tokens: 25, output_tokens: 3, context_usage: { input_tokens: 10, model_context_window: 4096 } };
+    handleEngineEvents([
+      report(7, { used: 10 }),
+      { ...e, seq: 8, kind: "usage", data: usage },
+    ], engineDeps());
+    expect(session().turnUsage).toMatchObject({ input_tokens: 25, output_tokens: 3 });
+    expect(session().usage).toEqual(usage.context_usage);
+    handleEngineEvents([
+      { ...e, seq: 9, kind: "done", data: { usage } },
+      report(10, { tier: "Late", used: 999 }),
+    ], engineDeps());
+    expect(session().streaming).toBe(false);
+    expect(session().agyUsage).toMatchObject({ tier: "Pro", used: 10, size: 4096 });
+    expect(session().turnUsage).toBeNull();
+  });
+
+  it("does not adopt stray reports or merge a new connection with the last read", () => {
+    handleEngineEvents([report(1, { tier: "Stray" })], engineDeps());
+    expect(session().streaming).toBe(false);
+    expect(session().agyUsage).toBeUndefined();
+    handleEngineEvents([
+      { ...e, seq: 1, kind: "launch", data: {} },
+      report(2, { used: 100, size: 500 }),
+      { ...report(3, { used: 1 }), sessionId: "other" },
+      { ...report(4, { used: 2 }), runId: "other" },
+      { ...report(5, { used: 3 }), engine: "claude" },
+      { ...e, seq: 6, kind: "error", data: "disconnected" },
+    ], engineDeps());
+    expect(session().agyUsage).toMatchObject({ used: 100, size: 500 });
+    handleEngineEvents([
+      { ...e, runId: "new", seq: 1, kind: "launch", data: {} },
+      { ...report(2, { tier: "New" }), runId: "new" },
+      report(7, { used: 999 }),
+    ], engineDeps());
+    expect(session().agyUsage?.tier).toBe("New");
+    expect(session().agyUsage?.used).toBeUndefined();
+    expect(session().agyUsage?.size).toBeUndefined();
+  });
+
+  it("does not re-arm a higher post-compact value on remount; a settled lower reading re-arms", () => {
+    handleEngineEvents([
+      { ...e, seq: 1, kind: "compaction", data: { active: true } },
+      report(2, { used: 99, size: 100 }),
+      { ...e, seq: 3, kind: "compaction", data: { active: false } },
+      { ...e, seq: 4, kind: "done", data: { usage: null } },
+    ], engineDeps());
+    expect(session().agyCompactBlocked).toBe(true);
+    const runId = "after-compact";
+    handleEngineEvents([
+      { ...e, runId, seq: 1, kind: "launch", data: {} },
+      { ...report(2, { used: 0, size: 100 }), runId },
+    ], engineDeps());
+    expect(session().agyCompactBlocked).toBe(true);
+    handleEngineEvents([{ ...e, runId, seq: 3, kind: "done", data: { usage: null } }], engineDeps());
+    expect(session().agyCompactBlocked).toBe(false);
+  });
+
+  it("classifies only agy permission ids and keeps native options and settlements", () => {
+    const questions = [{ question: "Approve?", header: "", agyOperation: "private", answerKey: "decision", options: [{ label: "reject_once" }] }];
+    const requestId = "agy-acp-perm-8";
+    const prompt = { ...e, seq: 1, kind: "question" as const, data: { requestId, input: { questions } } };
+    handleEngineEvents([
+      prompt, prompt,
+      { ...prompt, seq: 2, data: { requestId: "agy-acp-form-8", input: { questions } } },
+    ], engineDeps());
+    const rows = session().messages.map((m) => m.question);
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ kind: "permission", status: "pending", requestId, questions });
+    expect(rows[0]?.permission).toBeUndefined();
+    expect(rows[1]?.kind).toBeUndefined();
+    expect(rows[1]?.status).toBe("pending");
+    handleEngineEvents([
+      { ...e, seq: 3, kind: "question_settled", data: { requestId } },
+      { ...e, seq: 4, kind: "question_settled", data: { requestId: "agy-acp-form-8" } },
+    ], engineDeps());
+    expect(session().messages[0]?.question?.status).toBe("cancelled");
+    expect(session().messages[0]?.question?.questions[0]).not.toHaveProperty("agyOperation");
+    expect(session().messages[1]?.question?.status).toBe("cancelled");
+  });
+});
+
 describe("compactContext and refreshSessionUsage", () => {
   beforeEach(resetStore);
 

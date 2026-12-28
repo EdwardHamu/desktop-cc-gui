@@ -680,6 +680,14 @@ fn desktop_only_refusal(cmd: &str) -> Option<String> {
     .then(|| format!("{DESKTOP_ONLY_PREFIX}{cmd} is only available on the desktop"))
 }
 
+fn remote_question(raw: &Value) -> Result<AnswerQuestionArgs, String> {
+    let args: AnswerQuestionArgs = parse_args(raw)?;
+    if super::agy_approval(&args.request_id) {
+        return Err(format!("{DESKTOP_ONLY_PREFIX}AGY tool approval"));
+    }
+    Ok(args)
+}
+
 /// Remote sends never mount the computer-use driver: screen capture and input
 /// injection need someone at the machine, and the global Esc stop only arms
 /// for sends made on the desktop.
@@ -885,7 +893,7 @@ pub(super) async fn dispatch(
         // (events already reach it); without this case its 提交/忽略 buttons
         // failed with `unknown command: answer_question`.
         "answer_question" => {
-            let a: AnswerQuestionArgs = parse_args(&raw)?;
+            let a = remote_question(&raw)?;
             ser(
                 crate::engine::answer_question(app.state(), a.session_id, a.request_id, a.answers)
                     .await,
@@ -1623,6 +1631,17 @@ pub(super) async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_tool_approval_is_desktop_only_but_forms_are_not() {
+        let mut raw = serde_json::json!({
+            "requestId": "agy-acp-perm-1", "sessionId": "run",
+            "answers": {"decision":"allow_once"}
+        });
+        assert!(matches!(remote_question(&raw), Err(e) if e.starts_with(DESKTOP_ONLY_PREFIX)));
+        raw["requestId"] = serde_json::json!("agy-acp-form-1");
+        assert!(remote_question(&raw).is_ok());
+    }
 
     #[test]
     fn remote_access_management_is_refused_with_a_desktop_only_error() {

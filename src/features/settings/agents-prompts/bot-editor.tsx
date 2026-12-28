@@ -401,10 +401,10 @@ export function BotEditor({
                 aria-controls={`bot-tabpanel-${entry.id}`}
                 onClick={() => setTab(entry.id)}
                 className={cx(
-                  "flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 py-1.5 text-body-2-regular",
+                  "chat-glass-surface relative flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 py-1.5 text-body-2-regular",
                   "outline-none transition-colors focus-visible:ring-2 focus-visible:ring-border-focus-ring",
                   tab === entry.id
-                    ? "bg-background-tertiary-default text-text-primary"
+                    ? "text-text-primary"
                     : "text-text-tertiary hover:text-text-primary",
                 )}
               >

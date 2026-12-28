@@ -74,7 +74,10 @@ function WorkspaceSectionSwitcher({
               onChange(next);
               document.getElementById(`sidebar-${next}-tab`)?.focus();
             }}
-            className={cx("min-h-6 rounded-md px-1 text-caption-1-medium outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring data-[drop-hover=true]:ring-1 data-[drop-hover=true]:ring-border-button-active", view === item.id ? "bg-background-secondary-hover text-text-primary shadow-xs data-[drop-hover=true]:bg-background-secondary-hover" : "text-text-tertiary hover:text-text-secondary data-[drop-hover=true]:bg-background-secondary-hover")}
+            className={cx(
+              "chat-glass-surface relative min-h-6 rounded-md px-1 text-caption-1-medium outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring data-[drop-hover=true]:ring-1 data-[drop-hover=true]:ring-border-button-active",
+              view === item.id ? "text-text-primary shadow-xs" : "text-text-tertiary hover:text-text-secondary",
+            )}
           >
             {item.label}
           </button>

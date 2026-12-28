@@ -402,7 +402,8 @@ function useConversationMenus({
         value={effectivePermission(engines, activeEngine, permission)}
         onChange={setPermission}
         supported={engineInfo?.permissions}
-        manualDescription={activeEngine === "codex" ? t("chat.permissionManualCodexDesc") : undefined}
+        manualDescription={activeEngine === "codex" ? t("chat.permissionManualCodexDesc")
+          : activeEngine === "agy" ? t("chat.permissionManualAgyDesc") : undefined}
       />
     ),
     [engines, activeEngine, permission, setPermission, engineInfo, t],

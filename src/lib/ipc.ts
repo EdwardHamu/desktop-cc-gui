@@ -1387,6 +1387,20 @@ export interface PiFamilyCustomProviderSummary {
   hasApiKey: boolean;
 }
 
+export interface AgyQuotaBucket {
+  id: string;
+  group: string;
+  window: "5h" | "weekly";
+  remainingFraction: number;
+  resetTime: string;
+}
+
+export interface AgySnapshot {
+  used: number | null;
+  size: number | null;
+  tier: string | null;
+}
+
 export interface PiCompactionSnapshot {
   enabled: boolean;
   reserveTokens: number;
@@ -1598,12 +1612,18 @@ export const ipc = {
     invoke<void>("pi_family_auth_set_api_key", { engine, providerId, key }),
   piFamilyAuthDeleteCredential: (engine: string, providerId: string) =>
     invoke<void>("pi_family_auth_delete_credential", { engine, providerId }),
-  // pi/omp custom providers (models.json for pi, models.yml for omp)
+  // Local Antigravity CLI only; no Web dispatch or account credentials.
+  agyQuota: (workspacePath: string) =>
+    invoke<AgyQuotaBucket[]>("agy_quota", { workspacePath }),
+  agySnapshot: (workspacePath: string, sessionId: string) =>
+    invoke<AgySnapshot>("agy_snapshot", { workspacePath, sessionId }),
+  // Pi native compaction settings.
   piCompactionRead: (workspacePath: string, model: string | null) =>
     invoke<PiCompactionSnapshot>("pi_compaction_read", { workspacePath, model }),
   piCompactionWrite: (workspacePath: string, model: string | null, revision: string,
     patch: { enabled: boolean } | { reserveTokens: number }) =>
     invoke<PiCompactionSnapshot>("pi_compaction_write", { workspacePath, model, revision, ...patch }),
+  // pi/omp custom providers (models.json for pi, models.yml for omp)
   piFamilyModelsConfigRead: (engine: string) =>
     invoke<PiFamilyModelsConfigReadResult>("pi_family_models_config_read", { engine }),
   piFamilyModelsConfigWrite: (engine: string, text: string) =>

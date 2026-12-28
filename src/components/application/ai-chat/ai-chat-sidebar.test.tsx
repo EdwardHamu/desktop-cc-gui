@@ -79,6 +79,9 @@ it("workspace / archived tabs filter only the middle list and expose count and k
   const archivedTab = node.querySelector<HTMLButtonElement>('#sidebar-archived-tab');
   if (!workspacesTab || !archivedTab) throw new Error("workspace/archive tabs not rendered");
   expect(workspacesTab.getAttribute("role")).toBe("tab");
+  for (const tab of [workspacesTab, archivedTab]) {
+    expect(tab.matches('[role="tablist"] > button.chat-glass-surface.relative')).toBe(true);
+  }
   expect(workspacesTab.getAttribute("aria-selected")).toBe("true");
   expect(archivedTab.getAttribute("aria-selected")).toBe("false");
   expect(workspacesTab.getAttribute("aria-controls")).toBe("sidebar-workspaces-panel");

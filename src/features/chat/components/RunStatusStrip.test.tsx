@@ -263,6 +263,11 @@ describe("RunStatusStrip", () => {
       "运行中",
     );
 
+    const tabs = container.querySelectorAll('[role="tablist"] > button[role="tab"].chat-glass-surface.relative');
+    expect(tabs).toHaveLength(2);
+    expect(pill("子代理").getAttribute("aria-selected")).toBe("true");
+    expect(pill("已编辑").getAttribute("aria-selected")).toBe("false");
+
     // Single-open: switching pills swaps the panel.
     await click(pill("已编辑"));
     expect(container.querySelector("[data-testid='run-status-subagents']")).toBeNull();

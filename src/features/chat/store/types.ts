@@ -289,6 +289,8 @@ export interface ChatStore {
     key: string,
     seq: number,
     answers: Record<string, string | string[]> | null,
+    /** ACP tool decisions require the exact displayed request; a form cannot impersonate one. */
+    approval?: { runId: string; requestId: string },
   ) => Promise<void>;
   /** Submit a plan decision: optimistic `submitting`, then the backend CAS
    *  decides applied/conflict (expectedRevision stale = conflict, never a

@@ -141,10 +141,8 @@ export function TerminalDock({ workspacePath }: { workspacePath: string }) {
                 key={tab.id}
                 role="presentation"
                 className={cx(
-                  "group flex h-6 cursor-pointer items-center gap-1 rounded-md pr-2 text-caption-1-medium transition-colors",
-                  selected
-                    ? "bg-background-secondary-hover text-text-primary"
-                    : "text-text-tertiary hover:bg-background-secondary-hover hover:text-text-secondary",
+                  "chat-glass-surface group relative flex h-6 cursor-pointer items-center gap-1 rounded-md pr-2 text-caption-1-medium transition-colors",
+                  selected ? "text-text-primary" : "text-text-tertiary hover:text-text-secondary",
                 )}
               >
                 {/* Selection lives on the tab; the close button sits beside

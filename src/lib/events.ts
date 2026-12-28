@@ -13,6 +13,8 @@ export interface EngineEventPayload {
     | "message"
     | "session"
     | "usage"
+    /** Incremental Antigravity ACP occupancy/plan, never billable token usage. */
+    | "agy_usage"
     | "error"
     | "warn"
     | "retry"

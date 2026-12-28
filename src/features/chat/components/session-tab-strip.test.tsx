@@ -60,6 +60,26 @@ async function render(extra: Partial<Parameters<typeof SessionTabStrip>[0]> = {}
   });
 }
 
+it("frosts each tab row once and keeps its close button independent", async () => {
+  const onSelect = vi.fn();
+  const onClose = vi.fn();
+  await render({ onSelect, onClose });
+
+  const list = node.querySelector('[role="tablist"]')!;
+  const rows = list.querySelectorAll(':scope > [role="presentation"].chat-glass-surface.relative');
+  expect(rows).toHaveLength(2);
+  expect(list.querySelectorAll(".chat-glass-surface")).toHaveLength(rows.length);
+  const second = rows[1];
+  const tab = second.querySelector<HTMLElement>('[role="tab"]')!;
+  const close = second.querySelector<HTMLButtonElement>('button[aria-label="close"]')!;
+  expect(tab.getAttribute("aria-selected")).toBe("false");
+  await act(async () => close.click());
+  expect(onClose).toHaveBeenCalledWith("b");
+  expect(onSelect).not.toHaveBeenCalled();
+  await act(async () => tab.click());
+  expect(onSelect).toHaveBeenCalledWith("b");
+});
+
 /** The scroll container owns the blank area right of the "+" button. */
 function scrollContainer(): HTMLElement {
   const el = node.querySelector<HTMLElement>(".overflow-x-auto");

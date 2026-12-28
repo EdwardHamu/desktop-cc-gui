@@ -653,6 +653,44 @@ div[role="alert"]::before {
   backdrop-filter: none;
 }
 
+/* Only the direct glass host is a tab surface. Session/terminal rows put the
+ * tab and its close button side by side; the carousel only frosts its track.
+ * Tint above the cached ::before, below content, without replacing focus rings. */
+[role="tablist"] > .chat-glass-surface::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  border-radius: inherit;
+  background-color: color-mix(in srgb, var(--color-text-primary) 4%, transparent);
+}
+
+[role="tablist"] > .chat-glass-surface:hover:where(
+  [role="tab"]:not(:disabled, [aria-disabled="true"], [data-disabled]),
+  :has(> [role="tab"]:not(:disabled, [aria-disabled="true"], [data-disabled]))
+)::after {
+  background-color: color-mix(in srgb, var(--color-text-primary) 8%, transparent);
+}
+
+[role="tablist"] > .chat-glass-surface[aria-selected="true"]::after,
+[role="tablist"] > .chat-glass-surface:has(> [role="tab"][aria-selected="true"])::after {
+  background-color: color-mix(in srgb, var(--color-text-primary) 15%, transparent);
+}
+
+[role="tablist"] > .chat-glass-surface:focus-visible::after,
+[role="tablist"] > .chat-glass-surface:has(> [role="tab"]:focus-visible)::after,
+[role="tablist"] > .chat-glass-surface[data-drop-hover="true"]::after {
+  outline: 2px solid var(--color-accent-500);
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [role="tablist"] > .chat-glass-surface::after {
+    transition: background-color 150ms;
+  }
+}
+
 /* Uniform border color across light/dark and interaction states. Only color is
  * overridden: existing zero-width/none borders stay absent. The important rule
  * deliberately beats colored utilities, opacity modifiers and inline colors. */

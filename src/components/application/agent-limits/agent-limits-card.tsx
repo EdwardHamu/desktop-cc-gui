@@ -472,7 +472,7 @@ function AutoCompactControls({
 }
 
 /** Compact / refresh actions and auto-compaction controls. */
-function ContextActions({
+export function ContextActions({
   text,
   onCompact,
   onRefresh,

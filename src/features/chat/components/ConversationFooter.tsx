@@ -13,6 +13,9 @@ import { useChatStore } from "../store";
 import { ImageLightbox } from "@/components/base/image-lightbox";
 import { imageMetaText } from "@/utils/image-meta";
 import type { AttachmentPreview } from "./use-composer-images";
+import { isWeb } from "@/lib/transport";
+import { AgyUsagePanel, agyContextPercent } from "./AgyUsagePanel";
+import { parseUsage } from "../usage";
 import { usePiCompaction } from "./use-pi-compaction";
 import { RunStatusStrip } from "./RunStatusStrip";
 import { QuestionDock, usePendingQuestion } from "./QuestionDock";
@@ -284,6 +287,30 @@ function FooterStatusBar({
   );
   const compacting = sessionKeyValue !== "" && compactingKeys.has(sessionKeyValue);
   const isPi = active?.engine === "pi";
+  const agyEnabled = useChatStore((s) =>
+    active?.engine === "agy" && s.engines.some((e) => e.id === "agy" && e.enabled && e.available),
+  );
+  const localAgy = !isWeb && agyEnabled && active?.engine === "agy" &&
+    workspaces.some((w) => w.path === active.workspacePath && !(w.meta && "wsl" in w.meta)) &&
+    !/^[\\/]{2}(?:\?[\\/]unc[\\/])?wsl(?:\$|\.localhost)(?:[\\/]|$)/i.test(active.workspacePath);
+  const isAgy = active?.engine === "agy";
+  const agyReading = useChatStore((s) => localAgy ? s.bySession[sessionKeyValue]?.agyUsage : undefined);
+  const reading = agyReading?.workspacePath === active?.workspacePath ? agyReading : undefined;
+  const agyBlocked = useChatStore((s) => {
+    if (!isAgy) return false;
+    const session = s.bySession[sessionKeyValue];
+    return !!(session?.agyCompactBlocked || session?.error || session?.interrupted);
+  });
+  const [snapshotPct, setSnapshotPct] = useState<number | null>(null);
+  const acpPct = agyContextPercent(reading);
+  const estimatedTokens = localAgy && reading === agyReading && acpPct == null
+    ? parseUsage(sessionUsage)?.total : undefined;
+  const estimate = estimatedTokens != null ? { used: estimatedTokens, size: contextMax } : undefined;
+  // Only the owning turn's report drives automation. Neither history's
+  // token estimate nor the optional idle reader can send a /compact.
+  const thresholdPct = isAgy
+    ? (!agyBlocked && active.sessionId ? acpPct ?? undefined : undefined)
+    : usage?.pct;
   const autoCompact = useAutoCompactSettings(isPi ? "" : sessionKeyValue);
   const native = usePiCompaction(isPi ? active : null, piModel, piCatalog, streaming);
   const autoCompactLatch = useRef<{
@@ -356,21 +383,21 @@ function FooterStatusBar({
   );
 
   const handleCompact = useCallback(() => {
-    if (!isPi && usage?.pct !== undefined && usage.pct >= autoCompact.threshold) {
+    if (!isPi && thresholdPct !== undefined && thresholdPct >= autoCompact.threshold) {
       autoCompactLatch.current = {
         sessionKey: sessionKeyValue,
-        attemptedAtPct: usage.pct,
+        attemptedAtPct: isAgy ? 100 : thresholdPct,
       };
     }
     void compactSession("manual").catch(() => {});
-  }, [isPi, autoCompact.threshold, compactSession, sessionKeyValue, usage?.pct]);
+  }, [isPi, isAgy, autoCompact.threshold, compactSession, sessionKeyValue, thresholdPct]);
 
   useEffect(() => {
     if (autoCompactLatch.current.sessionKey !== sessionKeyValue) {
       autoCompactLatch.current = { sessionKey: sessionKeyValue, attemptedAtPct: null };
     }
 
-    const usagePct = usage?.pct;
+    const usagePct = thresholdPct;
     if (usagePct !== undefined && usagePct < autoCompact.threshold) {
       // Back under the threshold: the next upward crossing is a new event.
       autoCompactLatch.current.attemptedAtPct = null;
@@ -391,8 +418,9 @@ function FooterStatusBar({
 
     // Arm at the level just tried: a retry needs the context to grow past it,
     // so a failed compaction (or one that left usage above the threshold)
-    // neither spins nor disarms the session for good.
-    autoCompactLatch.current.attemptedAtPct = usagePct ?? null;
+    // neither spins nor disarms the session for good. ACP itself can grow
+    // on /compact: wait for a new threshold crossing instead.
+    autoCompactLatch.current.attemptedAtPct = isAgy ? 100 : usagePct ?? null;
     void compactSession("threshold").catch(() => {});
   }, [
     isPi,
@@ -402,7 +430,8 @@ function FooterStatusBar({
     compacting,
     sessionKeyValue,
     streaming,
-    usage?.pct,
+    isAgy,
+    thresholdPct,
   ]);
 
   const handleRefresh = useCallback(async () => {
@@ -446,6 +475,23 @@ function FooterStatusBar({
   return (
     <div className={footerTextClass(wide)}>
       <StatusBar
+        key={localAgy ? JSON.stringify([active.workspacePath, sessionKeyValue]) : "default"}
+        customContext={localAgy}
+        contextLabel={!localAgy ? undefined
+          : snapshotPct != null ? t("chat.agyUsage.context")
+          : acpPct == null ? t("chat.agyUsage.estimatedContext")
+          : streaming ? t("chat.agyUsage.liveContext") : t("chat.agyUsage.lastContext")}
+        contextExtra={localAgy ? (
+          <AgyUsagePanel
+            workspacePath={active.workspacePath}
+            sessionId={active.sessionId}
+            running={streaming}
+            compacting={compacting}
+            reading={reading}
+            estimate={estimate}
+            onSnapshotPercent={setSnapshotPct}
+          />
+        ) : undefined}
         branch={branch}
         branches={branches}
         branchRepoName={branchRepoName}
@@ -461,14 +507,14 @@ function FooterStatusBar({
             : undefined
         }
         onFolderSelect={handleFolderSelect}
-        usagePct={usage?.pct}
-        contextMax={contextMax}
-        contextSegments={contextSegments}
+        usagePct={localAgy ? snapshotPct ?? acpPct ?? agyContextPercent(estimate) : usage?.pct}
+        contextMax={reading?.size ?? contextMax}
+        contextSegments={localAgy ? undefined : contextSegments}
         onCompactContext={handleCompact}
-        onRefreshUsage={handleRefresh}
+        onRefreshUsage={localAgy ? undefined : handleRefresh}
         compacting={compacting}
         refreshing={refreshing}
-        canCompact={Boolean(active) && !streaming && !compacting}
+        canCompact={Boolean(active) && (!isAgy || !!active.sessionId) && !streaming && !compacting}
         autoCompact={isPi ? native.controls : autoCompact}
         autoCompactDisabled={!sessionKeyValue}
         onAutoCompactEnabledChange={isPi ? native.setEnabled : (value) => setAutoCompactEnabled(sessionKeyValue, value)}

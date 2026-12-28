@@ -236,6 +236,48 @@ describe("StatusBar", () => {
     container.remove();
     vi.restoreAllMocks();
   });
+  it("mounts the extra usage query only after opening and removes it on dismissal", async () => {
+    vi.spyOn(ipc, "getAppSettings").mockResolvedValue({} as AppSettings);
+    const panel = () => document.querySelector("[data-extra-usage]");
+    await act(async () => {
+      root.render(
+        <HashRouter>
+          <StatusBar contextExtra={<section data-extra-usage />} contextLabel="Estimate" />
+        </HashRouter>,
+      );
+    });
+    expect(panel()).toBeNull();
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="Estimate"]')!;
+    await act(async () => trigger.click());
+    expect(panel()).not.toBeNull();
+    await act(async () => {
+      document.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    });
+    expect(panel()).toBeNull();
+  });
+
+  it("keeps compaction controls without a second context meter or fabricated zero", async () => {
+    vi.spyOn(ipc, "getAppSettings").mockResolvedValue({} as AppSettings);
+    const compact = vi.fn();
+    await act(async () => {
+      root.render(
+        <HashRouter>
+          <StatusBar customContext contextExtra={<div data-extra-usage />} usagePct={null}
+            contextLabel="ACP" onCompactContext={compact} autoCompact={{ enabled: false, threshold: 80 }} />
+        </HashRouter>,
+      );
+    });
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="ACP"]')!;
+    expect(trigger.textContent).toBe("—");
+    await act(async () => trigger.click());
+    expect(document.querySelector("[data-extra-usage]")).not.toBeNull();
+    expect(document.querySelector('[data-testid="auto-compact-toggle"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="refresh-usage-btn"]')).toBeNull();
+    expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain("200k");
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="compact-context-btn"]')!.click());
+    expect(compact).toHaveBeenCalledTimes(1);
+  });
+
   it("refreshes native auto-compaction on each context popover open, not on render or close", async () => {
     vi.spyOn(ipc, "getAppSettings").mockResolvedValue({ systemProxyEnabled: false } as AppSettings);
     const onOpen = vi.fn();

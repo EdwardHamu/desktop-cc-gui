@@ -198,7 +198,7 @@ pub(crate) struct TurnState {
     slash_catalog: Option<Arc<crate::slash_commands::snapshot::Catalog>>,
     pub(crate) native_session_id: Option<String>,
     #[cfg(any(windows, test))]
-    new_agy_workspace: Option<String>,
+    pub(super) new_agy_workspace: Option<String>,
     pub(crate) saw_done: bool,
     pub(crate) saw_error: bool,
     attempt_error: Option<String>,
@@ -260,7 +260,7 @@ impl TurnState {
             .map(|(id, deadline)| (id.clone(), *deadline))
     }
 
-    fn push(
+    pub(super) fn push(
         &mut self,
         sink: &Arc<event_sink::EventSink>,
         run_id: &str,
@@ -893,6 +893,12 @@ impl TurnCore {
                             input.clone()
                         };
                         questions.insert(request_id.clone(), parked_input);
+                    }
+                }
+                let mut input = input;
+                if self.engine_id == "agy" {
+                    if let Some(obj) = input.as_object_mut() {
+                        obj.remove("agyAcp");
                     }
                 }
                 state.push(

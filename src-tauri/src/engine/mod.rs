@@ -1,5 +1,10 @@
 mod activity;
 pub mod agy;
+mod agy_acp;
+mod agy_questions;
+mod agy_tools;
+pub mod agy_quota;
+pub mod agy_snapshot;
 pub mod claude;
 mod claude_channel;
 mod launch_signature;
@@ -584,10 +589,10 @@ fn omp_workspace_extensions_for_launch(
 
 /// Engines that run the host's compact entry as a driver-level command instead
 /// of a chat message: Pi and OMP have a native `compact` RPC, and the codex app-server
-/// has `thread/compact/start`. Every other engine still receives `/compact` as
-/// a prompt and decides for itself what that means.
+/// has `thread/compact/start`. AGY ACP requires an isolated `/compact` text
+/// block, without context contributions or image attachments.
 fn honors_native_compact(engine: &str) -> bool {
-    matches!(engine, "pi" | "omp" | "codex")
+    matches!(engine, "pi" | "omp" | "codex" | "agy")
 }
 
 /// Resolved launch parameters for one send: request, binary, built command.
@@ -1112,11 +1117,17 @@ async fn send_message_inner_with_sink(
     {
         return Err("invalid run id".into());
     }
-    let session_id = if engine == "omp" {
-        session_id.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    // Use the same key as the CLI and the exclusive native-session reader.
+    let session_id = if matches!(engine.as_str(), "omp" | "agy") {
+        session_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
     } else {
         session_id
     };
+    if let ("agy", Some(id)) = (engine.as_str(), session_id.as_deref()) {
+        agy_snapshot::cancel_for_send(id).await?;
+    }
     let followup_chat =
         matches!(engine.as_str(), "claude" | "pi") && Arc::ptr_eq(&sink, &state.sink);
     let parked = session_id
@@ -1188,6 +1199,9 @@ fn reserve_chat_run(
     }
     // The session alias spans launch, shared ACP and isolated processes.
     // Do not let another send acquire the transcript during a handoff.
+    if engine == "agy" && session_id.is_some_and(|sid| map.contains_key(sid)) {
+        return Err("AGY session is already running or launching".into());
+    }
     if engine == "omp" && session_id.is_some_and(|sid| map.contains_key(sid)) {
         return Err("该 OMP 会话正在运行或启动，请等待上一轮结束后重试".into());
     }
@@ -1949,6 +1963,9 @@ async fn send_host_stream(
         "qoder" | "qoder-cn" => tokio::spawn(qoder_session::run_acp_turn(
             core, launch.req, launch.bin, killed, pid,
         )),
+        "agy" => tokio::spawn(agy_acp::run_acp_turn(
+            core, launch.req, launch.built, killed, pid,
+        )),
         "grok" | "kimi" => tokio::spawn(grok_acp::run_acp_turn(
             core,
             launch.req,
@@ -2090,6 +2107,9 @@ pub async fn answer_question(
         .get(&request_id)
         .cloned()
         .ok_or_else(|| "question is no longer pending".to_string())?;
+    if let Some(context) = input.get("agyAcp") {
+        return agy_acp::answer(&entry, &request_id, context, answers.as_ref()).await;
+    }
     // OMP's shared ACP daemon parks elicitations and permission asks: the
     // reply goes to the daemon instance that issued it, never the registry
     // stdin (the daemon outlives every run).
@@ -4883,6 +4903,7 @@ mod native_compact_tests {
         assert!(honors_native_compact("omp"));
         assert!(honors_native_compact("codex"));
         assert!(honors_native_compact("pi"));
+        assert!(honors_native_compact("agy"));
         for engine in ["claude", "grok", "kimi", "opencode", "qoder"] {
             assert!(!honors_native_compact(engine), "{engine}");
         }

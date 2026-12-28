@@ -533,6 +533,8 @@ pub fn run() {
             engine::close_idle_codebuddy,
             engine::live_runs,
             engine::pi_parked_runs,
+            engine::agy_quota::agy_quota,
+            engine::agy_snapshot::agy_snapshot,
             engine::pi_compaction::pi_compaction_read,
             engine::pi_compaction::pi_compaction_write,
             engine::answer_question,

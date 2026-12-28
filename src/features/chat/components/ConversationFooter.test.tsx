@@ -45,9 +45,13 @@ vi.mock("@/lib/events", () => ({
 }));
 // The footer's heavy children are irrelevant here; only its compaction
 // orchestration and the props handed to StatusBar are under test.
+const composerProps = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
 const statusBarProps = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
 vi.mock("@/components/application/ai-chat/ai-chat-composer", () => ({
-  Composer: () => null,
+  Composer: (props: Record<string, unknown>) => {
+    composerProps.current = props;
+    return null;
+  },
   StatusBar: (props: Record<string, unknown>) => {
     statusBarProps.current = props;
     return null;
@@ -380,6 +384,102 @@ describe("ConversationFooter 状态栏文件夹显示", () => {
     // These tests render with the armed threshold from the outer beforeEach;
     // neutralize compaction so it can't fire async noise mid-assertion.
     useChatStore.setState({ compactContext: vi.fn(async () => {}) as never });
+  });
+
+  it("只向已启用的本地 agy 会话提供快照入口，传递当前格的运行状态", async () => {
+    const engines = useChatStore.getState().engines;
+    const agy = { id: "agy", available: true, enabled: true, supportsImages: true, permissions: [] };
+    const render = async (engine: string, remote = false, workspacePath = WS) => {
+      const workspaces = [{ ...ws("a", workspacePath), meta: remote ? { wsl: {} } : undefined }];
+      await act(async () => {
+        root.render(
+          <ConversationFooter {...footerProps()} active={{ ...TAB_A, engine, workspacePath }} workspaces={workspaces} streaming />,
+        );
+      });
+      return statusBarProps.current!.contextExtra;
+    };
+    try {
+      useChatStore.setState({ engines: [agy] });
+      expect(await render("agy")).toMatchObject({
+        props: { workspacePath: WS, sessionId: TAB_A.sessionId, running: true },
+      });
+      expect(statusBarProps.current!.contextLabel).toBe(i18n.t("chat.agyUsage.estimatedContext"));
+      expect(await render("agy", true)).toBeUndefined();
+      expect(await render("agy", false, "//?/UNC/wsl.localhost/Ubuntu/ws")).toBeUndefined();
+      expect(await render("agy", false, "//wsl$/Ubuntu/ws")).toBeUndefined();
+      expect(await render("claude")).toBeUndefined();
+      await act(async () => useChatStore.setState({ engines: [{ ...agy, enabled: false }] }));
+      expect(await render("agy")).toBeUndefined();
+    } finally {
+      await act(async () => useChatStore.setState({ engines }));
+    }
+  });
+
+  it("agy 同一会话只按所属工作区读取，断开保留末值，图片沿用引擎能力", async () => {
+    const engines = useChatStore.getState().engines;
+    const agy = { id: "agy", available: true, enabled: true, supportsImages: true, permissions: [] };
+    const active = { ...TAB_A, engine: "agy" };
+    const key = "agy/s-a";
+    const agyUsage = { runId: "acp", workspacePath: WS, tier: "Pro", used: 17614, size: 1048576, seq: {} };
+    const paste = vi.fn();
+    const render = async (streaming: boolean, workspacePath = WS, supportsImages = true) => {
+      await act(async () => {
+        root.render(<ConversationFooter {...footerProps()} active={{ ...active, workspacePath }}
+          streaming={streaming} workspaces={[ws("a", workspacePath)]}
+          supportsImages={supportsImages} onPasteImages={paste} />);
+      });
+    };
+    try {
+      useChatStore.setState({ engines: [agy], bySession: { [key]: { ...EMPTY_SESSION, agyUsage } } });
+      await render(true);
+      expect(statusBarProps.current).toMatchObject({
+        usagePct: 1.68, contextMax: 1048576, customContext: true,
+        contextLabel: i18n.t("chat.agyUsage.liveContext"), canCompact: false,
+      });
+      expect(composerProps.current?.onPasteImages).toBe(paste);
+      await render(false, WS, false);
+      expect(composerProps.current?.onPasteImages).toBeUndefined();
+      expect(statusBarProps.current).toMatchObject({
+        usagePct: 1.68, contextLabel: i18n.t("chat.agyUsage.lastContext"), canCompact: true,
+      });
+      expect(statusBarProps.current?.onRefreshUsage).toBeUndefined();
+      await render(false, "/other");
+      expect(statusBarProps.current?.usagePct).toBeNull();
+      expect(statusBarProps.current?.contextExtra).toMatchObject({ props: { reading: undefined } });
+    } finally {
+      await act(async () => useChatStore.setState({ engines }));
+    }
+  });
+
+  it("agy 只有 ACP 读数触发阈值，压缩后用量升高不重复触发", async () => {
+    const engines = useChatStore.getState().engines;
+    const agy = { id: "agy", available: true, enabled: true, supportsImages: true, permissions: [] };
+    const active = { ...TAB_A, engine: "agy" };
+    const key = "agy/s-a";
+    const compact = vi.fn(async () => {});
+    const report = async (used: number) => {
+      const agyUsage = { runId: "turn", workspacePath: WS, seq: {}, used, size: 100 };
+      await act(async () => useChatStore.setState({ bySession: { [key]: { ...EMPTY_SESSION, agyUsage } } }));
+    };
+    try {
+      setAutoCompactEnabled(key, true);
+      setAutoCompactThreshold(key, 80);
+      useChatStore.setState({ engines: [agy], compactContext: compact });
+      await act(async () => {
+        root.render(<ConversationFooter {...footerProps()} active={active} workspaces={[ws("a", WS)]} />);
+      });
+      expect(statusBarProps.current?.usagePct).toBe(90);
+      expect(compact).not.toHaveBeenCalled();
+      await report(85);
+      expect(compact).toHaveBeenCalledWith(key, { trigger: "threshold" });
+      await report(96);
+      expect(compact).toHaveBeenCalledTimes(1);
+      await report(50);
+      await report(90);
+      expect(compact).toHaveBeenCalledTimes(2);
+    } finally {
+      await act(async () => useChatStore.setState({ engines }));
+    }
   });
 
   it("文件夹列表与当前项优先显示工作区别名，未设别名回退到文件夹名", async () => {

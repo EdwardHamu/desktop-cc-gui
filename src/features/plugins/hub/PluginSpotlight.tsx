@@ -300,7 +300,7 @@ export function PluginSpotlight({ onOpenDetail }: { onOpenDetail: (id: string) =
               onClick={() => go(dot)}
               className="cursor-pointer px-0.5 py-2.5"
             >
-              <span className="block h-[3px] w-6 overflow-hidden rounded-full bg-white/30">
+              <span className="chat-glass-surface relative block h-[3px] w-6 overflow-hidden rounded-full before:shadow-[inset_0_0_0_2px_rgb(100_100_100/0.7)]">
                 {dot === index && (
                   <span
                     // key = 当前页：每翻一页重新起跑，手动翻页也不会“接力”上一张的进度

@@ -25,13 +25,14 @@ import { planRevisionStatus, turnAwaitsUser, turnReplyText } from "./turn-notice
 import { turnStartIndex } from "../internal-rows";
 import { migrateSessionContributions } from "./session-contributions";
 import { moveComposerState } from "./attachments";
-import { migrateAutoCompactSettings } from "../auto-compact-context";
+import { getAutoCompactSettings, migrateAutoCompactSettings } from "../auto-compact-context";
 import {
   EMPTY_SESSION,
   appendToolMessages,
   applyPendingStream,
   bufferStreamPart,
   cancelPendingQuestions,
+  cancelQuestion,
   drainPending,
   stoppingRuns,
   hasUnackedSend,
@@ -44,6 +45,7 @@ import {
   resolveSessionModel,
   rememberSettledRun,
   routeRun,
+  routedRunsFor,
   runRouting,
   settledRuns,
   scheduleDeltaFlush,
@@ -52,6 +54,7 @@ import {
   touchRun,
   untrackRun,
   updatePendingStreamModel,
+  type AgyUsage,
   type ToolMessageInput,
 } from "./stream";
 import type { ChatStore } from "../store";
@@ -525,10 +528,17 @@ export function flushInternalFrameDelta(runId: string): string {
   return processCaptureBuffer(runId, true);
 }
 
+function isAgyPermission(event: ChatEngineEvent): boolean {
+  if (event.engine !== "agy" || (event.kind !== "question" && event.kind !== "question_settled")) return false;
+  const id = (event.data as { requestId?: unknown } | null)?.requestId;
+  return typeof id === "string" && id.trim().startsWith("agy-acp-perm-");
+}
+
 function dispatchNormalized(event: ChatEngineEvent, terminal?: EngineTerminalFact): void {
   // Live tool permission details belong to the approval card. Plan-review
   // events have no runtime-event projection.
   if (
+    isAgyPermission(event) ||
     (event.kind === "question" && (event.data as { permission?: unknown } | null)?.permission) ||
     event.kind === "plan_draft" ||
     event.kind === "plan_review" ||
@@ -1362,6 +1372,45 @@ export function settleOrphanedRuns(
   if (releaseComputerUse) setComputerUseShortcut(false);
 }
 
+/** Do not adopt a run from telemetry alone: a late frame must not restart
+ * a stopped turn or attach to a new run with the same native session id. */
+function onAgyUsage(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  if (event.engine !== "agy" || !event.data || typeof event.data !== "object") return;
+  const state = deps.get();
+  const session = state.bySession[key];
+  if (!session?.streaming || routedRunsFor(key).at(-1) !== event.runId) return;
+  const pending = pendingWorkspaceOfKey("agy", key);
+  if (!pending && (!key.startsWith("agy/") ||
+      (event.sessionId && sessionKey("agy", event.sessionId, "") !== key))) return;
+  // Native session keys omit workspace. Retain its launch scope rather
+  // than projecting an old reading into whatever tab is now active.
+  const prev = session.agyUsage;
+  const workspacePath = runLifecycles.get(event.runId)?.workspace.path || pending ||
+    (prev?.runId === event.runId && prev.workspacePath) ||
+    state.openTabs.find((tab) => sessionKey(tab.engine, tab.sessionId, tab.workspacePath) === key)?.workspacePath;
+  if (!workspacePath) return;
+
+  const next: AgyUsage = prev?.runId === event.runId && prev.workspacePath === workspacePath
+    ? { ...prev, seq: { ...prev.seq } }
+    : { runId: event.runId, workspacePath, seq: {} };
+  const data = event.data as Record<string, unknown>;
+  let changed = false;
+  for (const field of ["used", "size", "tier"] as const) {
+    if (event.seq <= (next.seq[field] ?? -1)) continue;
+    const value = data[field];
+    if (field === "tier") {
+      if (typeof value !== "string" || !value.trim()) continue;
+      next.tier = value.trim();
+    } else {
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < (field === "size" ? 1 : 0)) continue;
+      next[field] = value;
+    }
+    next.seq[field] = event.seq;
+    changed = true;
+  }
+  if (changed) patchSession(deps.set, key, { agyUsage: next });
+}
+
 function onUsage(
   event: ChatEngineEvent,
   key: string,
@@ -1766,6 +1815,9 @@ function onQuestion(
   const rawQuestions = data.input?.questions;
   if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) return;
   const ompPermission = data.input?.ompAcpPermission;
+  // ACP options are answered by id via the normal question channel, not
+  // the Claude/Codex tool grant payload above.
+  const agyPermission = isAgyPermission(event);
   const questions = localizeOmpPermissionQuestions(rawQuestions, ompPermission);
   const method = data.input?.extui?.method;
   // The CLI's free-form editor, opened by a multi-select submit: the picked
@@ -1825,7 +1877,7 @@ function onQuestion(
         requestId,
         runId: event.runId,
         toolUseId: data.toolUseId ?? null,
-        ...(ompPermission && { kind: "permission" as const }),
+        ...((ompPermission || agyPermission) && { kind: "permission" as const }),
         // The CLI's runtime rows (free-form Other, done) are not the
         // question's options: the card answers through the round.
         questions: rpc && questions.length === 1
@@ -1838,7 +1890,11 @@ function onQuestion(
   if (rowSeq > 0 && rpc && multi) {
     openAskLoop(key, { base: frame.base, seq: rowSeq, requestId, runId: event.runId });
   }
-  if (rowSeq > 0) void notifyQuestion(key, spec.question || "");
+  if (rowSeq > 0) {
+    // The ACP approval prompt can include the complete tool arguments.
+    if (agyPermission) void notifyPermissionRequest(key, "");
+    else void notifyQuestion(key, spec.question || "");
+  }
 }
 
 /** Fold unflushed chunks before applying a live card update. Returning null
@@ -1972,7 +2028,7 @@ function onQuestionSettled(
     if (event.engine === "omp" && (data?.status === "answered" || data?.status === "dismissed")) {
       return { ...question, status: data.status };
     }
-    return data?.decision ? question : { ...question, status: "cancelled" };
+    return data?.decision ? question : cancelQuestion(question);
   });
   // A settled frame ends its round: whatever the CLI was waiting on is gone.
   const loop = askLoops.get(key);
@@ -2041,6 +2097,8 @@ function onCompaction(event: ChatEngineEvent, key: string, deps: EngineEventDeps
     if (deps.get().bySession[key]?.compaction) return;
     patchSession(deps.set, key, {
       compaction: { automatic: true, startedAt: Date.now() },
+      // An observed ACP /compact needs the same re-arm rule as a local send.
+      ...(event.engine === "agy" && { agyCompactBlocked: true }),
     });
   } else if (deps.get().bySession[key]?.compaction?.automatic) {
     patchSession(deps.set, key, { compaction: null });
@@ -2110,6 +2168,9 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   const pending = drainPending(key);
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
+    const acp = cur.agyUsage;
+    const rearmAgy = event.engine === "agy" && cur.agyCompactBlocked && acp?.runId === event.runId &&
+      acp.used != null && acp.size != null && (acp.used / acp.size) * 100 < getAutoCompactSettings(key).threshold;
     const turnStart = cur.turnStartedAt ?? prev.turnStartedAt;
     const durationMs = turnStart ? Math.max(0, Date.now() - turnStart) : null;
     const model = stampedModel(deps, event.engine, key);
@@ -2138,6 +2199,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
           streaming: continuing,
           turnStartedAt: continuing ? cur.turnStartedAt : null,
           usage: settledUsage,
+          ...(rearmAgy && { agyCompactBlocked: false }),
           turnUsage: null,
           interrupted: false,
           settledRunIds: rememberSettledRun(cur, event.runId),
@@ -2249,6 +2311,7 @@ function adoptObservedRun(
       ...(cur ? {} : { historyEvicted: true }),
       streaming: true,
       observedTurn: ++nextObservedTurn,
+      ...(event.engine === "agy" && { agyUsage: undefined }),
       responseCheck: null,
       turnUsage: null,
       turnStartedAt: cur?.turnStartedAt ?? Date.now(),
@@ -2430,6 +2493,10 @@ export function handleEngineEvents(
       continue;
     }
 
+    if (event.kind === "agy_usage") {
+      onAgyUsage(event, key, deps);
+      continue;
+    }
     if (event.kind !== "done" && event.kind !== "error") {
       dispatchNormalized(event);
     }

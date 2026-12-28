@@ -358,6 +358,7 @@ export function createMessagingActions(
         // Only the current local launch owns the stop shortcut.
         activeComputerUse: options?.computerUse === true,
         computerUseRunId: options?.computerUse ? hookRunId : undefined,
+        ...(engine === "agy" && { agyUsage: undefined }),
         // The tail indicator counts this reply, not the one before it.
         turnUsage: null,
         // The check belongs to this run: the launch event reopens it.
@@ -1038,8 +1039,17 @@ export function createMessagingActions(
       }
     },
 
-    respondToQuestion: async (key, seq, answers) => {
-      const message = get().bySession[key]?.messages.find((m) => m.question && (m.actionSeq ?? m.seq) === seq);
+    respondToQuestion: async (key, seq, answers, approval) => {
+      // A reloaded history can reuse an actionSeq. Never route a form's
+      // field named "decision" to a tool, or an old approval to a new one.
+      const message = get().bySession[key]?.messages.find((m) => {
+        const q = m.question;
+        if (!q) return false;
+        const protectedAsk = q.kind === "permission" && q.requestId.startsWith("agy-acp-perm-");
+        return approval
+          ? protectedAsk && q.runId === approval.runId && q.requestId === approval.requestId
+          : !protectedAsk && (m.actionSeq ?? m.seq) === seq;
+      });
       const question = message?.question;
       if (
         !message ||
@@ -1053,7 +1063,7 @@ export function createMessagingActions(
       // A multi-select round is answered through the CLI's free-form row, whose
       // editor then carries the picked labels: replying to the select frame with
       // a label only toggles the CLI's own set and re-asks the same question.
-      const loop = answers
+      const loop = answers && !approval
         ? beginAskSubmit(key, seq, answerText(answers))
         : undefined;
       try {
@@ -1066,9 +1076,12 @@ export function createMessagingActions(
           ...cur,
           status: answers ? ("answered" as const) : ("dismissed" as const),
           ...(answers ? { answers } : {}),
+          // As for native grants, don't retain raw arguments in settled rows.
+          ...(approval && { questions: cur.questions.map(({ question, header }) =>
+            ({ question, header, options: [] })) }),
         }));
         // Skipping abandons the round: the CLI settles it as cancelled.
-        if (!answers) askLoops.delete(key);
+        if (!answers && !approval) askLoops.delete(key);
       } catch (error) {
         // The answer never reached the process (the run is gone): surface it;
         // a later question_settled event resolves the still-pending card.
@@ -1231,6 +1244,7 @@ export function createMessagingActions(
             sessionKey(t.engine, t.sessionId, t.workspacePath) === targetKey,
         ) ?? active;
       if (!targetTab) return;
+      if (targetTab.engine === "agy" && (!targetTab.sessionId || get().bySession[targetKey]?.compaction)) return;
       // Pi alone owns thresholds and continuation, including in a parked RPC.
       if (targetTab.engine === "pi" && options?.trigger === "threshold") return;
 
@@ -1240,6 +1254,7 @@ export function createMessagingActions(
       // compaction events are the only producer of automatic: true, and they
       // must not take ownership of this flag. `trigger` records who asked.
       patchSession(set, targetKey, {
+        ...(targetTab.engine === "agy" && { agyCompactBlocked: true }),
         compaction: {
           automatic: false,
           startedAt: Date.now(),

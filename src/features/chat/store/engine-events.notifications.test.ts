@@ -254,6 +254,24 @@ describe("engine-events notifications", () => {
     expect(next.state.bySession[KEY].error).toBe(modelMessage);
   });
 
+  it("keeps agy approval parameters out of notifications without reclassifying other engines", () => {
+    const { deps } = createDeps();
+    const event = {
+      engine: "agy", runId: "r-1", sessionId: "s-1", seq: 3, kind: "question" as const,
+      data: {
+        requestId: "agy-acp-perm-7",
+        input: { questions: [{ question: "private command", agyOperation: "private args", options: [] }] },
+      },
+    };
+    handleEngineEvents([event, event], deps);
+    expect(notifications.notifyPermissionRequest).toHaveBeenCalledExactlyOnceWith(KEY, "");
+    expect(notifications.notifyQuestion).not.toHaveBeenCalled();
+    const other = createDeps(false, "r-2");
+    handleEngineEvents([{ ...event, runId: "r-2", engine: "claude" }], other.deps);
+    expect(notifications.notifyQuestion).toHaveBeenCalledWith(KEY, "private command");
+    expect(other.state.bySession[KEY].messages.at(-1)?.question?.kind).toBeUndefined();
+  });
+
   it("triggers notifyQuestion on a pending question card", () => {
     const { deps } = createDeps(false);
     handleEngineEvents(
