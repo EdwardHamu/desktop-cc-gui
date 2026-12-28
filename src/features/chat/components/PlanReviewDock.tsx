@@ -358,7 +358,7 @@ export function PlanReviewDock() {
   if (!message?.planReview) return null;
   return (
     <div className={centerColumnClass(wide)}>
-      <div className="rounded-xl border border-border-secondary bg-background-secondary-default px-3.5 py-3 shadow-lg">
+      <div className="chat-glass-surface relative rounded-xl border border-border-secondary bg-transparent px-3.5 py-3 shadow-lg">
         {pending ? (
           <PlanReviewDockBody message={pending} onHold={setHold} />
         ) : (

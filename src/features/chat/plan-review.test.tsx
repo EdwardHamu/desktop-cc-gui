@@ -338,6 +338,9 @@ describe("PlanReviewDock actions", () => {
     act(() => root.render(<PlanReviewDock />));
     const approve = buttonByText("批准并执行") as HTMLButtonElement;
     expect(approve.disabled).toBe(false);
+    const panel = approve.closest(".chat-glass-surface");
+    expect(panel?.classList.contains("relative")).toBe(true);
+    expect(panel?.classList.contains("bg-transparent")).toBe(true);
     // The dock shows the execution permission the approval will reuse.
     expect(container.textContent).toContain("沿用执行权限");
     // Default focus must not sit on the dangerous action.

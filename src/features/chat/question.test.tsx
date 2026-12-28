@@ -687,6 +687,9 @@ describe("QuestionCard free-form Other", () => {
       useChatStore.setState({ active, bySession: { [key]: { ...EMPTY_SESSION, messages: [askToolRow()] } } });
       handleEngineEvents([frame("first")], deps());
       act(() => root.render(<QuestionDock />));
+      const panel = buttonByText("前端体验")!.closest(".chat-glass-surface");
+      expect(panel?.classList.contains("relative")).toBe(true);
+      expect(panel?.classList.contains("bg-transparent")).toBe(true);
       act(() => buttonByText("前端体验")!.click());
       act(() => handleEngineEvents([frame("refreshed")], deps()));
       expect(useChatStore.getState().bySession[key].messages.at(-1)?.question?.requestId).toBe("refreshed");

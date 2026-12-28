@@ -61,7 +61,7 @@ function assetPath(src: string | null): string | null {
   return decodeURIComponent(src.slice(ASSET_PREFIX.length));
 }
 
-describe("MarkdownPreview image sources", () => {
+describe("MarkdownPreview", () => {
   let container: HTMLDivElement | null = null;
   let root: Root | null = null;
 
@@ -92,6 +92,16 @@ describe("MarkdownPreview image sources", () => {
     container = element;
     return element;
   }
+
+  it("keeps the glass surface outside the scrolling document", async () => {
+    const preview = await mount(SOURCE_PATH, "# Preview");
+    const scroll = preview.querySelector("[data-markdown-preview-scroll]")!;
+    const surface = scroll.parentElement!;
+    expect(surface.classList.contains("chat-glass-surface")).toBe(true);
+    expect(surface.classList.contains("relative")).toBe(true);
+    expect(scroll.classList.contains("overflow-auto")).toBe(true);
+    expect(scroll.classList.contains("chat-glass-surface")).toBe(false);
+  });
 
   it("resolves local image paths next to the markdown file and keeps remote ones", async () => {
     container = document.createElement("div");
