@@ -108,6 +108,8 @@ export function piHistoryAgents(messages: Message[]): PiJob[] {
 function inactive(value: PiRuntime): PiRuntime {
   return {
     ...value,
+    // setStatus belongs to one live RPC. Keep the Harness plan, not stale authority.
+    status: null,
     parkedRunId: undefined,
     jobs: value.jobs.map(job => unfinished(job) ? { ...job, state: "unknown" } : job),
   };

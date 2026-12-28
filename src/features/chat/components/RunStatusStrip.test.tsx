@@ -777,7 +777,7 @@ describe("Pi runtime strip", () => {
     expect(pill("目标").textContent).toContain("Budget 5/20");
     await click(pill("目标"));
     emit({ goal: { objective: "迁移 API", status: "active", doneWhen: ["验证 CLI", "验证 GUI"] } });
-    for (const text of ["迁移 API", "active", "Budget 5/20", "验证 CLI", "验证 GUI"]) {
+    for (const text of ["迁移 API", "active", "Budget 5/20", "验证 CLI", "验证 GUI", "Harness", "Pi"]) {
       expect(panel().textContent).toContain(text);
     }
     show("pi/other");

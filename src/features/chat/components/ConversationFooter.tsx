@@ -17,6 +17,7 @@ import { isWeb } from "@/lib/transport";
 import { AgyUsagePanel, agyContextPercent } from "./AgyUsagePanel";
 import { parseUsage } from "../usage";
 import { usePiCompaction } from "./use-pi-compaction";
+import { PiGoalControl } from "./PiGoalControl";
 import { RunStatusStrip } from "./RunStatusStrip";
 import { QuestionDock, usePendingQuestion } from "./QuestionDock";
 import { PlanReviewDock, usePendingPlanReview } from "./PlanReviewDock";
@@ -624,6 +625,11 @@ export function ConversationFooter({
   branchRepoName: string | undefined;
   startNewChat: (workspacePath: string) => void;
 }) {
+  const piEnabled = useChatStore((s) => active?.engine === "pi" &&
+    s.engines.some((e) => e.id === "pi" && e.enabled && e.available));
+  const localPi = !isWeb && piEnabled && !piCatalog?.remote && active?.engine === "pi" &&
+    workspaces.some((w) => w.path === active.workspacePath && !(w.meta && "wsl" in w.meta)) &&
+    !/^[\\/]{2}(?:\?[\\/]unc[\\/])?wsl(?:\$|\.localhost)(?:[\\/]|$)/i.test(active.workspacePath);
   /** Composer attachment chip lightbox: preview URL + display name. */
   const [zoomImage, setZoomImage] = useState<ZoomImage>(null);
   // 宽幕布: the queue follows the same track as the composer below it.
@@ -691,7 +697,16 @@ export function ConversationFooter({
             images={images}
             composerInputRef={composerInputRef}
             addMenu={addMenu}
-            cliMenu={cliMenu}
+            cliMenu={<>
+              {cliMenu}
+              {localPi && (
+                <PiGoalControl
+                  key={JSON.stringify([active.workspacePath, active.sessionId])}
+                  tab={active}
+                  streaming={streaming}
+                />
+              )}
+            </>}
             permissionMenu={permissionMenu}
             supportsImages={supportsImages}
             onPasteImages={onPasteImages}

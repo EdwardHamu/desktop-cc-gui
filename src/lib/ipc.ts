@@ -1401,6 +1401,37 @@ export interface AgySnapshot {
   tier: string | null;
 }
 
+/** Native pi-goal checkpoint; independent of the Harness task plan. */
+export interface PiGoalState {
+  id: string;
+  text: string;
+  status: string;
+  tokenBudget: number | null;
+  tokensUsed: number;
+  iteration: number;
+  automaticModelTurns: number;
+  waiting: boolean;
+  updatedAt: number;
+  safetyPauseCause: string | null;
+}
+
+export interface PiGoalLimits {
+  automaticTurns: number | null;
+  noProgressTurns: number | null;
+  revision: string;
+}
+
+export interface PiGoalSnapshot {
+  goal: PiGoalState | null;
+  limits: PiGoalLimits;
+}
+
+export interface PiGoalAction {
+  action: "start" | "edit" | "resume" | "pause" | "terminate" | "clear";
+  objective?: string;
+  tokenBudget?: number;
+}
+
 export interface PiCompactionSnapshot {
   enabled: boolean;
   reserveTokens: number;
@@ -1617,6 +1648,13 @@ export const ipc = {
     invoke<AgyQuotaBucket[]>("agy_quota", { workspacePath }),
   agySnapshot: (workspacePath: string, sessionId: string) =>
     invoke<AgySnapshot>("agy_snapshot", { workspacePath, sessionId }),
+  // Desktop-only native pi-goal checkpoints, settings and live controls.
+  piGoalRead: (workspacePath: string, sessionId: string | null) =>
+    invoke<PiGoalSnapshot>("pi_goal_read", { workspacePath, sessionId }),
+  piGoalLimitsWrite: (workspacePath: string, limits: PiGoalLimits) =>
+    invoke<PiGoalLimits>("pi_goal_limits_write", { workspacePath, ...limits }),
+  piGoalControl: (workspacePath: string, sessionId: string, runId: string, action: "pause" | "terminate" | "resume") =>
+    invoke<void>("pi_goal_control", { workspacePath, sessionId, runId, action }),
   // Pi native compaction settings.
   piCompactionRead: (workspacePath: string, model: string | null) =>
     invoke<PiCompactionSnapshot>("pi_compaction_read", { workspacePath, model }),

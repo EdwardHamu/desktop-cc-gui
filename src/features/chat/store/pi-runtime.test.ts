@@ -78,6 +78,20 @@ describe("Pi runtime event routing", () => {
     expect(d.get().bySession[key].streaming).toBe(false);
   });
 
+  it("retires the live goal on close without erasing the Harness objective", () => {
+    const store = new PiRuntimeStore();
+    store.accept(sessionId, ev(1, "pi_runtime", { goal: { objective: "saved" }, status: "85 tok left" }));
+    store.accept(sessionId, ev(2, "pi_runtime", { closed: true }));
+    store.accept(sessionId, ev(3, "pi_runtime", { status: "active" }));
+    expect(store.get(sessionId)).toMatchObject({ status: null, goal: { objective: "saved" } });
+  });
+
+  it("localizes a refused extension preflight on the owning session", () => {
+    handleEngineEvents([ev(1, "error", "CCGUI_PI_GOAL_UNAVAILABLE")], deps());
+    expect(useChatStore.getState().bySession[key]?.error).toBe(i18n.t("chat.piRuntime.goalUnavailable"));
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+  });
+
   it("ignores client threshold requests even when called outside the footer", async () => {
     await useChatStore.getState().compactContext(key, { trigger: "threshold" });
     expect(ipc.sendMessage).not.toHaveBeenCalled();

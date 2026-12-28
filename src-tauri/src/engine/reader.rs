@@ -1674,6 +1674,7 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
         None,
         None,
         None,
+        None,
         #[cfg(windows)]
         None,
     )
@@ -1686,6 +1687,7 @@ pub(crate) async fn run_process_reader(
     signature: Option<([u8; 32], String)>,
     stderr_reset: Option<StderrReset>,
     slash_catalog: Option<Arc<crate::slash_commands::snapshot::Catalog>>,
+    launch_goal: Option<(String, Option<String>)>,
     #[cfg(windows)] new_agy_workspace: Option<String>,
 ) {
     let (signature, workspace) = signature.unzip();
@@ -1700,6 +1702,10 @@ pub(crate) async fn run_process_reader(
     let mut line_buf = Vec::new();
     let is_codex = ctx.core.engine_id == "codex";
     let pi_chat = ctx.core.engine_id == "pi" && ctx.core.followup.is_some();
+    use super::pi_goal_control::{GoalRpc, Outcome};
+    let expected_session = launch_goal.as_ref().and_then(|(_, id)| id.clone());
+    let mut goal = GoalRpc::new(launch_goal.map(|(cmd, _)| cmd));
+    let mut deferred_pi_settlement = false;
     // The provider bridge retains the original path across run-id handoffs.
     if pi_chat {
         ctx.cleanup_files
@@ -1773,6 +1779,23 @@ pub(crate) async fn run_process_reader(
     let mut declines = tokio::task::JoinSet::new();
     'read: loop {
         let handoff = !matches!(frame, Frame::Idle);
+        // Explicit pause can abort the model before the plugin returns.
+        // Do not close stdin or re-park until its correlated RPC has drained.
+        if deferred_pi_settlement && !goal.pending() && !state.saw_error && !state.saw_done {
+            deferred_pi_settlement = false;
+            ctx.core
+                .dispatch(&mut state, EngineEvent::AgentSettled, handoff);
+        }
+        let pi_live = pi_chat && !state.saw_done && !state.saw_error && !child_exited;
+        if pi_chat {
+            let session = if pi_live {
+                state.native_session_id.as_deref()
+            } else {
+                None
+            };
+            goal.bind(&ctx.core.registry, &ctx.core.run_id, session, &ctx.killed);
+        }
+        let goal_deadline = goal.deadline();
         let can_commit =
             state.saw_done || (state.awaiting_followup && state.pending_background_tasks > 0);
         frame = match std::mem::replace(&mut frame, Frame::Idle) {
@@ -1793,9 +1816,9 @@ pub(crate) async fn run_process_reader(
         };
         let queued = matches!(frame, Frame::Queued(_));
         let frame_ready = queued || matches!(frame, Frame::Staged { .. });
-        let followup_deadline = state.followup_deadline;
+        let followup_deadline = state.followup_deadline.filter(|_| !goal.pending());
         // read_line_capped 可在半行处让出执行权，此时仍不能把剩余字节归入新轮。
-        let can_switch = can_commit && line_buf.is_empty() && !child_exited;
+        let can_switch = can_commit && line_buf.is_empty() && !child_exited && !goal.pending();
         let deadline = state.next_permission_deadline();
         let read = tokio::select! {
             // 已经到达的自动续答优先于待投递消息。只在驻留时排序，不影响其他引擎和权限超时。
@@ -1858,6 +1881,21 @@ pub(crate) async fn run_process_reader(
                     continue;
                 }
             },
+            Some(control) = goal.recv(), if pi_live && !handoff => {
+                if let Some(prefs) = &ctx.core.followup {
+                    goal.control(control, state.awaiting_followup, &prefs.workspace).await;
+                }
+                continue;
+            }
+            Some(()) = async {
+                tokio::time::sleep_until(goal_deadline?).await;
+                Some(())
+            } => {
+                if let Outcome::Error(error) = goal.expired() {
+                    ctx.dispatch_event(&mut state, EngineEvent::Error(error.into()));
+                }
+                continue;
+            }
             Some(()) = async {
                 tokio::time::sleep_until(followup_deadline?).await;
                 Some(())
@@ -1962,6 +2000,37 @@ pub(crate) async fn run_process_reader(
         let mut compact_response = false;
         if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
             if pi_chat {
+                if goal.pending()
+                    && value["type"] == "response"
+                    && value["command"] == "get_state"
+                    && expected_session
+                        .as_ref()
+                        .is_some_and(|id| value["data"]["sessionId"] != *id)
+                {
+                    goal.eof();
+                    ctx.dispatch_event(
+                        &mut state,
+                        EngineEvent::Error("CCGUI_PI_GOAL_STALE".into()),
+                    );
+                    continue;
+                }
+                match goal.observe(&value).await {
+                    Outcome::Pass => {}
+                    Outcome::Consume => continue,
+                    Outcome::Settle => {
+                        deferred_pi_settlement = false;
+                        ctx.core
+                            .dispatch(&mut state, EngineEvent::AgentSettled, handoff);
+                        continue;
+                    }
+                    Outcome::Error(error) => {
+                        ctx.dispatch_event(&mut state, EngineEvent::Error(error.into()));
+                        continue;
+                    }
+                }
+                if value["type"] == "agent_start" {
+                    deferred_pi_settlement = false;
+                }
                 compact_response = value["type"] == "response" && value["command"] == "compact";
                 ctx.core.observe_pi(&mut state, &value, handoff);
             }
@@ -2025,6 +2094,10 @@ pub(crate) async fn run_process_reader(
                     || state.pi.as_ref().is_some_and(|pi| pi.manual_compaction)
                 {
                     // A duplicate settlement cannot re-park or steal a pending send.
+                    continue;
+                }
+                if goal.pending() {
+                    deferred_pi_settlement = true;
                     continue;
                 }
                 if state.pending_background_tasks == 0
@@ -2196,6 +2269,12 @@ pub(crate) async fn run_process_reader(
 
     // EOF、超时和退出均不能把未提交的帧留在 stdin 上，也不能让调用方等到 wait() 之后。
     drop(frame);
+    if let Outcome::Error(error) = goal.eof() {
+        if !ctx.killed.load(std::sync::atomic::Ordering::SeqCst) {
+            ctx.dispatch_event(&mut state, EngineEvent::Error(error.into()));
+        }
+    }
+    drop(goal);
     // Last look at the session log: the final response's record may have
     // landed after the last poll tick.
     if let Some(tail) = usage_tail.as_mut() {

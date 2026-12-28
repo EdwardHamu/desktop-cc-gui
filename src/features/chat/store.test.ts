@@ -692,6 +692,22 @@ describe("stop during an in-flight send", () => {
     expect(vi.mocked(ipc.interruptSession)).toHaveBeenCalledWith("run-9");
   });
 
+  it("sends Pi goal commands verbatim and defers restored-session notices to the next real prompt", async () => {
+    const tab = { engine: "pi", sessionId: "goal-42", workspacePath: WS };
+    useChatStore.setState({ activeEngine: "pi", openTabs: [tab], active: tab });
+    for (const [runId, prompt] of [["control", "/goal pause"], ["chat", "hello"]]) {
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: tab.sessionId });
+      await useChatStore.getState().send(prompt, []);
+      expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+        prompt,
+        promptContributions: runId === "control" ? [] : [expect.objectContaining({ placement: "system-tail" })],
+      }));
+      handleEngineEvents([
+        { runId, sessionId: tab.sessionId, engine: "pi", seq: 1, kind: "done", data: { usage: null } },
+      ], engineDeps());
+    }
+  });
+
   it("does not launch a stopped before-turn generation after a replacement starts", async () => {
     const tab = { engine: "omp", sessionId: "preparing-42", workspacePath: WS };
     useChatStore.setState({ activeEngine: "omp", openTabs: [tab], active: tab });

@@ -50,6 +50,8 @@ pub mod pi_compaction;
 pub mod pi_family;
 pub mod pi_family_auth;
 mod pi_family_env;
+pub mod pi_goal;
+pub mod pi_goal_control;
 mod pi_runtime;
 pub mod plan_review;
 pub mod qoder;
@@ -737,7 +739,24 @@ fn prepare_launch(
     };
     match purpose {
         LaunchPurpose::Send(db) => {
+            // Resolve before workspace trust may rewrite the session id.
+            // Never let Pi choose a different transcript by prefix.
+            let goal_path = if pi_goal_control::is_goal(engine, &req) {
+                if wsl || req.no_tools || req.allowed_tools.is_some() || req.prompt != prompt {
+                    return Err("CCGUI_PI_GOAL_UNAVAILABLE".into());
+                }
+                pi_goal::verified_session_path(db, workspace_path, req.session_id.as_deref())?
+            } else {
+                None
+            };
             req.workspace_extensions = workspace_extensions_for_launch(db, engine, &mut req, wsl)?;
+            if let Some(path) = goal_path {
+                req.session_id = Some(
+                    path.into_os_string()
+                        .into_string()
+                        .map_err(|_| "CCGUI_PI_GOAL_STALE")?,
+                );
+            }
         }
         LaunchPurpose::OmpPrewarm if !omp_daemon::should_use_daemon(engine, &req, wsl) => {
             return Err("ineligible OMP prewarm".into());
@@ -1397,6 +1416,9 @@ async fn send_reserved(
     let engine_for_launch = engine.clone();
     let workspace_for_launch = workspace_path.clone();
     let parked_claude = engine == "claude" && parked.is_some();
+    let expected_goal_session = (engine == "pi" && prompt.starts_with("/goal "))
+        .then(|| session_id.clone())
+        .flatten();
     let (wsl_tp, mut launch, child_search_path, slash_catalog) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let wsl_tp = wsl_transport::transport_for_workspace(&db, &workspace_for_launch);
@@ -1456,6 +1478,19 @@ async fn send_reserved(
                 provider_id: launch.req.provider_id.clone(),
             }
         });
+    // Goal commands need a checked, local Pi extension. Never hand the
+    // get_commands preflight to a parked process as a normal chat turn.
+    if pi_goal_control::is_goal(&engine, &launch.req) && (parked.is_some() || followup.is_none()) {
+        cleanup_staged_files(&launch.built.cleanup_files);
+        if let Some(restore) = &launch.built.mcp_restore {
+            restore.restore();
+        }
+        return Err(if parked.is_some() {
+            "CCGUI_PI_GOAL_PARKED".into()
+        } else {
+            "CCGUI_PI_GOAL_UNAVAILABLE".into()
+        });
+    }
     if let Some(waiting) = parked {
         let compatible = followup
             .as_ref()
@@ -1846,6 +1881,7 @@ async fn send_reserved(
         signature.map(|signature| (signature, workspace_path)),
         stderr_reset,
         slash_catalog,
+        pi_goal_control::launch_goal(&engine, &launch.req).map(|cmd| (cmd, expected_goal_session)),
         #[cfg(windows)]
         agy::creation_workspace(&engine, &launch.req, wsl_tp.is_some()),
     ));

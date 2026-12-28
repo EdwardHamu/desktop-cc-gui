@@ -63,9 +63,14 @@ function GoalPanel({ runtime }: { runtime: PiRuntime }) {
   const { goal, status } = runtime;
   return (
     <div className="space-y-1.5 p-3 text-caption-1-medium whitespace-pre-wrap text-text-secondary select-text [overflow-wrap:anywhere]">
-      {goal && <p className="text-body-medium text-text-primary">{goal.objective}</p>}
-      {goal?.status && <p>{goal.status}</p>}
-      {status && status !== goal?.status && <p>{status}</p>}
+      {status && <p><strong>{t("chat.piRuntime.nativeGoal")}</strong> · {status}</p>}
+      {goal && (
+        <>
+          <p className="text-text-tertiary">{t("chat.piRuntime.harnessGoal")}</p>
+          <p className="text-body-medium text-text-primary">{goal.objective}</p>
+          {goal.status && <p>{goal.status}</p>}
+        </>
+      )}
       {!!goal?.doneWhen?.length && (
         <div className="rounded-md bg-background-secondary-default px-2.5 py-2">
           <p className="mb-1 text-text-primary">{t("chat.piRuntime.doneWhen")}</p>
@@ -185,7 +190,7 @@ export function piRuntimeSections(runtime: PiRuntime | undefined, t: TFunction):
   if (!runtime) return [];
   const sections: PiSection[] = [];
   const { goal, status, todos } = runtime;
-  const preview = goal?.objective || status;
+  const preview = status || (goal?.objective && `${t("chat.piRuntime.harnessGoal")} · ${goal.objective}`);
   if (preview) {
     sections.push({
       id: "piGoal",

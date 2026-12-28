@@ -1567,6 +1567,11 @@ function localizedEngineError(message: string): string {
   if (message === "CCGUI_FOLLOWUP_TIMEOUT") return i18n.t("chat.followupTimeout");
   if (message === "CCGUI_FOLLOWUP_REPLY_FAILED") return i18n.t("chat.followupReplyFailed");
   if (message === "CCGUI_FOLLOWUP_CHANGED") return i18n.t("chat.followupChanged");
+  if (message === "CCGUI_PI_GOAL_UNAVAILABLE") return i18n.t("chat.piRuntime.goalUnavailable");
+  if (message === "CCGUI_PI_GOAL_STALE") return i18n.t("chat.piRuntime.goalConflict");
+  if (message === "CCGUI_PI_GOAL_TIMEOUT") return i18n.t("chat.piRuntime.goalUnconfirmed");
+  if (message === "CCGUI_PI_GOAL_FAILED") return i18n.t("chat.piRuntime.goalFailed");
+  if (message === "CCGUI_PI_GOAL_BUSY") return i18n.t("chat.piRuntime.goalSessionBusy");
   const piCompact = "pi 压缩失败:";
   if (message.startsWith(piCompact)) return i18n.t("chat.piCompactFailure", { detail: message.slice(piCompact.length) });
   if (message === "CCGUI_PI_FOLLOWUP_SETTINGS") return i18n.t("chat.piFollowupSettings");

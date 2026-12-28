@@ -679,6 +679,9 @@ fn desktop_only_refusal(cmd: &str) -> Option<String> {
             | "relay_deploy"
             | "web_device_approve"
             | "prepare_pi_workspace_trust"
+            | "pi_goal_read"
+            | "pi_goal_limits_write"
+            | "pi_goal_control"
             | "get_pi_workspace_trust"
             | "set_pi_workspace_trust"
             | "get_omp_workspace_extensions"
@@ -838,6 +841,9 @@ pub(super) async fn dispatch(
         // engine
         "send_message" => {
             let a: SendMessageArgs = parse_args(&raw)?;
+            if a.engine == "pi" && a.prompt.split_whitespace().next() == Some("/goal") {
+                return Err(format!("{DESKTOP_ONLY_PREFIX}Pi Goal"));
+            }
             ser(crate::engine::send_message(
                 app.state(),
                 a.engine,
@@ -1671,6 +1677,9 @@ mod tests {
             "relay_deploy",
             "web_device_approve",
             "prepare_pi_workspace_trust",
+            "pi_goal_read",
+            "pi_goal_limits_write",
+            "pi_goal_control",
             "get_pi_workspace_trust",
             "set_pi_workspace_trust",
             "get_omp_workspace_extensions",

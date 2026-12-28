@@ -436,7 +436,11 @@ export function createMessagingActions(
       tab.sessionId !== null,
     );
     if (prepared.next) set({ sessionContributions: prepared.next });
-    const promptContributions = prepared.promptContributions;
+    // pi-goal parses the entire argument, including newlines. Internal
+    // tails would become part of the objective or invalidate pause/resume.
+    // Do not acknowledge deferred contributions until a real prompt sends them.
+    const promptContributions = engine === "pi" && prompt.startsWith("/goal ")
+      ? [] : prepared.promptContributions;
     // Register the run lifecycle BEFORE the send: a fast engine's
     // session/delta/done events may outrun the send result, and unregistered
     // events would lose their runtime and afterTurn delivery.

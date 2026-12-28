@@ -50,7 +50,7 @@ const statusBarProps = vi.hoisted(() => ({ current: null as Record<string, unkno
 vi.mock("@/components/application/ai-chat/ai-chat-composer", () => ({
   Composer: (props: Record<string, unknown>) => {
     composerProps.current = props;
-    return null;
+    return props.cliMenu ?? null;
   },
   StatusBar: (props: Record<string, unknown>) => {
     statusBarProps.current = props;
@@ -384,6 +384,29 @@ describe("ConversationFooter 状态栏文件夹显示", () => {
     // These tests render with the armed threshold from the outer beforeEach;
     // neutralize compaction so it can't fire async noise mid-assertion.
     useChatStore.setState({ compactContext: vi.fn(async () => {}) as never });
+  });
+
+  it("仅为当前格已登记且启用的本机 Pi 显示目标模式", async () => {
+    const engines = useChatStore.getState().engines;
+    const pi = { id: "pi", available: true, enabled: true, supportsImages: true, permissions: [] };
+    async function render(workspacePath: string, remote = false, engine = "pi") {
+      const workspaces = [{ ...ws("a", WS), meta: remote ? { wsl: {} } : undefined }];
+      await act(async () => root.render(
+        <ConversationFooter {...footerProps()} active={{ ...TAB_A, engine, workspacePath }} workspaces={workspaces} />,
+      ));
+      return container.textContent?.includes(i18n.t("chat.piRuntime.goalMode"));
+    }
+    try {
+      useChatStore.setState({ engines: [pi] });
+      expect(await render(WS)).toBe(true);
+      expect(await render(WS, true)).toBe(false);
+      expect(await render(WS, false, "omp")).toBe(false);
+      expect(await render("/not-registered")).toBe(false);
+      await act(async () => useChatStore.setState({ engines: [{ ...pi, enabled: false }] }));
+      expect(await render(WS)).toBe(false);
+    } finally {
+      await act(async () => useChatStore.setState({ engines }));
+    }
   });
 
   it("只向已启用的本地 agy 会话提供快照入口，传递当前格的运行状态", async () => {

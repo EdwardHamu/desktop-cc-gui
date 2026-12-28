@@ -101,6 +101,10 @@ pub struct ProcessRegistry(
     /// CodeBuddy children between turns, excluded from active-run accounting.
     pub(crate) Mutex<HashMap<String, super::codebuddy::IdleProcess>>,
     pub(crate) Mutex<HashMap<String, tokio::sync::mpsc::Sender<ToolPermissionDecision>>>,
+    /// Only local Pi chat readers publish a (session, run) control route.
+    pub(crate)  Mutex<
+        HashMap<(String, String), tokio::sync::mpsc::Sender<super::pi_goal_control::Control>>,
+    >,
 );
 
 pub(crate) struct ToolPermissionDecision {

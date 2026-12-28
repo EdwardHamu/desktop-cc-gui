@@ -718,7 +718,18 @@ impl Engine for PiFamilyEngine {
             // 害:输入循环在 session 就绪后才启动,管道会缓冲这些行。
             // Both RPCs finish manual compaction with a command response, not
             // agent_end. Never reinterpret a user-defined /compact or drop images.
-            let request = if req.native_compact && req.images.is_empty() {
+            let request = if super::pi_goal_control::is_goal(self.id, req) {
+                // No prompt bytes in the startup payload, even if the caller
+                // uses only its last line. The same reader owns the gate.
+                if !req.images.is_empty()
+                    || req.native_compact
+                    || req.prompt.trim() == "/goal"
+                    || !req.prompt.starts_with("/goal ")
+                {
+                    return Err("CCGUI_PI_GOAL_UNAVAILABLE".into());
+                }
+                super::pi_goal_control::preflight()
+            } else if req.native_compact && req.images.is_empty() {
                 serde_json::json!({ "id": "ccgui-compact", "type": "compact" })
             } else {
                 let mut prompt = serde_json::json!({
@@ -2956,6 +2967,30 @@ export default function () {{ appendFileSync(process.env.CCGUI_MARKER, "{name}")
             .map(|a| a.to_string_lossy().to_string())
             .collect();
         assert!(args.windows(2).any(|w| w == ["--thinking", "ultra"]));
+    }
+
+    #[test]
+    fn pi_goal_never_enters_the_unchecked_stdin_payload() {
+        let mut req = plan_req(None);
+        req.prompt = "/goal private objective\nsecond line".into();
+        let built = pi().build_command(&req, "fake-bin").unwrap();
+        let payload = built.stdin_payload.unwrap();
+        assert!(!payload.contains("private objective"));
+        assert!(!payload.contains("second line"));
+        let frames: Vec<Value> = payload
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["type"], "get_state");
+        assert_eq!(frames[1], super::super::pi_goal_control::preflight());
+        assert_eq!(rpc_command_types(&omp(), &req).last().unwrap(), "prompt");
+        assert_eq!(
+            super::super::pi_goal_control::launch_goal("pi", &req).as_deref(),
+            Some(req.prompt.as_str())
+        );
+        req.images.push("invalid".into());
+        assert!(pi().build_command(&req, "fake-bin").is_err());
     }
 
     #[test]
