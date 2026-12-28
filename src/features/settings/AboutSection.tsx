@@ -80,7 +80,7 @@ function DouyinChip() {
       <div
         id="douyin-popover"
         role="tooltip"
-        className="pointer-events-none absolute bottom-full left-1/2 z-10 mb-2 hidden -translate-x-1/2 flex-col items-center gap-2 rounded-2xl border border-separator-border bg-background-primary-default p-3 shadow-xl group-hover:flex group-focus-within:flex"
+        className="pointer-events-none absolute bottom-full left-1/2 z-10 mb-2 hidden -translate-x-1/2 flex-col items-center gap-2 rounded-2xl border border-separator-border chat-glass-surface bg-transparent p-3 shadow-xl group-hover:flex group-focus-within:flex"
       >
         <img
           src={douyinImage}

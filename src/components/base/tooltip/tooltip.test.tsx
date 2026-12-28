@@ -44,6 +44,9 @@ describe("InfoTip", () => {
 
     await act(async () => button.click());
     expect(tipVisible()).toBe(true);
+    const tip = document.querySelector('[role="tooltip"]')!;
+    expect(tip.classList.contains("chat-glass-surface")).toBe(true);
+    expect(tip.classList.contains("bg-background-primary-default")).toBe(false);
 
     await act(async () => {
       document.body.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));

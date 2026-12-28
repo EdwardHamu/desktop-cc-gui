@@ -134,7 +134,7 @@ function TurnDirectory({ turns, activeTurnId, onJumpToTurn }: ConversationTocPro
         {hasOpened && (
           // The padding keeps the pointer inside the nav on the way to the card.
           <div className={cx("flex min-h-0 flex-col pt-1.5", expanded && "pointer-events-auto")}>
-            <div className="flex min-h-0 max-h-[min(60vh,360px)] flex-col overflow-hidden rounded-xl border border-separator-border bg-background-primary-default/95 shadow-dropdown backdrop-blur-sm">
+            <div className="chat-glass-surface relative flex min-h-0 max-h-[min(60vh,360px)] flex-col overflow-hidden rounded-xl border border-separator-border bg-transparent shadow-dropdown">
               <header className="flex shrink-0 items-center justify-between gap-2 border-b border-separator-border px-3 py-2 text-caption-1-medium text-text-secondary">
                 <span className="truncate">{label}</span>
                 <span className="shrink-0 tabular-nums">{progress}</span>

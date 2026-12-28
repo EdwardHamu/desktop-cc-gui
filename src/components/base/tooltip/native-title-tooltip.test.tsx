@@ -120,6 +120,9 @@ describe("NativeTitleTooltip display", () => {
 
     const tooltip = document.body.querySelector('[role="tooltip"]');
     expect(tooltip?.textContent).toContain("Hint text");
+    expect(tooltip?.classList.contains("chat-glass-surface")).toBe(true);
+    expect(tooltip?.classList.contains("fixed")).toBe(true);
+    expect(tooltip?.classList.contains("pointer-events-none")).toBe(true);
   });
 
   it("hides the tooltip when the hovered target is removed from the DOM", async () => {

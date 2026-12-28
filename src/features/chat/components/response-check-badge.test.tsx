@@ -66,7 +66,9 @@ describe("ResponseCheckBadge", () => {
         trigger()!.focus();
         vi.advanceTimersByTime(400);
       });
-      const text = document.querySelector('[role="tooltip"]')!.textContent;
+      const panel = document.querySelector('[role="tooltip"]')!;
+      expect(panel.classList.contains("chat-glass-surface")).toBe(true);
+      const text = panel.textContent;
       expect(text).toContain("请求模型");
       expect(text).toContain("claude-opus-5-5");
       expect(text).toContain("未上报");

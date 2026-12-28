@@ -171,7 +171,7 @@ export const MessageAnchorRail = memo(function MessageAnchorRail({
                 id={previewId}
                 role="tooltip"
                 className={cx(
-                  "absolute left-9 z-10 grid w-[clamp(240px,42vw,420px)] gap-1.5 rounded-[10px] border border-separator-border bg-background-primary-default px-3 py-2.5 shadow-[0_8px_22px_rgba(0,0,0,0.16)]",
+                  "absolute left-9 z-10 grid w-[clamp(240px,42vw,420px)] gap-1.5 rounded-[10px] border border-separator-border chat-glass-surface bg-transparent px-3 py-2.5 shadow-[0_8px_22px_rgba(0,0,0,0.16)]",
                   placement === "down" && "top-[-2px]",
                   placement === "up" && "bottom-[-2px]",
                   placement === "center" && "top-1/2 -translate-y-1/2",

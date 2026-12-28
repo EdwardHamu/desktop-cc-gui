@@ -50,7 +50,7 @@ export function TooltipContent({
       offset={offset}
       className={cx(
         "max-w-[min(360px,calc(100vw-32px))] rounded-lg border border-border-button-default",
-        "bg-background-primary-default px-2 py-1 shadow-dropdown",
+        "chat-glass-surface bg-transparent px-2 py-1 shadow-dropdown",
         "text-caption-1-medium text-text-secondary",
         "transition duration-150 ease-out",
         "data-[entering]:opacity-0 data-[entering]:scale-95 data-[exiting]:opacity-0",
@@ -61,7 +61,7 @@ export function TooltipContent({
       <AriaOverlayArrow>
         <svg
           viewBox="0 0 8 8"
-          className="size-2 fill-background-primary-default stroke-border-button-default data-[placement=bottom]:rotate-180"
+          className="size-2 fill-(--glass-static-base) stroke-border-button-default data-[placement=bottom]:rotate-180"
         >
           <path d="M0 0 L4 4 L8 0" />
         </svg>
@@ -97,7 +97,7 @@ export function TooltipPanel({
       offset={offset}
       className={cx(
         "min-w-[220px] max-w-[min(320px,calc(100vw-32px))] rounded-lg border border-border-button-default",
-        "bg-background-primary-default px-3 py-2 shadow-dropdown",
+        "chat-glass-surface bg-transparent px-3 py-2 shadow-dropdown",
         "text-caption-1-regular text-text-secondary",
         "transition duration-150 ease-out",
         "data-[entering]:opacity-0 data-[entering]:scale-95 data-[exiting]:opacity-0",

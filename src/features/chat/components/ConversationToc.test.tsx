@@ -113,6 +113,10 @@ describe("Conversation TOC in MessageTimeline", () => {
     expect(trigger().getAttribute("aria-expanded")).toBe("true");
     expect(panel().querySelector("header")?.firstElementChild?.textContent).toBe("Conversation TOC");
     expect(turnButton(2).textContent).toBe("#2Second prompt");
+    const card = panel().querySelector("header")!.parentElement!;
+    expect(card.classList.contains("chat-glass-surface")).toBe(true);
+    expect(card.className).not.toContain("backdrop-blur");
+    expect(panel().classList.contains("chat-glass-surface")).toBe(false);
 
     act(() => {
       pointer(trigger(), "pointerout", "mouse", turnButton(2));
