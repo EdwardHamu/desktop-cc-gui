@@ -1,9 +1,11 @@
 import { studioCardTranslations } from "@/features/chat/components/studio-card-i18n";
 import { studioTranslations } from "@/features/plugins/studio/translations";
+import { webAuthorTranslations } from "@/features/plugins/studio/web-author-i18n";
 import { webChatTranslations } from "@/features/plugins/studio/web-chat-i18n";
 import { webTranslations } from "@/features/plugins/studio/web-translations";
 
 export const zh = {
+  webAuthor: webAuthorTranslations.zh,
   webChat: webChatTranslations.zh,
   studioWeb: webTranslations.zh,
   studioCard: studioCardTranslations.zh,
@@ -292,7 +294,8 @@ export const zh = {
     saveReplyMarkdown: "保存为 Markdown 文件",
     savingReply: "正在保存回复…",
     replySaved: "已保存：{{name}}",
-    saveReplyLocalOnly: "只能保存到已登记的本地工作区",
+    saveReplyLocalOnly: "保存回复需要已登记的本地工作区会话",
+    replyDirectoryUnavailable: "Markdown 保存目录不可用，请在「设置 → 通用 → 行为」中重新选择目录或恢复默认设置。",
     saveReplyFailed: "保存回复失败：{{error}}",
     /** 会话分叉：以某条消息为分叉点派生一个继承上下文的新会话。 */
     forkConversation: "创建分支",
@@ -1162,6 +1165,12 @@ export const zh = {
     alwaysShowReplyDetails: "始终显示回复明细",
     alwaysShowReplyDetailsDesc:
       "开启后，每条已完成回复下方会常驻显示时间、耗时、用量和模型；关闭时悬停回复才显示",
+    replyMarkdownDirectory: "Markdown 保存目录",
+    replyMarkdownDirectoryDesc: "回复默认保存到当前工作区根目录。指定目录后，桌面端所有本地工作区的回复都保存到该目录。",
+    replyMarkdownDirectoryDefault: "工作区根目录（默认）",
+    replyMarkdownDirectoryChoose: "选择目录",
+    replyMarkdownDirectoryReset: "恢复默认",
+    replyMarkdownDirectoryFailed: "无法更改 Markdown 保存目录：{{error}}",
     notificationsEnabled: "发送系统通知",
     notificationsEnabledDesc: "对话完成或需要用户交互时，发送操作系统级别的消息通知",
     notificationSoundEnabled: "通知提示音",

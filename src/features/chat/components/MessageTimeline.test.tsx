@@ -638,6 +638,31 @@ describe("assistant message actions", () => {
     }
   });
 
+  it("reports unavailable export folders and refreshes the actual saved directory on retry", async () => {
+    const save = vi.spyOn(ipc, "saveReplyMarkdown")
+      .mockRejectedValueOnce("CCGUI_REPLY_DIRECTORY_UNAVAILABLE")
+      .mockResolvedValueOnce({ directory: "D:\\archive\\回复", name: "retry.md" });
+    const { children } = useFilesStore.getState();
+    useFilesStore.setState({ children: { "D:\\archive/回复": [] } });
+    const refresh = vi.spyOn(useFilesStore.getState(), "invalidateDir").mockResolvedValue();
+    const previous = useChatStore.getState().actionError;
+    try {
+      await act(async () => root.render(<MessageRow message={reply} workspacePath="/ws" turnFinal />));
+      const button = container.querySelector<HTMLButtonElement>(".message-save-md-btn")!;
+      await act(async () => button.click());
+      expect(useChatStore.getState().actionError).toBe(i18n.t("chat.replyDirectoryUnavailable"));
+      expect(refresh).not.toHaveBeenCalled();
+      await act(async () => button.click());
+      expect(refresh).toHaveBeenCalledExactlyOnceWith("D:\\archive/回复");
+      expect(button.title).toContain("retry.md");
+    } finally {
+      useFilesStore.setState({ children });
+      save.mockRestore();
+      refresh.mockRestore();
+      useChatStore.setState({ actionError: previous });
+    }
+  });
+
   it("reports write errors without claiming success and allows retry", async () => {
     const save = vi.spyOn(ipc, "saveReplyMarkdown")
       .mockRejectedValueOnce("disk full").mockResolvedValue("retry.md");

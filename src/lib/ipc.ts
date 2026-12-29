@@ -666,6 +666,7 @@ export interface AppSettings {
   /** 始终显示回复明细 (设置 → 通用 → 行为): false/absent = reveal on hover
    *  (default), true = keep per-reply metadata visible under completed replies. */
   alwaysShowReplyDetails?: boolean | null;
+  replyMarkdownDirectory?: string | null;
   /** System notifications master switch (设置 → 通用 → 行为 → 系统通知): true/absent = enabled (default). */
   notificationsEnabled?: boolean | null;
   notificationSoundEnabled?: boolean | null;
@@ -1696,6 +1697,11 @@ export const ipc = {
     settingsPromise = null;
     return fetchAppSettings();
   },
+  chooseReplyMarkdownDirectory: async (title: string, reset: boolean) => {
+    const directory = await invoke<string | null>("choose_reply_markdown_directory", { title, reset });
+    settingsPromise = null;
+    return directory;
+  },
   setWorkspaceDefaultEngine: async (workspaceId: string, engine: string) => {
     const engines = await invoke<Record<string, string>>("set_workspace_default_engine", { workspaceId, engine });
     settingsPromise = null;
@@ -2063,9 +2069,9 @@ export const ipc = {
       lineEnding: lineEnding ?? null,
     })),
   createDir: (path: string) => withGrantRetry(() => invoke<void>("create_dir", { path })),
-  /** Returns the new file's basename. Only registered local workspaces qualify. */
+  /** Web and older hosts return a basename relative to the workspace. */
   saveReplyMarkdown: (workspacePath: string, content: string, question: string) =>
-    invoke<string>("save_reply_markdown", { workspacePath, content, question }),
+    invoke<string | { directory: string; name: string }>("save_reply_markdown", { workspacePath, content, question }),
   /** Fails when the file already exists (unlike write_file, which overwrites). */
   createFile: (path: string) => withGrantRetry(() => invoke<void>("create_file", { path })),
   renameItem: (from: string, to: string) =>

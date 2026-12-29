@@ -1,12 +1,12 @@
 import {
-  Suspense, useCallback, useLayoutEffect, useRef, useState,
+  lazy, Suspense, useCallback, useLayoutEffect, useRef, useState,
   type ComponentType, type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/base/buttons/button";
 import { CenteredSpinner } from "@/components/base/empty-state";
 import { usePluginHubStore, type WebChatBinding } from "@/features/plugins/hub/store";
-import { localPi, matchesChat, matchesWorkspace, piAvailable } from "@/features/plugins/studio/web-chat";
+import { currentWebChat, matchesChat, matchesWorkspace } from "@/features/plugins/studio/web-chat";
 import type { Workspace } from "@/lib/ipc";
 import { cx } from "@/utils/cx";
 import { captureCenterSelection } from "./center-surfaces";
@@ -19,11 +19,16 @@ type PanelProps = WebChatBinding & { onStop: () => void; onDraft: (text: string)
 const DRAWER_BELOW = 720;
 const MIN_SIDE = 320;
 
-function current(binding: WebChatBinding) {
-  const chat = useChatStore.getState();
-  return matchesChat(binding, chat.active) && matchesWorkspace(binding, chat.workspaces) &&
-    piAvailable(chat.engines) && chat.sessions.some(s =>
-      s.sessionId === binding.sessionId && localPi(s, binding.workspacePath));
+const WebAuthorPanel = lazy(() => import("@/features/plugins/studio/WebAuthorPanel")
+  .then(module => ({ default: module.WebAuthorPanel })));
+
+function panelIdentity(binding: WebChatBinding | null) {
+  return binding?.author?.panelId ?? binding;
+}
+
+function panelBinding(identity: ReturnType<typeof panelIdentity>) {
+  const { webChat } = usePluginHubStore.getState();
+  return panelIdentity(webChat) === identity ? webChat : null;
 }
 
 /** Keep the original conversation tree in place. Only the explicitly bound
@@ -38,6 +43,7 @@ export function WebChatLayout({ visible, active, workspaces, panel: Panel, child
   const { t } = useTranslation(undefined, { keyPrefix: "webChat" });
   const binding = usePluginHubStore(s => s.webChat);
   const stop = usePluginHubStore(s => s.stopWebChat);
+  const identity = panelIdentity(binding);
   const live = binding && visible && matchesChat(binding, active) && matchesWorkspace(binding, workspaces);
   const row = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
@@ -47,15 +53,16 @@ export function WebChatLayout({ visible, active, workspaces, panel: Panel, child
   const focusFrame = useRef<number>();
   const centerUnchanged = useRef<() => boolean>(() => false);
   const narrow = width < DRAWER_BELOW;
-  const showChat = !live || (narrow ? mode === "chat" : mode !== "page");
+  const showChat = !live || mode === "chat" || (mode === "auto" && (!narrow || !!binding?.author));
   const split = live && !narrow && showChat;
   const drawer = live && narrow && showChat;
   const clamp = (value: number) => Math.min(1 - MIN_SIDE / width, Math.max(MIN_SIDE / width, value));
   const share = split ? clamp(ratio) : 1;
 
   useLayoutEffect(() => {
+    const binding = panelBinding(identity);
     if (!binding) return;
-    if (!live || !current(binding)) {
+    if (!live || !currentWebChat(binding, useChatStore.getState())) {
       stop(binding);
       return;
     }
@@ -63,12 +70,14 @@ export function WebChatLayout({ visible, active, workspaces, panel: Panel, child
     setOccupied(false);
     centerUnchanged.current = captureCenterSelection();
     // A switch away and back within one React batch still ends the binding.
-    const key = sessionKey("pi", binding.sessionId, binding.workspacePath);
     const unsubscribe = useChatStore.subscribe((state, previous) => {
+      const binding = panelBinding(identity);
+      if (!binding) return;
+      const key = sessionKey("pi", binding.sessionId, binding.workspacePath);
       if ((state.drafts !== previous.drafts || state.composerAttachments !== previous.composerAttachments) &&
           !state.drafts[key] && !state.composerAttachments[key]) setOccupied(false);
       if ((state.active !== previous.active || state.workspaces !== previous.workspaces ||
-          state.sessions !== previous.sessions || state.engines !== previous.engines) && !current(binding)) {
+          state.sessions !== previous.sessions || state.engines !== previous.engines) && !currentWebChat(binding, state)) {
         stop(binding);
       }
     });
@@ -81,17 +90,19 @@ export function WebChatLayout({ visible, active, workspaces, panel: Panel, child
       unsubscribe();
       if (focusFrame.current !== undefined) cancelAnimationFrame(focusFrame.current);
       observer.disconnect();
-      stop(binding);
+      const latest = panelBinding(identity);
+      if (latest) stop(latest);
     };
-  }, [binding, live, stop]);
+  }, [identity, live, stop]);
 
   const onStop = useCallback(() => {
-    if (binding) stop(binding);
-  }, [binding, stop]);
+    const latest = panelBinding(identity);
+    if (latest) stop(latest);
+  }, [identity, stop]);
 
   const onDraft = useCallback((text: string) => {
     if (!binding || binding !== usePluginHubStore.getState().webChat ||
-        !centerUnchanged.current() || !current(binding) || !text.trim()) return false;
+        !centerUnchanged.current() || !currentWebChat(binding, useChatStore.getState()) || !text.trim()) return false;
     const chat = useChatStore.getState();
     const key = sessionKey("pi", binding.sessionId, binding.workspacePath);
     const pane = paneIdForSession(chat.active);
@@ -104,7 +115,7 @@ export function WebChatLayout({ visible, active, workspaces, panel: Panel, child
     setOccupied(false);
     chat.setDraft(key, text);
     focusFrame.current = requestAnimationFrame(() => {
-      if (binding === usePluginHubStore.getState().webChat && centerUnchanged.current() && current(binding)) {
+      if (binding === usePluginHubStore.getState().webChat && centerUnchanged.current() && currentWebChat(binding, useChatStore.getState())) {
         focusedComposerHandle()?.focus();
       }
     });
@@ -166,9 +177,12 @@ export function WebChatLayout({ visible, active, workspaces, panel: Panel, child
             className="absolute inset-0 z-10 bg-black/25" />
         )}
         {live && (
-          <div {...(drawer ? { inert: "" } : {})} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          <div {...(drawer ? { inert: "" } : {})}
+            className="chat-glass-surface relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
             <Suspense fallback={<CenteredSpinner />}>
-              <Panel {...binding} onStop={onStop} onDraft={onDraft} />
+              {binding.author
+                ? <WebAuthorPanel key={binding.author.panelId} binding={binding} onStop={onStop} onDraft={onDraft} />
+                : <Panel {...binding} onStop={onStop} onDraft={onDraft} />}
             </Suspense>
           </div>
         )}

@@ -683,6 +683,7 @@ fn desktop_only_refusal(cmd: &str) -> Option<String> {
             | "pi_goal_limits_write"
             | "pi_goal_control"
             | "studio_request"
+            | "choose_reply_markdown_directory"
             | "get_pi_workspace_trust"
             | "set_pi_workspace_trust"
             | "get_omp_workspace_extensions"
@@ -820,7 +821,10 @@ pub(super) async fn dispatch(
             ser(crate::provider_models::fetch_provider_models(a.base_url, a.api_key).await)
         }
         // settings
-        "get_app_settings" => ser(crate::settings::get_app_settings()),
+        "get_app_settings" => ser(crate::settings::get_app_settings().map(|mut settings| {
+            settings.reply_markdown_directory = None;
+            settings
+        })),
         "set_workspace_default_engine" => {
             #[derive(serde::Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -1252,7 +1256,7 @@ pub(super) async fn dispatch(
         }
         "save_reply_markdown" => {
             let a: SaveReplyArgs = parse_args(&raw)?;
-            ser(crate::files::save_reply_markdown(
+            ser(crate::files::save_workspace_reply_markdown(
                 app.state(),
                 a.workspace_path,
                 a.content,
@@ -1682,6 +1686,7 @@ mod tests {
             "pi_goal_limits_write",
             "pi_goal_control",
             "studio_request",
+            "choose_reply_markdown_directory",
             "get_pi_workspace_trust",
             "set_pi_workspace_trust",
             "get_omp_workspace_extensions",

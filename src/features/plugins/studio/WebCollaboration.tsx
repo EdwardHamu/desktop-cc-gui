@@ -19,6 +19,7 @@ interface Props {
 }
 
 const initial = { read: false, write: false, source: false, suggest: false, diagnostics: false, selectedOnly: false };
+const allRights: typeof initial = { read: true, write: true, source: true, suggest: true, diagnostics: true, selectedOnly: true };
 const options = Object.keys(initial) as (keyof typeof initial)[];
 type Lease = { grantId: string; token: string; nonce: string };
 type Change = { actor: string; operationId: string; stateRev: number; keys: string[] };
@@ -40,6 +41,7 @@ function Panel({ workspaceId, workspacePath, sessionId, sessionTitle, id, name, 
   const { t } = useTranslation(undefined, { keyPrefix: "studioWeb" });
   const [page, setPage] = useState({ id, name, revision });
   const [rights, setRights] = useState(initial);
+  const allSelected = options.every(key => rights[key]);
   const [lease, setLease] = useState<Lease>();
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
@@ -99,7 +101,15 @@ function Panel({ workspaceId, workspacePath, sessionId, sessionTitle, id, name, 
       {saved && <p role="status">{t("published")}</p>}
       {!lease ? (
         <fieldset disabled={busy} className="flex flex-col gap-3 rounded-xl border border-separator-border p-3">
-          <legend className="px-1 text-body-2-medium">{t("permissions")}</legend>
+          <legend className="px-1 text-body-2-medium">
+            <span className="flex flex-wrap items-center gap-2">
+              {t("permissions")}
+              <Button size="xs" variant="secondary" disabled={busy}
+                onClick={() => setRights(allSelected ? initial : allRights)}>
+                {t(allSelected ? "deselectAll" : "selectAll")}
+              </Button>
+            </span>
+          </legend>
           <p className="text-text-secondary">{t("permissionHint")}</p>
           {options.map(key => (
             <label key={key} className="flex items-center gap-2">

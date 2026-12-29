@@ -93,6 +93,26 @@ it("does not start scripts or grant AI data access implicitly; only hands off a 
   expect(host.querySelector("iframe")).toBeNull();
 });
 
+it("selects or clears all options locally and submits only the final choices", async () => {
+  const boxes = [...host.querySelectorAll<HTMLInputElement>('fieldset input[type="checkbox"]')];
+  expect(boxes).toHaveLength(6);
+  expect(boxes.every(box => !box.checked)).toBe(true);
+  await act(async () => boxes[0].click());
+  await click("Select all");
+  expect(boxes.every(box => box.checked)).toBe(true);
+  await click("Deselect all");
+  expect(boxes.every(box => !box.checked)).toBe(true);
+  await click("Select all");
+  await act(async () => boxes[1].click());
+  expect(request).not.toHaveBeenCalled();
+  expect(host.querySelector("iframe")).toBeNull();
+  await click("Allow and run");
+  expect(request.mock.calls[0][1]).toMatchObject({
+    op: "start",
+    rights: { read: true, write: false, source: true, suggest: true, diagnostics: true, selectedOnly: true },
+  });
+});
+
 it("reviews inert source and ends the lease instead of automatically executing an approved update", async () => {
   state.proposal = { kind: "edit", name: "Updated", proposalId: "pr", operationId: "pr",
     diff: { offset: 0, before: "A", after: "B", truncated: true } };
@@ -115,6 +135,7 @@ it("revokes a start that returns after switching sessions without mounting a lat
   let resolve!: (lease: typeof grant) => void;
   request.mockImplementationOnce(() => new Promise(done => { resolve = done; }));
   await click("Allow and run");
+  expect([...host.querySelectorAll("button")].find(b => b.textContent === "Select all")?.disabled).toBe(true);
   await act(async () => root.render(<WebCollaboration {...props} sessionId="pi-2" />));
   await act(async () => resolve(grant));
   expect(connect).not.toHaveBeenCalled();

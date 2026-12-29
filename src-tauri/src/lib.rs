@@ -461,6 +461,7 @@ pub fn run() {
             settings::get_app_settings,
             settings::update_app_settings,
             settings::set_workspace_default_engine,
+            settings::choose_reply_markdown_directory,
             workspace_extensions::prepare_pi_workspace_trust,
             workspace_extensions::get_pi_workspace_trust,
             workspace_extensions::set_pi_workspace_trust,

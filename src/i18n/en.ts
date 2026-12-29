@@ -2,10 +2,12 @@ import type { Messages } from "./zh";
 
 import { studioCardTranslations } from "@/features/chat/components/studio-card-i18n";
 import { studioTranslations } from "@/features/plugins/studio/translations";
+import { webAuthorTranslations } from "@/features/plugins/studio/web-author-i18n";
 import { webChatTranslations } from "@/features/plugins/studio/web-chat-i18n";
 import { webTranslations } from "@/features/plugins/studio/web-translations";
 
 export const en: Messages = {
+  webAuthor: webAuthorTranslations.en,
   webChat: webChatTranslations.en,
   studioWeb: webTranslations.en,
   studioCard: studioCardTranslations.en,
@@ -296,7 +298,8 @@ export const en: Messages = {
     saveReplyMarkdown: "Save as Markdown",
     savingReply: "Saving reply…",
     replySaved: "Saved: {{name}}",
-    saveReplyLocalOnly: "Saving requires a registered local workspace",
+    saveReplyLocalOnly: "Saving replies requires a session in a registered local workspace",
+    replyDirectoryUnavailable: "The Markdown folder is unavailable. Choose another folder or restore the default in Settings → General → Behavior.",
     saveReplyFailed: "Failed to save reply: {{error}}",
     /** Fork conversation: derive a new session that inherits the context up to
      *  a chosen message. */
@@ -1197,6 +1200,13 @@ export const en: Messages = {
     alwaysShowReplyDetails: "Always show reply details",
     alwaysShowReplyDetailsDesc:
       "Keep time, duration, token usage and model visible under every completed reply; when off, hover a reply to reveal them",
+    replyMarkdownDirectory: "Markdown save folder",
+    replyMarkdownDirectoryDesc:
+      "Replies are saved in the current workspace root by default. If you choose a folder, all local workspaces in the desktop app save replies there.",
+    replyMarkdownDirectoryDefault: "Workspace root (default)",
+    replyMarkdownDirectoryChoose: "Choose folder",
+    replyMarkdownDirectoryReset: "Restore default",
+    replyMarkdownDirectoryFailed: "Could not change the Markdown save folder: {{error}}",
     notificationsEnabled: "Send system notifications",
     notificationsEnabledDesc: "Send OS notifications when a turn finishes or requires user interaction",
     notificationSoundEnabled: "Notification sound",

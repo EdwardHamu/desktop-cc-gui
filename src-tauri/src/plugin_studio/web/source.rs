@@ -260,31 +260,51 @@ pub(super) fn propose(
             Ok((old.name, old.html))
         }
         "edit" => {
-            let edits = req["edits"].as_array().ok_or(REQUEST)?;
-            if !(1..=100).contains(&edits.len()) {
-                return Err(REQUEST.into());
-            }
-            let mut page = load(store, id, None)?;
-            for edit in edits {
-                let old = string(edit, "oldText")?;
-                let new = string(edit, "newText")?;
-                if old.is_empty() || edit.as_object().ok_or(REQUEST)?.len() != 2 {
-                    return Err(REQUEST.into());
-                }
-                let start = page.html.find(old).ok_or(CONFLICT)?;
-                // rfind also catches overlapping matches, e.g. "aa" in "aaa".
-                if page.html.rfind(old) != Some(start) {
-                    return Err(CONFLICT.into());
-                }
-                if page.html.len() - old.len() + new.len() > MAX_STUDIO_HTML_BYTES {
-                    return Err(LIMIT.into());
-                }
-                page.html.replace_range(start..start + old.len(), new);
-            }
-            Ok((page.name, page.html))
+            let page = load(store, id, None)?;
+            Ok((page.name, edit_html(page.html, req)?))
         }
         _ => Err(REQUEST.into()),
     }
+}
+
+pub(super) fn read_html(
+    name: String,
+    revision: String,
+    html: String,
+    req: &Value,
+) -> Result<Value, String> {
+    read(
+        Source {
+            revision,
+            name,
+            html,
+        },
+        req,
+    )
+}
+
+pub(super) fn edit_html(mut html: String, req: &Value) -> Result<String, String> {
+    let edits = req["edits"].as_array().ok_or(REQUEST)?;
+    if !(1..=100).contains(&edits.len()) {
+        return Err(REQUEST.into());
+    }
+    for edit in edits {
+        let old = string(edit, "oldText")?;
+        let new = string(edit, "newText")?;
+        if old.is_empty() || edit.as_object().ok_or(REQUEST)?.len() != 2 {
+            return Err(REQUEST.into());
+        }
+        let start = html.find(old).ok_or(CONFLICT)?;
+        // rfind also catches overlapping matches, e.g. "aa" in "aaa".
+        if html.rfind(old) != Some(start) {
+            return Err(CONFLICT.into());
+        }
+        if html.len() - old.len() + new.len() > MAX_STUDIO_HTML_BYTES {
+            return Err(LIMIT.into());
+        }
+        html.replace_range(start..start + old.len(), new);
+    }
+    Ok(html)
 }
 
 #[cfg(test)]

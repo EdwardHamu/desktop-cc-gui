@@ -13,6 +13,9 @@ import { Input } from "@/components/base/input/input";
 import { TextArea } from "@/components/base/input/textarea";
 import { ConfirmDialog } from "@/components/dialogs";
 import { studioWebUrl } from "@/lib/preview-url";
+import { useChatStore } from "@/features/chat/store";
+import { hasWebAuthorEngine, startWebAuthor } from "../hub/creator-chat";
+import { isMainDesktop } from "./web-chat";
 import { studioRequest } from "./api";
 import { WebSessionPicker } from "./WebSessionPicker";
 import { MAX_WEB_BYTES, MAX_WEB_MIB } from "./delivery";
@@ -59,6 +62,8 @@ function WorkspaceWebStudio({ workspacePath, workspaceId, active, incoming, onCr
   const { t } = useTranslation(undefined, { keyPrefix: "studioWeb" });
   const { t: chat } = useTranslation(undefined, { keyPrefix: "webChat" });
   const warning = useId();
+  const authorHint = useId();
+  const direct = useChatStore(hasWebAuthorEngine) && isMainDesktop();
   const [draft, setDraft] = useState(() => restore(draftKey));
   const { saved, name, html } = draft;
   const dirty = html !== (saved?.html ?? "") || name !== (saved?.name ?? "");
@@ -251,6 +256,23 @@ function WorkspaceWebStudio({ workspacePath, workspaceId, active, incoming, onCr
     if (prompt?.kind === "replace") setDraft({ ...draft, html: prompt.html });
   }
 
+  function askAI(mode: "create" | "edit") {
+    if (blocked || (mode === "edit" && invalidSource)) return;
+    if (!direct) {
+      stop();
+      if (mode === "create") onCreate();
+      else onCreate(html);
+      return;
+    }
+    // A dirty buffer is a separate source, never an overwrite target.
+    const base = mode === "edit" && !dirty ? saved : null;
+    const page = {
+      workspaceId, workspacePath, id: base?.id ?? "", revision: base?.revision ?? "",
+      name: mode === "edit" ? name.trim() : "",
+    };
+    if (startWebAuthor(page, mode, mode === "edit" && !base ? html : undefined)) stop();
+  }
+
   const running = active && preview !== null;
   const outdated = saved && !dirty && !listing && !listFailed &&
     !pages.some(item => item.id === saved.id && item.revision === saved.revision);
@@ -315,18 +337,24 @@ function WorkspaceWebStudio({ workspacePath, workspaceId, active, incoming, onCr
           <span role="status" className="mr-auto text-caption-1-regular text-text-secondary">
             {listing || reading ? t("loading") : dirty ? t("unsaved") : saved ? t("saved") : ""}
           </span>
-          <Button size="xs" variant="ghost" leadingIcon={Sparkles} disabled={blocked} onClick={() => { stop(); onCreate(); }}>
+          <Button size="xs" variant="ghost" leadingIcon={Sparkles} disabled={blocked} onClick={() => askAI("create")}>
             {t("create")}
           </Button>
           <Button
-            size="xs" variant="secondary" leadingIcon={Sparkles} disabled={blocked}
+            size="xs" variant="secondary" leadingIcon={Sparkles} disabled={blocked || (direct && !!outdated)}
             aria-disabled={!!invalidSource} title={invalidSource ? t(invalidSource) : undefined}
-            onClick={() => { if (!invalidSource) { stop(); onCreate(html); } }}
+            aria-describedby={direct ? authorHint : undefined}
+            onClick={() => askAI("edit")}
           >
             {t("modify")}
           </Button>
         </div>
 
+        {direct && (
+          <p id={authorHint} className="text-caption-1-regular text-text-secondary">
+            {t("authorHint")}{dirty && !invalidSource && <> {t("authorCopy")}</>}
+          </p>
+        )}
         <div className="flex flex-wrap items-center gap-2">
           {outdated ? (
             <span role="status" className="text-caption-1-regular text-text-secondary">{chat("outdated")}</span>

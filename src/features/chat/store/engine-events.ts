@@ -91,6 +91,7 @@ import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { sessionSelection } from "./selection";
 import type { AfterTurnEvent, InternalMessageCapture, WorkspaceMetadata } from "@ccgui/plugin-sdk";
 import { migrateSelectedBot } from "@/features/bots/selected-bot";
+import { adoptWebAuthor } from "@/features/plugins/studio/web-chat";
 interface RunLifecycle {
   turnId: string;
   engine: string;
@@ -1130,6 +1131,12 @@ function onSession(
     );
     return next ? { sessionContributions: next } : {};
   });
+  // A native session can re-announce its own ID while another tab in the
+  // same workspace is waiting for its first send. It owns no pending tab.
+  const adoptsPending = fromKey === pendingKey;
+  if (adoptsPending && activeAdoptsPending && event.engine === "pi" && deps.get().bySession[fromKey]) {
+    adoptWebAuthor(deps.get(), event.runId, nativeId);
+  }
   // Migrate pending key -> native key.
   deps.set((s) => {
     const prev = s.bySession[fromKey];
@@ -1179,7 +1186,7 @@ function onSession(
     const streamingByKey = moveSessionFlag(s.streamingByKey, fromKey, newKey);
     const retryingByKey = moveSessionFlag(s.retryingByKey, fromKey, newKey);
     const activeNext =
-      s.active &&
+      adoptsPending && s.active &&
       s.active.engine === event.engine &&
       s.active.sessionId === null &&
       s.active.workspacePath === workspacePath
@@ -1205,7 +1212,7 @@ function onSession(
     const openTabs = dedupeTabs(
       s.openTabs.map((t) => {
         if (
-          stamped ||
+          !adoptsPending || stamped ||
           t.engine !== event.engine ||
           t.sessionId !== null ||
           t.workspacePath !== workspacePath

@@ -3,7 +3,14 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import { studioWebUrl } from "@/lib/preview-url";
+import { useChatStore } from "@/features/chat/store";
+import { usePluginHubStore } from "../hub/store";
 import { WebStudio } from "./WebStudio";
+
+const mainDesktop = vi.hoisted(() => vi.fn(() => true));
+vi.mock("./web-chat", async importOriginal => ({
+  ...await importOriginal<typeof import("./web-chat")>(), isMainDesktop: mainDesktop,
+}));
 
 const request = vi.hoisted(() => vi.fn());
 vi.mock("./api", () => ({ studioRequest: request }));
@@ -36,6 +43,7 @@ beforeEach(async () => {
   onCreate.mockReset();
   request.mockReset().mockImplementation(async (_, { action, id }) => {
     if (action === "webList") return [a, b];
+    if (action === "webCollab") return null;
     if (action === "webRead") return id === a.id ? a : b;
     if (action === "webRun") return { token };
     throw new Error("Unexpected action");
@@ -111,6 +119,77 @@ describe("WebStudio", () => {
     await render();
     expect(source()).toBe("updated");
     expect(frame()).toBeNull();
+  });
+
+  describe("Pi authoring", () => {
+    const pi = { id: "pi", enabled: true, available: true, supportsImages: false, permissions: [] };
+    const workspace = { id: "w", path: "/project", name: "w", lastOpenedAt: null, sortOrder: null, groupId: null };
+    const initial = useChatStore.getState();
+    beforeEach(() => {
+      mainDesktop.mockReturnValue(true);
+      useChatStore.setState({ activeEngine: "pi", engines: [pi], workspaces: [workspace] });
+    });
+    afterEach(async () => {
+      await act(async () => {
+        useChatStore.setState(initial);
+        usePluginHubStore.setState({ webChat: null });
+      });
+    });
+
+    it("creates from scratch even with the editor populated", async () => {
+      await render({ incoming: code });
+      await click("Create with AI");
+      expect(onCreate).not.toHaveBeenCalled();
+      const binding = usePluginHubStore.getState().webChat;
+      expect(binding).toMatchObject({ id: "", revision: "", name: "", author: { mode: "create" } });
+      expect(binding?.author).not.toHaveProperty("html");
+      expect(source()).toBe(code);
+      expect(request).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(["saved", "dirty", "unsaved"])("authorizes only the %s edit target, without running it", async kind => {
+      await render();
+      if (kind !== "unsaved") await change("a", "select");
+      if (kind !== "saved") await change(code);
+      expect(host.textContent).toContain("read the current source");
+      if (kind !== "saved") expect(host.textContent).toContain("new page");
+      await click("Edit with AI");
+      expect(onCreate).not.toHaveBeenCalled();
+      const binding = usePluginHubStore.getState().webChat;
+      expect(binding?.author?.mode).toBe("edit");
+      if (kind === "saved") {
+        expect(binding).toMatchObject({ id: "a", revision: "one", name: "First" });
+        expect(binding?.author).not.toHaveProperty("html");
+      } else {
+        expect(binding).toMatchObject({ id: "", revision: "" });
+        expect(binding?.author?.html).toBe(code);
+        expect(source()).toBe(code);
+      }
+      expect(request.mock.calls.map(([, r]) => r.action)).toEqual(
+        kind === "unsaved" ? ["webList"] : ["webList", "webRead"],
+      );
+      expect(frame()).toBeNull();
+    });
+
+    it("does not bind source outside the main desktop window", async () => {
+      mainDesktop.mockReturnValue(false);
+      await render({ incoming: code });
+      await click("Edit with AI");
+      expect(onCreate).toHaveBeenCalledWith(code);
+      expect(usePluginHubStore.getState().webChat).toBeNull();
+    });
+
+    it("keeps the manual path for another selected engine or an unavailable Pi", async () => {
+      useChatStore.setState({ activeEngine: "claude" });
+      await render({ incoming: code });
+      await click("Edit with AI");
+      await act(async () => { useChatStore.setState({ activeEngine: "pi", engines: [{ ...pi, available: false }] }); });
+      await click("Create with AI");
+      await act(async () => { useChatStore.setState({ engines: [{ ...pi, enabled: false }] }); });
+      await click("Edit with AI");
+      expect(onCreate.mock.calls).toEqual([[code], [], [code]]);
+      expect(usePluginHubStore.getState().webChat).toBeNull();
+    });
   });
 
   it.each(["stop", "edit", "hide", "switch", "unmount"])("ignores a late run after %s", async reason => {

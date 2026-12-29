@@ -454,15 +454,26 @@ function SaveReplyButton({ text, question, workspacePath, live }: {
     setSaving(true);
     try {
       const prompt = stripAgentBlock(question).text;
-      const name = await ipc.saveReplyMarkdown(workspacePath, text, prompt);
+      const result = await ipc.saveReplyMarkdown(workspacePath, text, prompt);
+      const { name, directory } = typeof result === "string" ? { name: result, directory: workspacePath } : result;
       setSaved(name);
-      void useFilesStore.getState().invalidateDir(workspacePath);
+      const files = useFilesStore.getState();
+      // The native picker returns Windows separators; tree children use "/"
+      // below the root. Refresh the existing key, never grant new tree access.
+      let treeDir = directory;
+      if (!files.children[directory] && /^(?:[a-z]:[\\/]|\\\\)/i.test(directory)) {
+        const key = directory.replaceAll("\\", "/").toLowerCase();
+        treeDir = Object.keys(files.children).find(path => path.replaceAll("\\", "/").toLowerCase() === key) ?? directory;
+      }
+      void files.invalidateDir(treeDir);
     } catch (error) {
       const reason = errorText(error);
       useChatStore.setState({
         actionError: reason === "CCGUI_REPLY_LOCAL_WORKSPACE_REQUIRED"
           ? t("chat.saveReplyLocalOnly")
-          : t("chat.saveReplyFailed", { error: reason }),
+          : reason === "CCGUI_REPLY_DIRECTORY_UNAVAILABLE"
+            ? t("chat.replyDirectoryUnavailable")
+            : t("chat.saveReplyFailed", { error: reason }),
       });
     } finally {
       inFlight.current = false;

@@ -42,7 +42,7 @@ impl Room {
     }
     fn pi(&self, g: &Value, mut req: Value) -> Result<Value, String> {
         req["grantId"] = g.clone();
-        web_agent_request(&self.db, &self.path, "w", "local", req)
+        web_agent_request(&self.db, &self.path, "w", "local", "run", req)
     }
 }
 
@@ -83,6 +83,7 @@ fn web_collab_scope_is_fixed_and_leases_never_follow_a_session_or_page_change() 
         &room.path,
         "w",
         "other",
+        "run",
         json!({"action":"context"})
     )
     .is_err());
@@ -91,6 +92,7 @@ fn web_collab_scope_is_fixed_and_leases_never_follow_a_session_or_page_change() 
         &room.path,
         "other",
         "local",
+        "run",
         json!({"action":"context"})
     )
     .is_err());

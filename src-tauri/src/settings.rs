@@ -188,6 +188,9 @@ pub struct AppSettings {
     /// None/Some(false) = hover to reveal (default), Some(true) = always visible.
     #[serde(default)]
     pub always_show_reply_details: Option<bool>,
+    /// Only the desktop folder picker can change this Markdown export target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_markdown_directory: Option<String>,
     /// Notifications master switch (设置 → 通用 → 行为 → 系统通知): None/Some(true) = enabled (default).
     #[serde(default)]
     pub notifications_enabled: Option<bool>,
@@ -464,6 +467,7 @@ impl Default for AppSettings {
             thinking_auto_collapse: None,
             thinking_default_collapsed: None,
             always_show_reply_details: None,
+            reply_markdown_directory: None,
             notifications_enabled: None,
             notification_sound_enabled: None,
             notify_on_completion: None,
@@ -611,7 +615,10 @@ pub(crate) fn discard_legacy_extension_settings(settings: &mut AppSettings) {
 }
 
 pub fn read_settings() -> Result<AppSettings, String> {
-    let path = crate::paths::settings_path();
+    read_settings_from(&crate::paths::settings_path())
+}
+
+fn read_settings_from(path: &std::path::Path) -> Result<AppSettings, String> {
     if !path.exists() {
         return Ok(AppSettings::default());
     }
@@ -924,6 +931,46 @@ pub fn update_app_settings<R: tauri::Runtime>(
     update_app_settings_merged(app, settings, None)
 }
 
+fn store_reply_directory(
+    path: &std::path::Path,
+    directory: Option<String>,
+) -> Result<Option<String>, String> {
+    let _guard = settings_write_lock();
+    let mut settings = read_settings_from(path)?;
+    settings.reply_markdown_directory = directory;
+    let content = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    atomic_write(path, &content)?;
+    Ok(settings.reply_markdown_directory)
+}
+
+/// Accept no destination from IPC. Picking a folder authorizes only reply
+/// exports, not general file-tree access. Never hold the lock over a dialog.
+#[tauri::command]
+pub async fn choose_reply_markdown_directory(
+    app: tauri::AppHandle,
+    title: String,
+    reset: bool,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let directory = if reset {
+            None
+        } else {
+            let Some(folder) = app.dialog().file().set_title(title).blocking_pick_folder() else {
+                return Ok(read_settings()?.reply_markdown_directory);
+            };
+            let path = folder.into_path().map_err(|e| e.to_string())?;
+            Some(crate::files::reply_directory(&path)?)
+        };
+        let saved = store_reply_directory(&crate::paths::settings_path(), directory)?;
+        let _ = app.emit("settings://changed", ());
+        Ok(saved)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub fn set_workspace_default_engine<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -965,6 +1012,10 @@ pub(crate) fn update_app_settings_merged<R: tauri::Runtime>(
             settings = merge(settings, current);
         }
         let current = current.ok();
+        // Discard stale snapshots and arbitrary paths from both IPC transports.
+        settings.reply_markdown_directory = current
+            .as_ref()
+            .and_then(|stored| stored.reply_markdown_directory.clone());
         crate::wallpaper::guard_update(
             &app,
             &mut settings,
@@ -1338,6 +1389,27 @@ mod tests {
         names.sort();
         assert_eq!(names, vec!["auth.json".to_string(), "auth.tmp".to_string()]);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reply_markdown_directory_round_trips_and_resets_without_losing_other_preferences() {
+        let scratch = Scratch::new();
+        let path = scratch.path("settings.json");
+        atomic_write(&path, r#"{"language":"ko"}"#).unwrap();
+        let before = read_settings_from(&path).unwrap();
+        assert!(before.reply_markdown_directory.is_none());
+        let choice = Some("D:/回复 目录".to_owned());
+        let saved = store_reply_directory(&path, choice.clone()).unwrap();
+        assert_eq!(saved, choice);
+        let reopened = read_settings_from(&path).unwrap();
+        assert_eq!(reopened.reply_markdown_directory, choice);
+        store_reply_directory(&path, None).unwrap();
+        let reset = read_settings_from(&path).unwrap();
+        assert!(reset.reply_markdown_directory.is_none());
+        assert_eq!(reset.language, "ko");
+        atomic_write(&path, "{").unwrap();
+        assert!(store_reply_directory(&path, choice).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{");
     }
 
     #[test]

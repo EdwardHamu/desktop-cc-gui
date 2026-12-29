@@ -1,7 +1,8 @@
 import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { usePluginHubStore } from "@/features/plugins/hub/store";
+import { usePluginHubStore, type WebChatBinding } from "@/features/plugins/hub/store";
+import { adoptWebAuthor } from "@/features/plugins/studio/web-chat";
 import { WebStudio } from "@/features/plugins/studio/WebStudio";
 import i18n from "@/lib/i18n";
 import type { SessionMeta } from "@/lib/ipc";
@@ -9,9 +10,15 @@ import { WebChatLayout } from "./WebChatLayout";
 import { useChatStore } from "./store";
 import { EMPTY_SESSION } from "./store/stream";
 
+vi.mock("@/features/plugins/studio/WebAuthorPanel", () => ({
+  WebAuthorPanel: ({ binding, onStop }: { binding: WebChatBinding; onStop: () => void }) =>
+    <button data-testid="author" data-session={binding.sessionId} onClick={onStop}>Close author</button>,
+}));
+
 const page = { id: "page", revision: "r1", name: "Notes", html: "<p>hello</p>" };
 vi.mock("@/features/plugins/studio/api", () => ({
-  studioRequest: async (_: string, { action }: { action: string }) => {
+  studioRequest: async (_: string, { action, op }: { action: string; op?: string }) => {
+    if (op === "authorStop") return null;
     if (action === "webList") return [page];
     if (action === "webRead") return page;
     throw new Error("Unexpected action");
@@ -138,6 +145,8 @@ it("keeps both views mounted through resize, page-only mode and the narrow drawe
   await start();
   const frame = web();
   expect(frame).not.toBeNull();
+  expect(frame?.parentElement?.matches(".relative.chat-glass-surface")).toBe(true);
+  expect(conversation.closest(".chat-glass-surface")).toBeNull();
   const divider = host.querySelector('[role="separator"]')!;
   expect(divider.getAttribute("aria-valuenow")).toBe("45");
   act(() => { divider.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })); });
@@ -171,6 +180,45 @@ it("keeps both views mounted through resize, page-only mode and the narrow drawe
   expect(chat()).toBe(conversation);
   expect(disconnect).toHaveBeenCalled();
   expect(useChatStore.getState().active).toEqual(pi);
+});
+
+it("keeps an unindexed author panel mounted and the chosen narrow view through exact run adoption", async () => {
+  width = 600;
+  const pending = { ...pi, sessionId: null };
+  const binding: WebChatBinding = {
+    workspacePath: workspace.path, workspaceId: workspace.id, id: "", revision: "", name: "",
+    sessionId: "", sessionTitle: "", author: { mode: "create", panelId: "author" },
+  };
+  await act(async () => {
+    useChatStore.setState({ active: pending, openTabs: [pending], sessions: [] });
+    usePluginHubStore.setState({ active: false, webChat: binding });
+  });
+  const author = () => host.querySelector('[data-testid="author"]');
+  const frame = author();
+  expect(frame).not.toBeNull();
+  expect(frame?.parentElement?.matches(".relative.chat-glass-surface")).toBe(true);
+  expect(chat().closest(".invisible")).toBeNull();
+  expect(send).not.toHaveBeenCalled();
+  click("Hide chat");
+  act(() => usePluginHubStore.setState({ webChat: {
+    ...binding, author: { ...binding.author!, runId: "exact" },
+  } }));
+  expect(author()).toBe(frame);
+  act(() => adoptWebAuthor(useChatStore.getState(), "foreign", "other"));
+  expect(usePluginHubStore.getState().webChat?.sessionId).toBe("");
+  act(() => {
+    adoptWebAuthor(useChatStore.getState(), "exact", pi.sessionId);
+    useChatStore.setState({ active: pi, openTabs: [pi] });
+  });
+  expect(author()).toBe(frame);
+  expect(frame?.getAttribute("data-session")).toBe(pi.sessionId);
+  expect(chat().closest(".invisible")).not.toBeNull();
+  act(() => {
+    useChatStore.setState({ active: { ...pi, sessionId: "other" } });
+    useChatStore.setState({ active: pi });
+  });
+  expect(author()).toBeNull();
+  expect(usePluginHubStore.getState().webChat).toBeNull();
 });
 
 it("prefills only the native key and never replaces existing text or attachments", async () => {

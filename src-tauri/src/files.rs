@@ -781,10 +781,60 @@ pub async fn create_dir(
     .await
     .map_err(|e| e.to_string())?
 }
-/// Export one reply as UTF-8. The caller chooses a workspace, never a filename:
-/// even a question that looks like a path cannot redirect the write.
+const REPLY_DIRECTORY_UNAVAILABLE: &str = "CCGUI_REPLY_DIRECTORY_UNAVAILABLE";
+
+pub(crate) fn reply_directory(path: &Path) -> Result<String, String> {
+    use crate::workspace_extensions::wsl_share;
+
+    if !path.is_absolute() || path.to_str().is_none_or(wsl_share) {
+        return Err(REPLY_DIRECTORY_UNAVAILABLE.into());
+    }
+    let resolved = std::fs::canonicalize(path).map_err(|_| REPLY_DIRECTORY_UNAVAILABLE)?;
+    if !resolved.is_dir() || resolved.to_str().is_none_or(wsl_share) {
+        return Err(REPLY_DIRECTORY_UNAVAILABLE.into());
+    }
+    strip_verbatim_prefix(resolved)
+        .into_os_string()
+        .into_string()
+        .map_err(|_| REPLY_DIRECTORY_UNAVAILABLE.into())
+}
+
+#[derive(Serialize)]
+pub struct SavedReply {
+    directory: String,
+    name: String,
+}
+
+/// Only desktop clicks can use the folder chosen on this machine.
+/// The transcript and IPC payload never supply a custom destination.
 #[tauri::command]
 pub async fn save_reply_markdown(
+    db: tauri::State<'_, Arc<crate::db::Db>>,
+    workspace_path: String,
+    content: String,
+    question: Option<String>,
+) -> Result<SavedReply, String> {
+    let db = Arc::clone(db.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = crate::settings::read_settings()?.reply_markdown_directory;
+        let name = save_reply_in(
+            &db,
+            &workspace_path,
+            &content,
+            question.as_deref().unwrap_or_default(),
+            target.as_deref(),
+        )?;
+        Ok(SavedReply {
+            directory: target.unwrap_or(workspace_path),
+            name,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The web bridge remains confined to registered workspace roots.
+pub(crate) async fn save_workspace_reply_markdown(
     db: tauri::State<'_, Arc<crate::db::Db>>,
     workspace_path: String,
     content: String,
@@ -797,6 +847,7 @@ pub async fn save_reply_markdown(
             &workspace_path,
             &content,
             question.as_deref().unwrap_or_default(),
+            None,
         )
     })
     .await
@@ -862,6 +913,7 @@ fn save_reply_in(
     workspace: &str,
     content: &str,
     question: &str,
+    target: Option<&str>,
 ) -> Result<String, String> {
     use crate::workspace_extensions::wsl_share;
     use std::io::Write;
@@ -879,6 +931,18 @@ fn save_reply_in(
     if content.trim().is_empty() {
         return Err("empty reply".into());
     }
+
+    let dir = match target {
+        Some(path) => {
+            // A removed directory or a replacement symlink must not silently
+            // redirect an export to another location, including the workspace.
+            if reply_directory(Path::new(path))? != path {
+                return Err(REPLY_DIRECTORY_UNAVAILABLE.into());
+            }
+            PathBuf::from(path)
+        }
+        None => dir,
+    };
 
     // Two panes can save the same question concurrently.
     let stem = reply_stem(question);
@@ -1878,15 +1942,58 @@ mod tests {
             )
             .unwrap();
         let source = "# ../标题 🙂  \r\n\r\n```ts\nconst x = 1;\n```\n";
-        let save = |text: &str| save_reply_in(&db, root, text, "../如何解决闪烁？").unwrap();
+        let save = |text: &str| save_reply_in(&db, root, text, "../如何解决闪烁？", None).unwrap();
         let first = save(source);
         let second = save("second");
         assert_eq!(first, "如何解决闪烁？.md");
         assert_eq!(second, "如何解决闪烁？-2.md");
         assert_eq!(std::fs::read(dir.join(first)).unwrap(), source.as_bytes());
         assert_eq!(std::fs::read_to_string(dir.join(second)).unwrap(), "second");
-        assert!(save_reply_in(&db, root, "  ", "empty").is_err());
+        assert!(save_reply_in(&db, root, "  ", "empty", None).is_err());
         assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn reply_markdown_fixed_directory_is_shared_and_never_falls_back_on_failure() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("test.db")).unwrap();
+        let target = scratch.0.join("回复 目录");
+        std::fs::create_dir(&target).unwrap();
+        let selected = reply_directory(&target).unwrap();
+        let save =
+            |root: &str, text: &str| save_reply_in(&db, root, text, "../same", Some(&selected));
+        for id in ["a", "b"] {
+            let workspace = scratch.0.join(id);
+            std::fs::create_dir(&workspace).unwrap();
+            let root = workspace.to_str().unwrap();
+            assert!(save(root, id).is_err());
+            db.0.lock()
+                .execute(
+                    "INSERT INTO workspaces(id, path, name) VALUES(?1, ?2, 'ws')",
+                    [id, root],
+                )
+                .unwrap();
+            save(root, id).unwrap();
+            assert_eq!(std::fs::read_dir(workspace).unwrap().count(), 0);
+        }
+        assert_eq!(
+            std::fs::read_to_string(target.join("same.md")).unwrap(),
+            "a"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join("same-2.md")).unwrap(),
+            "b"
+        );
+        std::fs::remove_dir_all(&target).unwrap();
+        let a = scratch.0.join("a");
+        let root = a.to_str().unwrap();
+        assert_eq!(save(root, "lost").unwrap_err(), REPLY_DIRECTORY_UNAVAILABLE);
+        std::fs::write(&target, "not a directory").unwrap();
+        assert!(save(root, "lost").is_err());
+        assert!(save_reply_in(&db, root, "lost", "same", Some(".")).is_err());
+        assert_eq!(std::fs::read_dir(&a).unwrap().count(), 0);
+        save_reply_in(&db, root, "reset", "same", None).unwrap();
+        assert_eq!(std::fs::read_to_string(a.join("same.md")).unwrap(), "reset");
     }
 
     #[test]
@@ -1896,7 +2003,7 @@ mod tests {
         let db = crate::db::Db::open_at(&scratch.0.join("test.db")).unwrap();
         let root = outside.0.to_str().unwrap();
         for path in ["", ".", root] {
-            assert!(save_reply_in(&db, path, "text", "test").is_err());
+            assert!(save_reply_in(&db, path, "text", "test", None).is_err());
         }
         db.0.lock()
             .execute(
@@ -1904,7 +2011,7 @@ mod tests {
                 [root, r#"{"wsl":{"distro":"Ubuntu"}}"#],
             )
             .unwrap();
-        assert!(save_reply_in(&db, root, "text", "test").is_err());
+        assert!(save_reply_in(&db, root, "text", "test", None).is_err());
         assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 0);
     }
 

@@ -94,6 +94,8 @@ import {
   runBeforeSwitch,
 } from "@/features/plugins/runtime/hooks";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
+import { adoptWebAuthor, bindWebAuthor, pendingWebAuthor } from "@/features/plugins/studio/web-chat";
+import type { WebChatBinding } from "@/features/plugins/hub/store";
 import { sessionSelection } from "./selection";
 import type { RuntimeSwitchEvent } from "@ccgui/plugin-sdk";
 import type { ChatStore } from "./types";
@@ -188,6 +190,7 @@ export function createMessagingActions(
     prompt: string,
     images: string[],
     options?: SendOptions,
+    author?: WebChatBinding | null,
   ): Promise<boolean> {
     if (!prompt.trim() && images.length === 0) return false;
     const composerText = prompt;
@@ -369,8 +372,8 @@ export function createMessagingActions(
     if (optimisticRow && options?.computerUse) computerUseRows.add(optimisticRow);
     // Only the original row belongs to this request. An automatic reply or a
     // newly drained queue item may already follow it when the rejection lands.
-    function withdrawUnsent(target: string) {
-      if (pendingSend.cancelled || !optimisticRow) return;
+    function withdrawUnsent(target: string, beforeLaunch = false) {
+      if ((pendingSend.cancelled && !beforeLaunch) || !optimisticRow) return;
       const state = get();
       const session = state.bySession[target];
       if (!session?.messages.includes(optimisticRow)) return;
@@ -392,7 +395,7 @@ export function createMessagingActions(
     function abandonedDuringPreparation() {
       if (!pendingSend.cancelled && pendingSends.get(key) === pendingSend) return false;
       releaseUnacked();
-      withdrawUnsent(key);
+      withdrawUnsent(key, !!author);
       if (options?.onStarted) throw new Error("CCGUI_FOLLOWUP_CHANGED");
       return true;
     }
@@ -428,6 +431,25 @@ export function createMessagingActions(
       occurredAt: new Date().toISOString(),
     });
     if (abandonedDuringPreparation()) return false;
+    // Only a manual first turn may hand this panel to Pi. Do not register
+    // or announce a launch until the desktop has accepted the exact run.
+    const requestedRunId = hookRunId;
+    if (author) {
+      const ownsSend = () => !pendingSend.cancelled && pendingSends.get(key) === pendingSend;
+      const bound = await bindWebAuthor(author, requestedRunId, get, ownsSend).catch(() => false);
+      if (!bound || !ownsSend() || pendingWebAuthor(tab)?.author?.runId !== requestedRunId) {
+        releaseUnacked();
+        withdrawUnsent(key, true);
+        if (ownsSend()) {
+          pendingSends.delete(key);
+          set(s => ({ streamingByKey: setSessionFlag(s.streamingByKey, key, false) }));
+          patchSession(set, key, {
+            error: i18n.t("webChat.bindFailed"), streaming: false, turnStartedAt: null,
+          });
+        }
+        return false;
+      }
+    }
     // Retire old owners and withdraw their native-history instructions once.
     const prepared = prepareSessionContributions(
       get().sessionContributions,
@@ -456,7 +478,6 @@ export function createMessagingActions(
     // Refresh independently: a slow history read must not delay sending or Stop.
     void get().refreshSessionUsage(key);
     // Stop and early events must address the same lifecycle registered above.
-    const requestedRunId = hookRunId;
     void reapOrphanedRuns(set, routeRun(requestedRunId, key));
     if (agentResolveError) {
       patchSession(set, key, { error: agentResolveError });
@@ -588,6 +609,7 @@ export function createMessagingActions(
           before?.engine === engine &&
           before.sessionId === null &&
           before.workspacePath === tab.workspacePath;
+        if (activeWasPending && author) adoptWebAuthor(get(), result.runId, result.sessionId);
         set((s) => {
           const bySession = { ...s.bySession };
           if (bySession[key]) {
@@ -736,7 +758,8 @@ export function createMessagingActions(
         : conflict ? i18n.t("chat.followupChanged") : recoveryFailed ? errorText(error) : String(error);
       const resumed = routedRunsFor(failedKey).some(id => !priorRoutes.has(id));
       const ownsSend = !pendingSend.cancelled && pendingSends.get(key) === pendingSend;
-      if (!uncertain && (!ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
+      const unsentAuthor = author && failedKey === key && !pendingSend.cancelled;
+      if (!uncertain && (unsentAuthor || !ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
         withdrawUnsent(failedKey);
       }
       untrackRun(requestedRunId);
@@ -750,7 +773,7 @@ export function createMessagingActions(
           });
           // A failed launch has no terminal event to drain its queue.
           void get().refreshSessionUsage(failedKey);
-          if (!uncertain && !recoveryFailed && (!conflict || lifecycle.priorTurnSettled) && !get().bySession[failedKey]?.interrupted) {
+          if (!uncertain && !unsentAuthor && !recoveryFailed && (!conflict || lifecycle.priorTurnSettled) && !get().bySession[failedKey]?.interrupted) {
             drainQueue(failedKey);
           }
         } else if (uncertain || !options?.onStarted) {
@@ -788,7 +811,9 @@ export function createMessagingActions(
     const tab = s.openTabs.find(
       (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
     );
-    if (!tab) return false;
+    // A failed first turn has no session grant. Leave its queue intact
+    // until the user retries manually and Pi assigns the native ID.
+    if (!tab || pendingWebAuthor(tab)) return false;
     const [head, ...rest] = session.queue;
     set((prev) => ({
       bySession: {
@@ -945,7 +970,12 @@ export function createMessagingActions(
 
     send: async (prompt, images, options, target) => {
       const session = target === undefined ? get().active : target;
-      return session ? sendPrompt(session, prompt, images, options) : false;
+      if (!session) return false;
+      // Capture at submit time, not after asynchronous bot/plugin preparation.
+      const author = session.engine === "pi" && session.sessionId === null &&
+        !options?.onStarted && !options?.computerUse && !options?.nativeCompact
+        ? pendingWebAuthor(session) : null;
+      return sendPrompt(session, prompt, images, options, author);
     },
 
     respondToGrant: async (key, seq, accept) => {
@@ -1213,6 +1243,8 @@ export function createMessagingActions(
       const session = get().bySession[targetKey];
       const item = session?.queue.find((entry) => entry.id === id);
       if (!item || !session) return false;
+      const active = get().active;
+      if (active && keyOfTarget(active, null) === targetKey && pendingWebAuthor(active)) return false;
       const running = session.streaming;
       set((s) => {
         const prev = s.bySession[targetKey] ?? EMPTY_SESSION;

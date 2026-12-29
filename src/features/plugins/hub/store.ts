@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { studioRequest } from "../studio/api";
 
 /**
  * Native plugin hub: the center-strip page behind the sidebar's 插件 entry.
@@ -30,6 +31,14 @@ export interface WebChatBinding {
   /** Native Pi session id, NOT the composer's pi/<id> key. */
   sessionId: string;
   sessionTitle: string;
+  /** Direct authoring starts before Pi assigns the native session ID. */
+  author?: {
+    panelId: string;
+    mode: "create" | "edit";
+    runId?: string;
+    /** Unsaved editor source goes only to the desktop, never the prompt. */
+    html?: string;
+  };
 }
 
 interface PluginHubState {
@@ -88,3 +97,14 @@ export const usePluginHubStore = create<PluginHubState>()((set, get) => ({
   close: () => set({ open: false, active: false, studioDraft: null, studioTarget: null, studioWorkspace: undefined }),
   setView: (view) => set({ view }),
 }));
+
+// Session adoption replaces the binding object but keeps the same panel.
+// Closing/switching must revoke even if the lazy panel never mounted.
+usePluginHubStore.subscribe(({ webChat }, previous) => {
+  const prior = previous.webChat;
+  if (!prior?.author || prior.author.panelId === webChat?.author?.panelId) return;
+  void studioRequest(prior.workspacePath, {
+    action: "webCollab", op: "authorStop", workspaceId: prior.workspaceId,
+    panelId: prior.author.panelId,
+  }).catch(() => console.warn("[studio] failed to close web authoring"));
+});

@@ -386,6 +386,7 @@ pub(crate) fn web_agent_request(
     path: &str,
     workspace: &str,
     session: &str,
+    run: &str,
     mut req: Value,
 ) -> Result<Value, String> {
     let action = field(&req, "action")?.to_owned();
@@ -395,6 +396,9 @@ pub(crate) fn web_agent_request(
             return Err(WORKSPACE.into());
         }
         prepare(s)?;
+        if let Some(result) = author::agent(s, session, run, &req, grant.as_ref())? {
+            return Ok(result);
+        }
         let lease = match Lease::load(s, path, session) {
             Err(e) if action == "catalog" && e == FORBIDDEN => {
                 return Ok(json!({"web":1,"action":"catalog","pages":[]}))
@@ -450,6 +454,7 @@ fn start(s: &Store<'_>, path: &str, req: &Value) -> Result<Value, String> {
     };
     let nonce = Uuid::new_v4().to_string();
     let token = issue_collab_preview(page_html(s, id)?, &nonce).ok_or(LIMIT)?;
+    author::detach(s, session)?;
     lease.save(s, true)?;
     Ok(json!({"grantId":lease.grant,"token":token,"nonce":nonce}))
 }
@@ -462,6 +467,9 @@ pub(in crate::plugin_studio) fn desktop(db: &Db, path: &str, req: Value) -> Resu
             return Err(WORKSPACE.into());
         }
         prepare(s)?;
+        if op.starts_with("author") {
+            return author::desktop(s, op, &req);
+        }
         if op == "start" {
             return start(s, path, &req);
         }

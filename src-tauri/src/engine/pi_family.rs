@@ -384,7 +384,9 @@ export default function ccguiAskBridge(pi: ExtensionAPI) {
 				"For data changes use state (keys or cursor/limit), then patch with a fresh operationId and ops using each key's expectedKeyRev, not stateRev. " +
 				"Use stable keys. On conflict re-read; after interruption check receipt by operationId rather than repeating writes. " +
 				"For source changes inspect errors, history and diff(version); read HTML by UTF-8 byte offset/limit (continue with nextOffset), optional version or query. " +
-				"create(name,html), edit(edits of sequential unique exact replacements) and rollback(version) only make drafts. " +
+				"In direct authoring (context.authoring), create or edit once and stop for desktop review; the draft appears automatically. " +
+				"Do not return HTML in chat or call publish unless specifically requested. read and edit target the latest draft if present. " +
+				"In ordinary collaboration, create(name,html), edit(edits of sequential unique exact replacements) and rollback(version) only make drafts. " +
 				"Review the result before publish(draftId), which always requires desktop confirmation. Pending is not applied: stop and ask for review. Report only host-confirmed results. " +
 				"Use self-contained offline HTML with inline CSS/JS. Page SDK: await ccgui.state.get() returns {values,revisions,stateRev}; ccgui.state.watch(cb) delivers the same snapshot; " +
 				"ccgui.state.patch(ops) fills expectedKeyRev unless explicitly supplied. ccgui.selection.set(string[]) selects keys; ccgui.requestAgent(string) opens a user draft, never sends.",

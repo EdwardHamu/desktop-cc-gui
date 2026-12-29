@@ -16,6 +16,7 @@ use uuid::Uuid;
 mod development;
 mod web;
 pub(crate) use development::{developer_request, studio_inventory};
+pub(crate) use web::author::attach_author_session;
 pub(crate) use web::collab::web_agent_request;
 
 const MAX_APPS: usize = 16;
@@ -556,7 +557,10 @@ pub async fn studio_request(
     }
     let db = Arc::clone(db.inner());
     let notify = if request["action"] == "webCollab" {
-        matches!(request["op"].as_str(), Some("patch" | "undo" | "decide"))
+        matches!(
+            request["op"].as_str(),
+            Some("patch" | "undo" | "decide" | "authorDecide")
+        )
     } else {
         !matches!(
             request["action"].as_str(),
@@ -640,6 +644,8 @@ mod tests {
     use super::*;
     use crate::plugins::test_support::Scratch;
 
+    #[path = "author_tests.rs"]
+    mod authoring;
     #[path = "collab_tests.rs"]
     mod collaboration;
     #[path = "development_tests.rs"]

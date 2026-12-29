@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Key, KeyboardEvent } from "react";
 import Upload from "lucide-react/dist/esm/icons/upload";
@@ -129,7 +129,10 @@ function useGeneralSettingsState() {
       let latest = settings;
       try {
         latest = await ipc.getAppSettings();
-        await ipc.updateAppSettings({ ...latest, ...patch });
+        const next = { ...latest, ...patch };
+        // Only the native directory picker may persist this path.
+        delete next.replyMarkdownDirectory;
+        await ipc.updateAppSettings(next);
         setError(null);
         return true;
       } catch (e) {
@@ -847,6 +850,65 @@ function fileName(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
 }
 
+function ReplyMarkdownDirectoryRow({ initialDirectory }: { initialDirectory?: string | null }) {
+  const { t } = useTranslation();
+  const [directory, setDirectory] = useState(initialDirectory ?? null);
+  const pending = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const label = t("settings.replyMarkdownDirectory");
+
+  const choose = (reset: boolean) => {
+    if (pending.current) return;
+    pending.current = true;
+    setBusy(true);
+    setError(null);
+    // Reopening General must wait for the picker to persist and invalidate the
+    // settings cache. Cancellation returns the unchanged directory.
+    generalWrites = generalWrites.then(async () => {
+      try {
+        setDirectory(await ipc.chooseReplyMarkdownDirectory(label, reset));
+        return true;
+      } catch (e) {
+        setError(String(e));
+        return false;
+      } finally {
+        pending.current = false;
+        setBusy(false);
+      }
+    });
+  };
+
+  return (
+    <SettingsRow
+      anchor="replyMarkdownDirectory"
+      label={label}
+      description={t("settings.replyMarkdownDirectoryDesc")}
+    >
+      <div className="flex max-w-[55%] shrink-0 flex-col items-end gap-1" aria-busy={busy}>
+        <div className="flex max-w-full flex-wrap justify-end gap-1">
+          <Button size="small" variant="secondary" disabled={busy} onClick={() => choose(false)}>
+            {t("settings.replyMarkdownDirectoryChoose")}
+          </Button>
+          {directory && (
+            <Button size="small" variant="ghost" disabled={busy} onClick={() => choose(true)}>
+              {t("settings.replyMarkdownDirectoryReset")}
+            </Button>
+          )}
+        </div>
+        <span className="max-w-full truncate text-body-2-regular text-text-secondary" title={directory ?? undefined}>
+          {directory ?? t("settings.replyMarkdownDirectoryDefault")}
+        </span>
+        {error !== null && (
+          <p role="alert" className="wrap-anywhere text-body-2-regular text-text-error-primary">
+            {t("settings.replyMarkdownDirectoryFailed", { error })}
+          </p>
+        )}
+      </div>
+    </SettingsRow>
+  );
+}
+
 /** Behavior card: composer send shortcut, thinking auto-collapse, prompt
  *  history, hiding Git-ignored files in the file tree. */
 function BehaviorCard({
@@ -924,6 +986,7 @@ function BehaviorCard({
             onChange={onAlwaysShowReplyDetailsChange}
           />
         </SettingsRow>
+        {!isWeb && <ReplyMarkdownDirectoryRow initialDirectory={settings.replyMarkdownDirectory} />}
         <SettingsRow
           anchor="notifications"
           label={t("settings.notificationsEnabled")}

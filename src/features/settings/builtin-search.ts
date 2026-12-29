@@ -168,6 +168,20 @@ const generalEntries: SettingsSearchEntry[] = [
       "推理档位",
     ],
   },
+  ...(!isWeb
+    ? [
+        {
+          page: "general",
+          anchor: "replyMarkdownDirectory",
+          labelKey: "settings.replyMarkdownDirectory",
+          sectionKey: "settings.behavior",
+          keywords: [
+            ".md", "save reply", "save directory", "export",
+            "保存回复", "回复保存目录", "保存路径", "导出", "마크다운", "답변 저장",
+          ],
+        } satisfies SettingsSearchEntry,
+      ]
+    : []),
   {
     page: "general",
     anchor: "promptHistory",

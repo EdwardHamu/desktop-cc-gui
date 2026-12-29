@@ -1,5 +1,6 @@
 //! Freeform pages are independent of declarative apps. Ordinary previews
 //! never receive the collaboration bridge or a grant to saved data.
+pub(crate) mod author;
 pub(crate) mod collab;
 mod source;
 mod state;
@@ -47,19 +48,7 @@ pub(super) fn desktop(db: &Db, path: &str, mut request: Value) -> Result<Value, 
         }
         // Lazy DDL. A run never needs the table, not even a schema lookup.
         if matches!(op, WebSave { .. }) {
-            store
-                .conn
-                .execute_batch(
-                    "CREATE TABLE IF NOT EXISTS plugin_studio_pages(
-                        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-                        id TEXT NOT NULL,
-                        name TEXT NOT NULL,
-                        revision TEXT NOT NULL,
-                        html TEXT NOT NULL,
-                        PRIMARY KEY(workspace_id,id)
-                    )",
-                )
-                .map_err(storage)?;
+            store.ensure_pages()?;
         } else if !matches!(op, WebRun { .. })
             && !store
                 .conn
@@ -120,6 +109,21 @@ pub(super) fn desktop(db: &Db, path: &str, mut request: Value) -> Result<Value, 
 }
 
 impl Store<'_> {
+    fn ensure_pages(&self) -> Result<(), String> {
+        self.conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS plugin_studio_pages(
+                    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                    id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    revision TEXT NOT NULL,
+                    html TEXT NOT NULL,
+                    PRIMARY KEY(workspace_id,id)
+                )",
+            )
+            .map_err(storage)
+    }
+
     fn page_list(&self) -> Result<Value, String> {
         let mut stmt = self
             .conn

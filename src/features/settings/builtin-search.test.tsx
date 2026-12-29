@@ -50,6 +50,7 @@ import { BotsPane } from "./agents-prompts/BotsPane";
 import { PromptsPane } from "./agents-prompts/PromptsPane";
 import { BetaFeaturesSection } from "./BetaFeaturesSection";
 import { builtinSearchEntries } from "./builtin-search";
+import { matchSettingsSearch } from "./settings-search";
 import { CliConfigBody } from "./CliConfigBody";
 import { GeneralSection } from "./GeneralSection";
 import { PerformanceDiagnosticsSection } from "./PerformanceDiagnostics";
@@ -235,7 +236,23 @@ async function renderedAnchors(spec: PageSpec): Promise<string[]> {
 }
 
 describe("builtinSearchEntries", () => {
-  it("only indexes the OMP workspace extensions switch on desktop", async () => {
+  it.each([
+    ["zh", "保存回复"],
+    ["en", "save reply"],
+    ["ko", "마크다운"],
+  ])("finds the desktop Markdown directory by label and alias in %s", (lng, alias) => {
+    const translate = (key: string) => i18n.t(key, { lng });
+    const label = translate("settings.replyMarkdownDirectory");
+    expect(i18n.getResource(lng, "translation", "settings.replyMarkdownDirectory")).toBe(label);
+    for (const query of [label, alias, ".md"]) {
+      const hits = matchSettingsSearch(builtinSearchEntries, query, translate);
+      const hit = hits.find(({ entry }) => entry.page === "general" && entry.anchor === "replyMarkdownDirectory");
+      expect(hit?.label).toBe(label);
+      expect(hit?.section).toBe(translate("settings.behavior"));
+    }
+  });
+
+  it("only indexes OMP workspace extensions and the Markdown directory on desktop", async () => {
     expect(builtinSearchEntries.filter((row) => row.anchor === "cliWorkspaceExtensions").map((row) => row.page)).toEqual(["cli:omp"]);
     vi.resetModules();
     vi.doMock("@/lib/platform", () => ({ isWeb: true, IS_WINDOWS: false }));
@@ -243,6 +260,7 @@ describe("builtinSearchEntries", () => {
       // The index is built at module load, so import it again in Web mode.
       const web = await import("./builtin-search");
       expect(web.builtinSearchEntries.some((row) => row.anchor === "cliWorkspaceExtensions")).toBe(false);
+      expect(web.builtinSearchEntries.some((row) => row.anchor === "replyMarkdownDirectory")).toBe(false);
       expect(web.builtinSearchEntries.some((row) => row.page === "cli:omp")).toBe(true);
     } finally {
       vi.doUnmock("@/lib/platform");

@@ -2,10 +2,12 @@ import type { Messages } from "./zh";
 
 import { studioCardTranslations } from "@/features/chat/components/studio-card-i18n";
 import { studioTranslations } from "@/features/plugins/studio/translations";
+import { webAuthorTranslations } from "@/features/plugins/studio/web-author-i18n";
 import { webChatTranslations } from "@/features/plugins/studio/web-chat-i18n";
 import { webTranslations } from "@/features/plugins/studio/web-translations";
 
 export const ko: Messages = {
+  webAuthor: webAuthorTranslations.ko,
   webChat: webChatTranslations.ko,
   studioWeb: webTranslations.ko,
   studioCard: studioCardTranslations.ko,
@@ -96,7 +98,8 @@ export const ko: Messages = {
     saveReplyMarkdown: "Markdown 파일로 저장",
     savingReply: "답변 저장 중…",
     replySaved: "저장됨: {{name}}",
-    saveReplyLocalOnly: "등록된 로컬 작업 공간에만 저장할 수 있습니다",
+    saveReplyLocalOnly: "답변을 저장하려면 등록된 로컬 작업 공간의 세션이 필요합니다",
+    replyDirectoryUnavailable: "Markdown 저장 폴더를 사용할 수 없습니다. 설정 → 일반 → 동작에서 다른 폴더를 선택하거나 기본값으로 복원하세요.",
     saveReplyFailed: "답변 저장 실패: {{error}}",
     "forkConversation": "대화 분기",
     "forkFailed": "대화 분기에 실패했습니다: {{reason}}",
@@ -1142,6 +1145,12 @@ export const ko: Messages = {
     alwaysShowReplyDetails: "응답 세부 정보 항상 표시",
     alwaysShowReplyDetailsDesc:
       "켜면 완료된 모든 응답 아래에 시간, 소요 시간, 사용량 및 모델을 항상 표시합니다. 끄면 응답에 마우스를 올릴 때만 표시됩니다",
+    replyMarkdownDirectory: "Markdown 저장 폴더",
+    replyMarkdownDirectoryDesc: "기본적으로 답변은 현재 작업 공간의 루트 폴더에 저장됩니다. 폴더를 지정하면 데스크톱 앱의 모든 로컬 작업 공간에서 답변을 해당 폴더에 저장합니다.",
+    replyMarkdownDirectoryDefault: "작업 공간 루트 폴더(기본값)",
+    replyMarkdownDirectoryChoose: "폴더 선택",
+    replyMarkdownDirectoryReset: "기본값 복원",
+    replyMarkdownDirectoryFailed: "Markdown 저장 폴더를 변경할 수 없습니다: {{error}}",
     notificationsEnabled: "시스템 알림 보내기",
     notificationsEnabledDesc: "턴이 끝나거나 사용자 상호작용이 필요할 때 OS 알림을 보냅니다",
     notificationSoundEnabled: "알림 소리",

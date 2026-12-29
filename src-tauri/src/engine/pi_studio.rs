@@ -239,6 +239,7 @@ impl Bridge {
         }
         let db = ctx.core.db.clone().ok_or(UNAVAILABLE)?;
         let binding = self.binding.clone();
+        let run_id = ctx.core.run_id.clone();
         let app = self.app.clone();
         let killed = Arc::clone(&ctx.killed);
         let result = tokio::task::spawn_blocking(move || {
@@ -248,10 +249,20 @@ impl Bridge {
                 return Err(UNAVAILABLE.into());
             }
             let (data, changed) = match tool {
-                Tool::Context => (
-                    crate::plugin_studio::studio_inventory(&db, &binding.path, &binding.id)?,
-                    false,
-                ),
+                Tool::Context => {
+                    // The first turn may only ask a clarification. Pin the
+                    // authenticated session before the next turn changes run ID.
+                    crate::plugin_studio::attach_author_session(
+                        &db,
+                        &binding.id,
+                        &run_id,
+                        &session_id,
+                    )?;
+                    (
+                        crate::plugin_studio::studio_inventory(&db, &binding.path, &binding.id)?,
+                        false,
+                    )
+                }
                 Tool::Apps => (
                     crate::plugin_studio::agent_request(&db, &binding.path, &binding.id, request)?,
                     action == "add",
@@ -262,6 +273,7 @@ impl Bridge {
                         &binding.path,
                         &binding.id,
                         &session_id,
+                        &run_id,
                         request,
                     )?,
                     matches!(
