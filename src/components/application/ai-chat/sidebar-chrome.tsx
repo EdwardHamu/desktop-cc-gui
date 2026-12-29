@@ -9,6 +9,7 @@ import MessageSquarePlus from "lucide-react/dist/esm/icons/message-square-plus";
 import PanelLeft from "lucide-react/dist/esm/icons/panel-left";
 import ScanSearch from "lucide-react/dist/esm/icons/scan-search";
 import Settings from "lucide-react/dist/esm/icons/settings";
+import Sparkles from "lucide-react/dist/esm/icons/sparkles";
 import Workflow from "lucide-react/dist/esm/icons/workflow";
 import {
   WorkspaceBlankContextMenu,
@@ -138,20 +139,36 @@ function sidebarNavBadge(entry: { badge?: () => string | number | null }): strin
   }
 }
 
-/** Icon button opening the session search palette (⌘L); shared by the drag
- *  strip and the flat variant's brand row. */
-function SearchPaletteButton({ onOpen }: { onOpen?: () => void }) {
+type HeaderActions = {
+  onOpenSearch?: () => void;
+  onOpenStudio?: () => void;
+};
+
+function SidebarHeaderActions({ onOpenSearch, onOpenStudio }: HeaderActions) {
   const { t } = useTranslation();
   return (
-    <button
-      type="button"
-      aria-label={t("chat.searchSessions")}
-      title={t("chat.searchSessions")}
-      onClick={onOpen}
-      className={headerButtonClasses}
-    >
-      <ScanSearch className="size-4" aria-hidden />
-    </button>
+    <>
+      {onOpenStudio && (
+        <button
+          type="button"
+          aria-label={t("studioEntry.tab")}
+          title={t("studioEntry.tab")}
+          onClick={onOpenStudio}
+          className={headerButtonClasses}
+        >
+          <Sparkles className="size-4" aria-hidden />
+        </button>
+      )}
+      <button
+        type="button"
+        aria-label={t("chat.searchSessions")}
+        title={t("chat.searchSessions")}
+        onClick={onOpenSearch}
+        className={headerButtonClasses}
+      >
+        <ScanSearch className="size-4" aria-hidden />
+      </button>
+    </>
   );
 }
 
@@ -161,11 +178,8 @@ function SearchPaletteButton({ onOpen }: { onOpen?: () => void }) {
  *  仿 mac 模式在这里放自绘三色按钮。 */
 export function SidebarDragStrip({
   onClose,
-  onOpenSearch,
-}: {
-  onClose?: () => void;
-  onOpenSearch?: () => void;
-}) {
+  ...actions
+}: HeaderActions & { onClose?: () => void }) {
   const { t } = useTranslation();
   const titlebarStyle = useTitlebarStyle();
   return (
@@ -177,7 +191,7 @@ export function SidebarDragStrip({
         {needsWindowControls(titlebarStyle) && <WindowControls />}
       </div>
       <div className="flex items-center gap-1">
-        <SearchPaletteButton onOpen={onOpenSearch} />
+        <SidebarHeaderActions {...actions} />
         <button
           type="button"
           aria-label={t("chat.collapseSidebar")}
@@ -193,28 +207,28 @@ export function SidebarDragStrip({
 }
 
 /** App identity row (flat/embedded variant only). */
-export function SidebarBrandRow({ onOpenSearch }: { onOpenSearch?: () => void }) {
+export function SidebarBrandRow(actions: HeaderActions) {
   return (
     <div className="flex w-full flex-row items-center justify-between">
       <span className="flex items-center gap-2 px-1">
         <img src="/app-icon.png" alt="CC GUI" className="size-7 rounded-lg" />
         <span className="text-headline-medium text-text-primary">CC GUI</span>
       </span>
-      <SearchPaletteButton onOpen={onOpenSearch} />
+      <div className="flex items-center gap-1">
+        <SidebarHeaderActions {...actions} />
+      </div>
     </div>
   );
 }
 
-/** 两个及以上插件入口收进插件中心下方；零个或一个时维持原布局。 */
+/** 插件快捷入口留在主导航，插件中心由底栏打开。 */
 export function SidebarPrimaryNav({
   onNewSession,
   onNewBrowser,
-  onOpenPlugins,
   onOpenMission,
 }: {
   onNewSession?: () => void;
   onNewBrowser?: () => void;
-  onOpenPlugins?: () => void;
   onOpenMission?: () => void;
 }) {
   const { t } = useTranslation();
@@ -259,9 +273,8 @@ export function SidebarPrimaryNav({
   return (
     <nav className="flex w-full shrink-0 flex-col gap-1">
       <NavItem icon={MessageSquarePlus} label={t("chat.newSession")} onClick={onNewSession} />
-      <div className="flex items-center">
-        <NavItem icon={LayoutGrid} label={t("plugins.hub.title")} onClick={onOpenPlugins} />
-        {collapsible && (
+      {collapsible && (
+        <>
           <button
             type="button"
             aria-label={t(expanded ? "plugins.hub.collapseEntries" : "plugins.hub.expandEntries")}
@@ -271,13 +284,14 @@ export function SidebarPrimaryNav({
               setPluginsExpanded(!expanded);
               writeStored(SIDEBAR_PLUGIN_EXPANDED_KEY, JSON.stringify(!expanded));
             }}
-            className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-2lg text-foreground-icon-secondary outline-none hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+            className="flex h-8 w-full cursor-pointer items-center justify-between rounded-2lg px-2 text-caption-1-medium text-text-tertiary outline-none hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
           >
+            {t("plugins.hub.shortcuts")}
             <ChevronRight className={cx("size-4 transition-transform duration-150 motion-reduce:transition-none", expanded && "rotate-90")} aria-hidden />
           </button>
-        )}
-      </div>
-      {collapsible && pluginList}
+          {pluginList}
+        </>
+      )}
       {onNewBrowser && (
         <NavItem icon={Globe} label={t("chat.newBrowser")} onClick={onNewBrowser} />
       )}
@@ -289,30 +303,29 @@ export function SidebarPrimaryNav({
   );
 }
 
-/** Secondary nav (设置) with the floating web-remote badge. The badge is
- *  floating, not laid out: it covers the empty half of the row (设置 keeps
- *  its full width and hover) and lets clicks through. */
-export function SidebarFooter({ onOpenSettings }: { onOpenSettings?: () => void }) {
+export function SidebarFooter({
+  onOpenSettings,
+  onOpenPlugins,
+}: {
+  onOpenSettings?: () => void;
+  onOpenPlugins?: () => void;
+}) {
   const { t } = useTranslation();
   const remoteActive = useRemoteControl();
   return (
-    <div className="flex w-full shrink-0 flex-col gap-3 px-3 pb-3">
-      <div className="relative flex w-full items-center">
-        <nav className="flex w-full flex-col gap-1">
-          <NavItem icon={Settings} label={t("settings.title")} onClick={onOpenSettings} />
-        </nav>
-        {remoteActive && (
-          <div
-            title={t("settings.webRemoteActive")}
-            className="pointer-events-none absolute right-0 top-1/2 flex -translate-y-1/2 items-center gap-1.5 rounded-full bg-button-primary px-2.5 py-1 shadow-xs"
-          >
-            <span aria-hidden className="size-1.5 animate-pulse rounded-full bg-text-white" />
-            <span className="text-body-2-medium whitespace-nowrap text-text-white">
-              {t("settings.webRemoteActive")}
-            </span>
-          </div>
-        )}
-      </div>
+    <div className="flex w-full shrink-0 flex-col gap-1 pb-3">
+      {remoteActive && (
+        <div role="status" className="flex items-center gap-1.5 self-end rounded-full bg-button-primary px-2.5 py-1 shadow-xs">
+          <span aria-hidden className="size-1.5 animate-pulse rounded-full bg-text-white" />
+          <span className="text-body-2-medium whitespace-nowrap text-text-white">
+            {t("settings.webRemoteActive")}
+          </span>
+        </div>
+      )}
+      <nav className="grid grid-cols-[1fr_auto] items-center gap-1 [&>button]:gap-1.5 [&>button]:px-1.5">
+        <NavItem icon={Settings} label={t("settings.title")} onClick={onOpenSettings} />
+        <NavItem icon={LayoutGrid} label={t("plugins.hub.title")} onClick={onOpenPlugins} />
+      </nav>
     </div>
   );
 }

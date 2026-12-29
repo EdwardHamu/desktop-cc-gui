@@ -15,18 +15,20 @@ export interface StudioHostProps {
 export function StudioHost({ workspaces, currentPath, onCreate }: StudioHostProps) {
   const { t } = useTranslation();
   const incoming = usePluginHubStore(s => s.studioDraft);
+  const target = usePluginHubStore(s => s.studioTarget);
   const local = workspaces.filter(w => !(w.meta && "wsl" in w.meta) && !/^[\\/]{2}/.test(w.path));
   const selected = usePluginHubStore(s => s.studioWorkspace);
-  const requested = incoming?.workspacePath ?? selected ?? currentPath;
+  const requested = target?.workspacePath ?? incoming?.workspacePath ?? selected ?? currentPath;
   // Never route a chat delivery into the first available *other* workspace.
-  const workspace = local.find(w => w.path === requested) ?? (incoming ? undefined : local[0]);
+  const workspace = local.find(w => w.path === requested) ?? (incoming || target || selected !== undefined ? undefined : local[0]);
 
   useEffect(() => {
-    if (!incoming || !workspace) return;
-    if (usePluginHubStore.getState().studioDraft === incoming) {
-      usePluginHubStore.setState({ studioDraft: null });
+    if (!target && (!incoming || !workspace)) return;
+    const state = usePluginHubStore.getState();
+    if (state.studioDraft === incoming && state.studioTarget === target) {
+      usePluginHubStore.setState({ studioDraft: null, studioTarget: null, studioWorkspace: target?.workspacePath ?? workspace?.path });
     }
-  }, [incoming, workspace]);
+  }, [incoming, target, workspace]);
 
   useEffect(() => {
     let disposed = false;
@@ -50,7 +52,7 @@ export function StudioHost({ workspaces, currentPath, onCreate }: StudioHostProp
           value={workspace?.path ?? ""}
           disabled={!local.length}
           onChange={event => {
-            usePluginHubStore.setState({ studioDraft: null, studioWorkspace: event.target.value });
+            usePluginHubStore.setState({ studioDraft: null, studioTarget: null, studioWorkspace: event.target.value });
           }}
         >
           {!workspace && <option value="" disabled>—</option>}
@@ -61,7 +63,8 @@ export function StudioHost({ workspaces, currentPath, onCreate }: StudioHostProp
         <PluginStudio
           key={workspace.id}
           workspacePath={workspace.path}
-          initialDraft={incoming?.text}
+          initialDraft={target ? undefined : incoming?.text}
+          initialTarget={target ?? undefined}
           onCreate={spec => onCreate(workspace.path, spec)}
         />
       ) : (

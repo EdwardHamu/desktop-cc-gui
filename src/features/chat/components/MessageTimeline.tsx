@@ -40,6 +40,7 @@ import { forkUnavailableReason, type ForkUnavailable } from "../fork";
 import { formatDuration } from "./format-duration";
 import { modelDisplayName } from "@/features/chat/model-display-name";
 import { ProcessDisclosure, type ProcessSearchTarget } from "./ProcessDisclosure";
+import { isStudioTool, StudioProgressCards } from "./StudioProgressCard";
 import { ResponseCheckBadge } from "./response-check-badge";
 import { CollapsibleMessage } from "./CollapsibleMessage";
 import { SendFollowContext, type PrepareFollow } from "./send-follow";
@@ -211,7 +212,7 @@ const TimelineRowView = memo(function TimelineRowView({
   // collapsed summary line ("思考 N 次 工具调用 M 次 >"); expanding shows
   // the per-step details.
   if (row.kind === "process") {
-    return (
+    const disclosure = (
       <ProcessDisclosure
         items={row.items}
         autoExpand={autoExpand}
@@ -224,6 +225,19 @@ const TimelineRowView = memo(function TimelineRowView({
         searchTarget={searchTarget}
         workspacePath={workspacePath}
       />
+    );
+    // Keep the receipt visible even when the raw call folds or moves off the current process page.
+    return (
+      <>
+        {disclosure}
+        {row.items.some(isStudioTool) && (
+          <StudioProgressCards
+            items={row.items}
+            workspacePath={sessionRemote ? null : workspacePath}
+            running={turnLive && turnStartSeq !== null && row.firstSeq >= turnStartSeq}
+          />
+        )}
+      </>
     );
   }
   return (
@@ -1377,7 +1391,12 @@ export const MessageTimeline = memo(function MessageTimeline({
         getFallbackTitle={getAnchorTitle}
         onScrollToAnchor={handleScrollToAnchor}
       />
-      <ConversationToc turns={anchors} activeTurnId={activeAnchorId} onJumpToTurn={handleScrollToAnchor} />
+      <ConversationToc
+        turns={anchors}
+        activeTurnId={activeAnchorId}
+        searchOpen={searchOpen}
+        onJumpToTurn={handleScrollToAnchor}
+      />
       <ScrollControl scrollRef={scrollRef} onJump={(edge) => {
         clearTurnSelection();
         scrollToEdge(edge);

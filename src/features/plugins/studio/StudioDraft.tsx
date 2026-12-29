@@ -70,22 +70,26 @@ function compatible(spec: StudioSpec, current: StudioSpec) {
   );
 }
 
-function Preview({ spec }: { spec: StudioSpec }) {
+export function SampleRows({ spec, preview }: { spec: StudioSpec; preview?: StudioRow[] }) {
   const { t } = useTranslation();
-  const rows: StudioRow[] = [1, 2, 3].map((number) => ({
+  const rows: StudioRow[] = preview ?? [1, 2, 3].map((number) => ({
     id: String(number),
     values: Object.fromEntries(spec.fields.map(({ key, options }) => [
       key,
       options ? options[(number - 1) % options.length] : t("pluginsStudio.example", { number }),
     ])),
   }));
+  return <StudioRows spec={spec} rows={rows} />;
+}
+
+function Preview({ spec }: { spec: StudioSpec }) {
   return (
     <>
       <div className="wrap-anywhere">
         <h3 className="text-body-medium">{spec.name} <code className="text-text-secondary">{spec.id}</code></h3>
         <p className="whitespace-pre-wrap text-text-secondary">{spec.description}</p>
       </div>
-      <StudioRows spec={spec} rows={rows} />
+      <SampleRows spec={spec} />
       <Permissions spec={spec} />
     </>
   );

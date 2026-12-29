@@ -6,7 +6,7 @@ import { MessageRow } from "@/features/chat/components/MessageTimeline";
 import { usePluginHubStore } from "../hub/store";
 import { StudioHost } from "./StudioHost";
 
-const transport = vi.hoisted(() => ({ web: false, invoke: vi.fn(async () => []) }));
+const transport = vi.hoisted(() => ({ web: false, invoke: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => []) }));
 vi.mock("@/lib/transport", async (original) => ({
   ...await original<typeof import("@/lib/transport")>(),
   get isWeb() { return transport.web; },
@@ -41,13 +41,16 @@ it("only delivers a finished local reply on explicit click and never auto-applie
     expect(usePluginHubStore.getState()).toMatchObject({
       active: true, view: "studio", studioDraft: { workspacePath: path, text: draft },
     });
-    transport.invoke.mockClear();
+    transport.invoke.mockClear().mockResolvedValueOnce([]).mockResolvedValueOnce({
+      enabled: false, mode: "manual", drafts: [], pending: [],
+    });
     const workspace = { id: "b", path, name: "B", sortOrder: null, lastOpenedAt: null, groupId: null };
     await act(async () => root.render(<StudioHost workspaces={[workspace]} onCreate={vi.fn()} />));
     expect(container.querySelector("textarea")?.value).toBe(draft);
-    expect(transport.invoke).toHaveBeenCalledExactlyOnceWith("studio_request", {
-      workspacePath: path, request: { action: "list" },
-    });
+    expect(transport.invoke.mock.calls).toEqual([
+      ["studio_request", { workspacePath: path, request: { action: "list" } }],
+      ["studio_request", { workspacePath: path, request: { action: "development" } }],
+    ]);
   } finally {
     transport.web = false;
     await act(async () => root.unmount());

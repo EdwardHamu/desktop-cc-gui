@@ -107,6 +107,22 @@ describe("Conversation TOC in MessageTimeline", () => {
     expect(panel().querySelector("ol")).toBeNull();
   });
 
+  it("floats over the timeline without reserving a column or intercepting the message area", () => {
+    render();
+    const nav = directory()!;
+    const scroller = container.querySelector("[data-virtual-inner]")!.parentElement!;
+    expect(nav.parentElement).toBe(scroller.parentElement!.parentElement);
+    expect(nav.classList).toContain("absolute");
+    expect(nav.classList).toContain("pointer-events-none");
+    expect(nav.classList).toContain("inset-x-0");
+    expect(trigger().classList).toContain("pointer-events-auto");
+    expect(trigger().classList).toContain("right-3");
+    expect(trigger().classList).not.toContain("w-full");
+    act(() => trigger().click());
+    expect(panel().classList).toContain("absolute");
+    expect(panel().firstElementChild!.classList).toContain("pointer-events-auto");
+  });
+
   it("opens on hover, stays open across the pill and card, and closes on exit or Escape", () => {
     render();
     act(() => pointer(trigger(), "pointerover", "mouse"));

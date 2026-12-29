@@ -1,8 +1,10 @@
 import type { Messages } from "./zh";
 
+import { studioCardTranslations } from "@/features/chat/components/studio-card-i18n";
 import { studioTranslations } from "@/features/plugins/studio/translations";
 
 export const ko: Messages = {
+  studioCard: studioCardTranslations.ko,
   pluginsStudio: studioTranslations.ko,
   studioEntry: {
     tab: "AI 스튜디오",
@@ -1965,6 +1967,7 @@ export const ko: Messages = {
     stateFailed: "로드 실패",
     stateIncompatible: "호환되지 않음",
     hub: {
+      shortcuts: "플러그인 바로가기",
       collapseEntries: "플러그인 항목 접기",
       expandEntries: "플러그인 항목 펼치기",
       dragEntry: "드래그하여 순서 변경: {{name}}",

@@ -4,7 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import { sidebarNavRegistry, type Disposer } from "@ccgui/plugin-sdk";
 import { SIDEBAR_PLUGIN_ORDER_KEY, SIDEBAR_PLUGIN_EXPANDED_KEY } from "@/lib/sidebar-plugin-nav";
-import { SidebarPrimaryNav } from "./sidebar-chrome";
+import { SidebarFooter, SidebarPrimaryNav } from "./sidebar-chrome";
+
+const remote = vi.hoisted(() => ({ active: false }));
+vi.mock("@/hooks/use-remote-control", () => ({ useRemoteControl: () => remote.active }));
 
 const PLUGINS_NAV_ORDER_KEY = "ccgui-next.settingsPluginsNavOrder:v1";
 const PLUGINS_NAV_EXPANDED_KEY = "ccgui-next.settingsPluginsNavExpanded:v1";
@@ -81,28 +84,28 @@ describe("SidebarPrimaryNav", () => {
     expect(onOpenMission).toHaveBeenCalledTimes(1);
   });
 
-  it("puts the 插件 hub entry directly under 新建会话", () => {
-    const onOpenPlugins = vi.fn();
-    act(() => {
-      root.render(
-        <SidebarPrimaryNav
-          onNewSession={() => {}}
-          onOpenPlugins={onOpenPlugins}
-        />,
-      );
-    });
-
-    const labels = [...container.querySelectorAll("button")].map((button) =>
-      button.getAttribute("aria-label"),
-    );
-    expect(labels[0]).toBe("新建会话");
-    expect(labels[1]).toBe("插件");
-
-    const entry = container.querySelector<HTMLButtonElement>('button[aria-label="插件"]')!;
-    act(() => {
-      entry.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
-    });
-    expect(onOpenPlugins).toHaveBeenCalledTimes(1);
+  it.each([false, true])("底部设置右侧是唯一插件中心入口（远程控制：%s）", (active) => {
+    remote.active = active;
+    const settings = vi.fn();
+    const plugins = vi.fn();
+    act(() => root.render(
+      <>
+        <SidebarPrimaryNav />
+        <SidebarFooter onOpenSettings={settings} onOpenPlugins={plugins} />
+      </>,
+    ));
+    const buttons = container.querySelectorAll<HTMLButtonElement>('button[aria-label="插件"]');
+    expect(buttons).toHaveLength(1);
+    const entry = buttons[0];
+    const left = entry.previousElementSibling as HTMLButtonElement;
+    expect(left.getAttribute("aria-label")).toBe(i18n.t("settings.title"));
+    expect(entry.closest("nav")?.previousElementSibling?.textContent ?? "").toBe(active ? i18n.t("settings.webRemoteActive") : "");
+    act(() => entry.click());
+    expect(plugins).toHaveBeenCalledOnce();
+    expect(settings).not.toHaveBeenCalled();
+    act(() => left.click());
+    expect(settings).toHaveBeenCalledOnce();
+    expect(plugins).toHaveBeenCalledOnce();
   });
 });
 
@@ -114,7 +117,12 @@ function addPlugin(id: string, onOpen = vi.fn()) {
 }
 const toggle = () => container.querySelector<HTMLButtonElement>("button[aria-expanded]");
 const labels = () => [...container.querySelectorAll("[data-workspace-id]")].map((row) => row.getAttribute("data-workspace-id"));
-const render = (onOpenPlugins = vi.fn()) => act(() => root.render(<SidebarPrimaryNav onOpenPlugins={onOpenPlugins} onNewBrowser={() => {}} />));
+const render = (onOpenPlugins = vi.fn()) => act(() => root.render(
+  <>
+    <SidebarPrimaryNav onNewBrowser={() => {}} />
+    <SidebarFooter onOpenPlugins={onOpenPlugins} />
+  </>,
+));
 
 describe("侧栏插件分组", () => {
   it("入口数量从零到多项再到一项时控件正确，单入口保持旧位置并始终可见", () => {
@@ -137,18 +145,18 @@ describe("侧栏插件分组", () => {
     expect(toggle()?.getAttribute("aria-expanded")).toBe("false");
   });
 
-  it("尾随箭头与插件中心独立，无嵌套按钮，手柄点击不打开页面", () => {
+  it("分组折叠与底栏插件中心独立，无嵌套按钮，手柄点击不打开页面", () => {
     const hub = vi.fn();
     const open = vi.fn();
     addPlugin("plugin:a", open);
     addPlugin("plugin:b");
     render(hub);
-    const header = toggle()!.parentElement!;
-    expect(header.firstElementChild?.getAttribute("aria-label")).toBe("插件");
-    expect(header.lastElementChild).toBe(toggle());
+    expect(toggle()!.textContent).toBe("插件快捷入口");
+    const entry = container.querySelector<HTMLButtonElement>('button[aria-label="插件"]')!;
+    expect(entry.closest("nav")).not.toBe(toggle()!.closest("nav"));
     expect(toggle()!.getAttribute("aria-controls")).toBeTruthy();
     expect(container.querySelector("button button")).toBeNull();
-    act(() => (header.firstElementChild as HTMLButtonElement).click());
+    act(() => entry.click());
     expect(hub).toHaveBeenCalledTimes(1);
     expect(toggle()?.getAttribute("aria-expanded")).toBe("true");
     act(() => container.querySelector<HTMLButtonElement>('[title="拖拽排序：plugin:a"]')!.click());

@@ -437,6 +437,18 @@ describe("会话入口切回对话中心面", () => {
     expectOnlyChatLeft();
   });
 
+  it("顶部 AI 工作台按钮复用插件中心页签，其他中心面让位", () => {
+    for (let click = 0; click < 2; click++) {
+      act(() => sidebar.handleOpenPlugins("studio"));
+      expect(usePluginHubStore.getState()).toMatchObject({ open: true, active: true, view: "studio" });
+    }
+    expect(usePluginTabsStore.getState().activeId).toBeNull();
+    expect(useBrowserStore.getState().activeId).toBeNull();
+    expect(useMissionStore.getState().active).toBe(false);
+    expect(useFilesStore.getState().activeFilePath).toBeNull();
+    expect(useGitStore.getState().diffView).toBeNull();
+  });
+
   it("新建浏览器页签时其他中心面让位（页签高亮与画面一致）", async () => {
     await act(async () => {
       sidebar.handleNewBrowser();

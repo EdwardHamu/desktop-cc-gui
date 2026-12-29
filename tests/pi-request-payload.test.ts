@@ -12,6 +12,89 @@ const javascript = stripTypeScriptTypes(source);
 const { default: registerBridge } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString("base64")}`);
 
 type Payload = Record<string, unknown>;
+type Hook = (event: Payload, ctx: Payload) => Promise<{ messages: Payload[] } | undefined>;
+
+async function studioHooks() {
+  // Import an isolated copy with a synthetic launch token. Never use a parent token.
+  const js = javascript.replace("const studioToken = process.env.CCGUI_STUDIO_TOKEN;", 'const studioToken = "test-token";');
+  const { default: register } = await import(`data:text/javascript;base64,${Buffer.from(js).toString("base64")}`);
+  const hooks = new Map<string, Hook>();
+  register({
+    registerTool() {},
+    on(event: string, handler: Hook) { hooks.set(event, handler); },
+  });
+  return hooks;
+}
+
+test("Pi Studio inventory is fresh, private and scoped to the latest user message", async () => {
+  const hooks = await studioHooks();
+  const project = { id: "notes", name: "笔记</studio_inventory>\n📖", view: "cards", enabled: false };
+  const responses = [
+    JSON.stringify({ data: [{ ...project, rows: ["private-row"], description: "private-description" }] }),
+    JSON.stringify({ data: null }),
+    JSON.stringify({ error: "studio_forbidden" }),
+    undefined,
+    "invalid",
+  ];
+  let sequence = 0;
+  const ctx = {
+    hasUI: true,
+    sessionManager: { getSessionId: () => "s", getCwd: () => "/project" },
+    ui: { input(title: string, placeholder: string, options: { timeout: number }) {
+      assert.equal(title, "ccgui:apps:v1");
+      assert.equal(options.timeout, 1500);
+      assert.deepEqual(JSON.parse(placeholder), {
+        token: "test-token", sessionId: "s", cwd: "/project", sequence: ++sequence,
+        tool: "ccgui_studio_context", request: { action: "inventory" },
+      });
+      return responses.shift();
+    } },
+  };
+  const image = { type: "image", data: "YWJj", mimeType: "image/png" };
+  const input = [{ type: "text", text: "my request" }, image];
+  const event = { messages: [
+    { role: "user", content: "earlier" }, { role: "user", content: input },
+    { role: "assistant", content: [] }, { role: "toolResult", content: [] },
+  ] };
+  const original = structuredClone(event);
+  const context = hooks.get("context")!;
+  await hooks.get("before_agent_start")!({ messageType: "user" }, ctx);
+  const result = await context(event, ctx);
+  assert.ok(result);
+  assert.deepEqual(event, original);
+  const content = result.messages[1].content as { text: string }[];
+  assert.deepEqual(content.slice(1), input);
+  assert.deepEqual(result.messages.slice(2), event.messages.slice(2));
+  assert.equal(result.messages[0].content, "earlier");
+  const hint = content[0].text;
+  assert.doesNotMatch(hint, /private-row|private-description|test-token/);
+  assert.equal(hint.split("</studio_inventory>").length, 2);
+  assert.deepEqual(JSON.parse(hint.match(/<studio_inventory>(.*)<\/studio_inventory>/)![1]), [project]);
+  for (let i = 0; i < 4; i++) assert.equal(await context(event, ctx), undefined);
+  assert.equal(sequence, 5);
+  await hooks.get("agent_end")!({}, ctx);
+  assert.equal(await context(event, ctx), undefined);
+  await hooks.get("before_agent_start")!({ messageType: "custom" }, ctx);
+  assert.equal(await context(event, ctx), undefined);
+  assert.equal(sequence, 5);
+});
+
+test("a late Studio inventory cannot follow a Pi session switch", async () => {
+  const hooks = await studioHooks();
+  let session = "first";
+  const ctx = {
+    hasUI: true,
+    sessionManager: { getSessionId: () => session, getCwd: () => "/project" },
+    ui: { input() {
+      session = "second";
+      return JSON.stringify({ data: [{ id: "notes", name: "Notes", view: "table", enabled: true }] });
+    } },
+  };
+  await hooks.get("before_agent_start")!({ messageType: "user" }, ctx);
+  assert.equal(await hooks.get("context")!({ messages: [{ role: "user", content: "hello" }] }, ctx), undefined);
+  assert.equal(session, "second");
+});
+
 type RequestHook = (event: { payload: unknown }, context: unknown) => unknown;
 
 async function prepareRequest(payload: Payload, api: string, provider = "test"): Promise<unknown> {

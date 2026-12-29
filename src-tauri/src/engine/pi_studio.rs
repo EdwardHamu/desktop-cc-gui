@@ -51,6 +51,7 @@ impl Binding {
 pub(crate) struct Bridge {
     pub(super) binding: Binding,
     auth: Auth,
+    retries: DraftRetries,
     app: tauri::AppHandle,
 }
 
@@ -61,9 +62,67 @@ struct Auth {
     sequence: u64,
 }
 
+// This state belongs to the single sequential reader, not to the model's
+// request. A parked Pi process can serve a new run in the same session.
+#[derive(Default)]
+struct DraftRetries {
+    run: String,
+    session: String,
+    failures: u8,
+}
+
+const MAX_RETRIES: u8 = 3;
+const RETRY_LIMIT: &str = "Draft repair limit reached. Stop and ask the user before a new run.";
+
+impl DraftRetries {
+    fn check(&mut self, run: &str, session: &str) -> Result<(), String> {
+        if self.run != run || self.session != session {
+            self.run = run.into();
+            self.session = session.into();
+            self.failures = 0;
+        }
+        if self.failures > MAX_RETRIES {
+            return Err(RETRY_LIMIT.into());
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, result: Result<Value, String>) -> Result<Value, String> {
+        match result {
+            Ok(data) => {
+                self.failures = 0;
+                Ok(data)
+            }
+            Err(error) => {
+                self.failures += 1;
+                if self.failures > MAX_RETRIES {
+                    Err(format!("{error}. {RETRY_LIMIT}"))
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+enum Tool {
+    #[default]
+    #[serde(rename = "ccgui_apps")]
+    Apps,
+    #[serde(rename = "ccgui_studio")]
+    Studio,
+    #[serde(rename = "ccgui_studio_context")]
+    Context,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Packet {
+    // Missing on the original ccgui_apps wire format. Never infer the tool
+    // from an action: catalog has different permissions in both protocols.
+    #[serde(default)]
+    tool: Tool,
     token: String,
     sequence: u64,
     session_id: String,
@@ -79,7 +138,12 @@ impl Auth {
         }
     }
 
-    fn accept(&mut self, body: &str, session: Option<&str>, binding: &Binding) -> Option<Value> {
+    fn accept(
+        &mut self,
+        body: &str,
+        session: Option<&str>,
+        binding: &Binding,
+    ) -> Option<(Tool, Value)> {
         let packet: Packet = serde_json::from_str(body).ok()?;
         if self.token != packet.token
             || packet.sequence <= self.sequence
@@ -89,13 +153,33 @@ impl Auth {
             return None;
         }
         self.sequence = packet.sequence;
-        // Validation of the app, its revision, tools and values is always
-        // delegated to agent_request, never to the desktop command.
-        match packet.request["action"].as_str()? {
-            "catalog" | "list" | "add" => Some(packet.request),
+        // Only the two Pi tools and a private read-only inventory, never desktop commands. The
+        // corresponding backend rechecks permissions and revisions in its DB.
+        match (packet.tool, packet.request["action"].as_str()?) {
+            (Tool::Context, "inventory") if packet.request == json!({"action":"inventory"}) => {
+                Some((Tool::Context, packet.request))
+            }
+            (Tool::Apps, "catalog" | "list" | "add")
+            | (
+                Tool::Studio,
+                "catalog" | "inspect" | "logs" | "history" | "verify" | "open" | "create"
+                | "update" | "validate" | "preview" | "test" | "diff" | "publish" | "rollback"
+                | "disable" | "enable" | "uninstall",
+            ) => Some((packet.tool, packet.request)),
             _ => None,
         }
     }
+}
+
+fn studio_result(action: &str, mut data: Value) -> Result<Value, String> {
+    if matches!(action, "catalog" | "inspect" | "logs" | "history") {
+        return Ok(json!({ "studio": 1, "action": action, "data": data }));
+    }
+    // Keep receipt fields (including diff.current and pending proposalId)
+    // at the top level, without copying any model-supplied request fields.
+    let receipt = data.as_object_mut().ok_or(UNAVAILABLE)?;
+    receipt.insert("studio".into(), json!(1));
+    Ok(data)
 }
 
 impl Bridge {
@@ -116,6 +200,7 @@ impl Bridge {
         Some(Self {
             binding,
             auth: Auth::fresh(),
+            retries: DraftRetries::default(),
             app,
         })
     }
@@ -126,32 +211,64 @@ impl Bridge {
         body: &str,
         session: Option<&str>,
     ) -> Result<Value, String> {
-        let request = self
+        let (tool, request) = self
             .auth
             .accept(body, session, &self.binding)
             .ok_or(UNAVAILABLE)?;
+        let action = request["action"].as_str().ok_or(UNAVAILABLE)?.to_owned();
+        let draft = tool == Tool::Studio && matches!(action.as_str(), "create" | "update");
+        if draft {
+            self.retries
+                .check(&ctx.core.run_id, session.ok_or(UNAVAILABLE)?)?;
+        }
         let db = ctx.core.db.clone().ok_or(UNAVAILABLE)?;
         let binding = self.binding.clone();
         let app = self.app.clone();
         let killed = Arc::clone(&ctx.killed);
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             if Binding::capture(&db, &binding.path).as_ref() != Some(&binding)
                 || killed.load(Ordering::SeqCst)
             {
                 return Err(UNAVAILABLE.into());
             }
-            let adding = request["action"] == "add";
-            let data =
-                crate::plugin_studio::agent_request(&db, &binding.path, &binding.id, request)?;
-            // Notify after commit, even if the reader is interrupted while
-            // the DB call runs. Never invite a duplicate add on emit failure.
-            if adding && app.emit("ccgui-studio-changed", ()).is_err() {
-                eprintln!("[studio] could not announce committed Pi add");
+            let (data, changed) = match tool {
+                Tool::Context => (
+                    crate::plugin_studio::studio_inventory(&db, &binding.path, &binding.id)?,
+                    false,
+                ),
+                Tool::Apps => (
+                    crate::plugin_studio::agent_request(&db, &binding.path, &binding.id, request)?,
+                    action == "add",
+                ),
+                Tool::Studio => {
+                    let data = crate::plugin_studio::developer_request(
+                        &db,
+                        &binding.path,
+                        &binding.id,
+                        request,
+                    )?;
+                    let changed = draft
+                        || matches!(
+                            action.as_str(),
+                            "publish" | "rollback" | "disable" | "enable" | "uninstall"
+                        );
+                    (studio_result(&action, data)?, changed)
+                }
+            };
+            // Announce both pending proposals and committed changes, even
+            // if interrupted. An emit failure must not invite duplicate writes.
+            if changed && app.emit("ccgui-studio-changed", ()).is_err() {
+                eprintln!("[studio] could not announce Pi workspace change");
             }
             Ok(data)
         })
         .await
-        .map_err(|_| "Workspace app request failed")?
+        .map_err(|_| "Workspace app request failed")?;
+        if draft {
+            self.retries.record(result)
+        } else {
+            result
+        }
     }
 }
 
@@ -286,7 +403,10 @@ mod tests {
             bad[field] = value;
             assert!(auth.accept(&bad.to_string(), session, &binding).is_none());
         }
-        assert_eq!(auth.accept(&raw, session, &binding), Some(request));
+        assert_eq!(
+            auth.accept(&raw, session, &binding),
+            Some((Tool::Apps, request))
+        );
         assert!(auth.accept(&raw, session, &binding).is_none());
         for (i, action) in [
             "catalog", "list", "remove", "apply", "enable", "rollback", "invoke",
@@ -301,6 +421,160 @@ mod tests {
                 auth.accept(&next.to_string(), session, &binding).is_some(),
                 matches!(action, "catalog" | "list")
             );
+        }
+    }
+
+    #[test]
+    fn studio_requires_authenticated_explicit_route_and_never_accepts_desktop_or_data_actions() {
+        let mut auth = Auth::fresh();
+        let binding = Binding {
+            path: "project".into(),
+            root: "root".into(),
+            id: "ws".into(),
+        };
+        let mut packet = json!({
+            "token":auth.token, "sequence":1, "sessionId":"sid", "cwd":"project",
+            "tool":"ccgui_studio", "request":{"action":"catalog"}
+        });
+        let session = Some("sid");
+        let raw = packet.to_string();
+        assert!(Auth::fresh().accept(&raw, session, &binding).is_none());
+        assert!(auth.accept(&raw, Some("other"), &binding).is_none());
+        for (key, value) in [
+            ("cwd", json!("other")),
+            ("tool", json!("desktop")),
+            ("tool", Value::Null),
+            ("runId", json!("spoofed")),
+        ] {
+            let mut bad = packet.clone();
+            bad[key] = value;
+            assert!(auth.accept(&bad.to_string(), session, &binding).is_none());
+        }
+        assert_eq!(
+            auth.accept(&raw, session, &binding),
+            Some((Tool::Studio, json!({"action":"catalog"})))
+        );
+        // Both tools share a single replay counter.
+        let mut replay = packet.clone();
+        replay.as_object_mut().unwrap().remove("tool");
+        assert!(auth
+            .accept(&replay.to_string(), session, &binding)
+            .is_none());
+        for action in [
+            "inspect",
+            "logs",
+            "history",
+            "verify",
+            "open",
+            "create",
+            "update",
+            "validate",
+            "preview",
+            "test",
+            "diff",
+            "publish",
+            "rollback",
+            "disable",
+            "enable",
+            "uninstall",
+        ] {
+            packet["sequence"] = json!(auth.sequence + 1);
+            packet["request"]["action"] = json!(action);
+            assert_eq!(
+                auth.accept(&packet.to_string(), session, &binding),
+                Some((Tool::Studio, packet["request"].clone()))
+            );
+        }
+        for action in [
+            "list",
+            "add",
+            "remove",
+            "development",
+            "policy",
+            "approve",
+            "reject",
+            "restore",
+            "discard",
+            "apply",
+            "invoke",
+        ] {
+            packet["sequence"] = json!(auth.sequence + 1);
+            packet["request"]["action"] = json!(action);
+            assert!(auth
+                .accept(&packet.to_string(), session, &binding)
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn inventory_is_private_and_cannot_be_used_for_other_actions() {
+        let mut auth = Auth::fresh();
+        let binding = Binding {
+            path: "project".into(),
+            root: "root".into(),
+            id: "ws".into(),
+        };
+        let mut packet = json!({
+            "token":auth.token, "sequence":1, "sessionId":"sid", "cwd":"project",
+            "tool":"ccgui_studio_context", "request":{"action":"inventory"}
+        });
+        let raw = packet.to_string();
+        assert!(auth.accept(&raw, Some("other"), &binding).is_none());
+        let session = Some("sid");
+        assert_eq!(
+            auth.accept(&raw, session, &binding),
+            Some((Tool::Context, json!({"action":"inventory"})))
+        );
+        assert!(auth.accept(&raw, session, &binding).is_none());
+        for request in [
+            json!({"action":"inventory","id":"other"}),
+            json!({"action":"publish"}),
+            json!({"action":"catalog"}),
+            json!({"action":"list"}),
+        ] {
+            packet["sequence"] = json!(auth.sequence + 1);
+            packet["request"] = request;
+            assert!(auth
+                .accept(&packet.to_string(), session, &binding)
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn studio_wraps_reads_but_preserves_receipts_for_cards() {
+        for action in ["catalog", "inspect", "logs", "history"] {
+            let data = json!([{"status":"pending","studio":0}]);
+            assert_eq!(
+                studio_result(action, data.clone()).unwrap(),
+                json!({"studio":1,"action":action,"data":data})
+            );
+        }
+        let pending = json!({"status":"pending","action":"publish","id":"notes","proposalId":"p"});
+        let mut expected = pending.clone();
+        expected["studio"] = json!(1);
+        assert_eq!(studio_result("publish", pending).unwrap(), expected);
+        let diff = json!({"status":"preview","action":"diff","id":"notes","current":null});
+        assert!(studio_result("diff", diff)
+            .unwrap()
+            .get("current")
+            .is_some());
+    }
+
+    #[test]
+    fn draft_repairs_allow_three_retries_then_reset_on_success_run_or_session_change() {
+        let mut retries = DraftRetries::default();
+        for (run, session) in [("r1", "s1"), ("r2", "s1"), ("r2", "s2")] {
+            retries.check(run, session).unwrap();
+            retries.record(Err("invalid".into())).unwrap_err();
+            retries.check(run, session).unwrap();
+            retries.record(Ok(json!({"status":"draft"}))).unwrap();
+            for attempt in 0..=3 {
+                retries.check(run, session).unwrap();
+                let error = retries.record(Err("invalid".into())).unwrap_err();
+                assert!(error.contains("invalid"));
+                assert_eq!(error.contains(RETRY_LIMIT), attempt == 3);
+            }
+            assert_eq!(retries.check(run, session).unwrap_err(), RETRY_LIMIT);
         }
     }
 

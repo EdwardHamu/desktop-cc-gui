@@ -12,6 +12,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod development;
+pub(crate) use development::{developer_request, studio_inventory};
+
 const MAX_APPS: usize = 16;
 const MAX_ROWS: usize = 500;
 const MAX_ROW_BYTES: usize = 512 * 1024;
@@ -29,7 +32,7 @@ const FORBIDDEN: &str = "studio_forbidden";
 const LIMIT: &str = "studio_limit";
 const STORAGE: &str = "studio_storage";
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Field {
     key: String,
@@ -38,7 +41,7 @@ struct Field {
     options: Option<Vec<String>>,
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Spec {
     id: String,
@@ -143,7 +146,7 @@ struct Definition {
     logs: Vec<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Row {
     id: String,
@@ -336,7 +339,7 @@ impl Store<'_> {
         Ok(())
     }
 
-    fn apply(&self, spec: Spec, revision: Value) -> Result<Value, String> {
+    fn apply(&self, spec: Spec, revision: Value, summary: &str) -> Result<Value, String> {
         // IMMEDIATE serializes the check and save, including across separate
         // processes. Data writes always build on the latest committed rows.
         self.conn
@@ -392,8 +395,7 @@ impl Store<'_> {
             }
             _ => return Err(REQUEST.into()),
         };
-        self.save(&mut app, "apply")?;
-        Ok(json!(app))
+        self.release(&mut app, "apply", summary)
     }
 }
 
@@ -442,6 +444,9 @@ fn desktop_request(db: &Db, workspace: &str, request: Value) -> Result<Value, St
     if !request.is_object() {
         return Err(REQUEST.into());
     }
+    if development::is_desktop_action(&request) {
+        return development::desktop(db, workspace, request);
+    }
     let request: DesktopRequest = serde_json::from_value(request).map_err(|_| REQUEST)?;
     enum Edit {
         Toggle(bool),
@@ -460,20 +465,10 @@ fn desktop_request(db: &Db, workspace: &str, request: Value) -> Result<Value, St
         }
         Apply { spec, revision } => {
             let spec = Spec::parse(spec)?;
-            return in_workspace(db, workspace, true, |store| store.apply(spec, revision));
+            return in_workspace(db, workspace, true, |store| store.apply(spec, revision, ""));
         }
         Uninstall { id, revision } => {
-            return in_workspace(db, workspace, true, |store| {
-                store.current(&id, &revision)?;
-                store
-                    .conn
-                    .execute(
-                        "DELETE FROM plugin_studio_apps WHERE workspace_id=?1 AND app_id=?2",
-                        params![store.workspace, id],
-                    )
-                    .map_err(storage)?;
-                Ok(Value::Null)
-            })
+            return in_workspace(db, workspace, true, |store| store.uninstall(&id, &revision))
         }
         Enable { id, revision } => (id, revision, Edit::Toggle(true)),
         Disable { id, revision } => (id, revision, Edit::Toggle(false)),
@@ -525,7 +520,14 @@ fn desktop_request(db: &Db, workspace: &str, request: Value) -> Result<Value, St
                 "rollback"
             }
         };
-        store.save(&mut app, event)?;
+        if event == "rollback" {
+            return store.release(&mut app, event, "");
+        }
+        if matches!(event, "remove" | "add") {
+            store.save(&mut app, event)?;
+        } else {
+            store.commit_version(&mut app, event, "")?;
+        }
         Ok(json!(app))
     })
 }
@@ -541,9 +543,19 @@ pub async fn studio_request(
         return Err(FORBIDDEN.into());
     }
     let db = Arc::clone(db.inner());
-    tauri::async_runtime::spawn_blocking(move || desktop_request(&db, &workspace_path, request))
-        .await
-        .map_err(|_| STORAGE.to_string())?
+    let notify = !matches!(
+        request["action"].as_str(),
+        Some("list" | "check" | "development" | "history")
+    );
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        desktop_request(&db, &workspace_path, request)
+    })
+    .await
+    .map_err(|_| STORAGE.to_string())??;
+    if notify && tauri::Emitter::emit(&window, "ccgui-studio-changed", ()).is_err() {
+        eprintln!("[studio] could not announce desktop changes");
+    }
+    Ok(result)
 }
 
 #[derive(Deserialize)]
@@ -611,6 +623,9 @@ pub(crate) fn agent_request(
 mod tests {
     use super::*;
     use crate::plugins::test_support::Scratch;
+
+    #[path = "development_tests.rs"]
+    mod lifecycle;
 
     fn spec() -> Value {
         json!({

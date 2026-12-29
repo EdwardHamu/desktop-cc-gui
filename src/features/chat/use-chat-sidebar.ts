@@ -494,10 +494,10 @@ export function useChatSidebar({
     useMissionStore.getState().openWorkbench();
     collapseSidebarOnMobile();
   }, [collapseSidebarOnMobile]);
-  // Sidebar 插件 nav entry（原生）：打开插件中心中心页签（市场 + 已安装管理）。
-  const handleOpenPlugins = useCallback(() => {
+  // 普通入口保留上次视图；顶部快捷按钮直接进入 AI 工作台。
+  const handleOpenPlugins = useCallback((view?: "studio") => {
     dismissCenterSurfaces();
-    usePluginHubStore.getState().openHub();
+    usePluginHubStore.getState().openHub(view);
     collapseSidebarOnMobile();
   }, [collapseSidebarOnMobile]);
   const handleReorderWorkspaces = useCallback(

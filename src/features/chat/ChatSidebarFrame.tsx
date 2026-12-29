@@ -73,7 +73,7 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
   /** 新建浏览器 nav entry (desktop only; omitted in web-access mode). */
   onNewBrowser?: () => void;
   /** 插件入口（原生插件中心中心页签）。 */
-  onOpenPlugins?: () => void;
+  onOpenPlugins?: (view?: "studio") => void;
   /** 任务工作台入口（原生中心页签）。 */
   onOpenMission?: () => void;
   onReorderWorkspaces: (orderedIds: string[]) => void;

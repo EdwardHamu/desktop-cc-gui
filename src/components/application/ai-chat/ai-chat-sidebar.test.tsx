@@ -54,6 +54,29 @@ afterEach(async () => {
   node.remove();
 });
 
+it.each([false, true])("opens Studio from the desktop header only (flat=%s)", async (flat) => {
+  const open = vi.fn();
+  const renderSidebar = () => act(async () => {
+    root.render(<AiChatSidebar key={platform.isWeb ? "web" : "desktop"} flat={flat} onOpenPlugins={open} />);
+  });
+  const studio = () => node.querySelector<HTMLButtonElement>('button[aria-label="studioEntry.tab"]');
+  await renderSidebar();
+  expect(studio()).toBeNull();
+  platform.isWeb = false;
+  try {
+    await renderSidebar();
+    const button = studio()!;
+    expect(button.title).toBe("studioEntry.tab");
+    expect(button.nextElementSibling?.getAttribute("aria-label")).toBe("chat.searchSessions");
+    act(() => button.click());
+    expect(open).toHaveBeenCalledExactlyOnceWith("studio");
+    act(() => node.querySelector<HTMLButtonElement>('button[aria-label="plugins.hub.title"]')!.click());
+    expect(open).toHaveBeenLastCalledWith();
+  } finally {
+    platform.isWeb = true;
+  }
+});
+
 /** The row body is the toggle button carrying aria-expanded + the label. */
 function rowFor(label: string): HTMLElement {
   const rows = [...node.querySelectorAll<HTMLElement>("button[aria-expanded]")];

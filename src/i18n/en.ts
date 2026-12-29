@@ -1,8 +1,10 @@
 import type { Messages } from "./zh";
 
+import { studioCardTranslations } from "@/features/chat/components/studio-card-i18n";
 import { studioTranslations } from "@/features/plugins/studio/translations";
 
 export const en: Messages = {
+  studioCard: studioCardTranslations.en,
   pluginsStudio: studioTranslations.en,
   studioEntry: {
     tab: "AI Studio",
@@ -2093,6 +2095,7 @@ export const en: Messages = {
     stateFailed: "Failed to load",
     stateIncompatible: "Incompatible",
     hub: {
+      shortcuts: "Plugin shortcuts",
       collapseEntries: "Collapse plugin entries",
       expandEntries: "Expand plugin entries",
       dragEntry: "Drag to reorder: {{name}}",

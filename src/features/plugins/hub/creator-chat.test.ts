@@ -92,6 +92,12 @@ describe("creator chat entry", () => {
     expect(state.active?.workspacePath).toBe(WORKSPACE.path);
     const draft = Object.values(state.drafts)[0];
     expect(draft).toContain("ccgui-app");
+    expect(draft).toContain("ccgui_studio catalog");
+    expect(draft).toContain("If pending");
+    expect(draft).toContain("clarify ambiguous matches");
+    expect(draft).toContain("verified:true");
+    expect(draft).toContain("call verify once with the returned id and revision");
+    expect(draft).toContain("applied but unverified");
     expect(draft).toContain('"id":"reading"');
     expect(startStudioChat(WORKSPACE.path)).toBe(false);
     expect(useChatStore.getState().drafts).toEqual(state.drafts);

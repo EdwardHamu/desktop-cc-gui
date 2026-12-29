@@ -26,6 +26,43 @@ export function Permissions({ spec }: { spec: StudioSpec }) {
   );
 }
 
+export function SpecDiff({ spec, previous, full }: { spec: StudioSpec; previous?: StudioSpec; full?: boolean }) {
+  const { t } = useTranslation();
+  const keys = ["name", "description", "view", "fields", "tools"] as const;
+  const changes = keys.filter((key) => JSON.stringify(previous?.[key]) !== JSON.stringify(spec[key]));
+  return !previous || full ? (
+    <div>
+      <h3 className="mb-1 font-medium">{t(previous ? "pluginsStudio.after" : "pluginsStudio.newApp")}</h3>
+      <pre className="rounded-lg bg-text-primary/5 p-3 whitespace-pre-wrap wrap-anywhere">
+        {JSON.stringify(spec, null, 2)}
+      </pre>
+    </div>
+  ) : changes.length === 0 ? (
+    <p>{t("pluginsStudio.sameSpec")}</p>
+  ) : (
+    <table className="w-full table-fixed text-left">
+      <thead>
+        <tr>
+          <th scope="col" className="p-2 font-medium">{t("pluginsStudio.before")}</th>
+          <th scope="col" className="p-2 font-medium">{t("pluginsStudio.after")}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {changes.map((key) => (
+          <tr key={key} className="border-t border-text-primary/10 align-top">
+            {[previous, spec].map((source, index) => (
+              <td key={index} className="p-2 even:bg-text-primary/5">
+                <code className="text-text-secondary">{key}</code>
+                <pre className="whitespace-pre-wrap wrap-anywhere">{JSON.stringify(source[key], null, 2)}</pre>
+              </td>
+            ))}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
 export function StudioReview({ review, workspacePath, stale, onCancel, onConfirm }: {
   review: Review;
   workspacePath: string;
@@ -37,8 +74,6 @@ export function StudioReview({ review, workspacePath, stale, onCancel, onConfirm
   const { action, current, spec } = review;
   const title = t(`pluginsStudio.${action}`);
   const previous = current?.spec;
-  const keys = ["name", "description", "view", "fields", "tools"] as const;
-  const changes = keys.filter((key) => JSON.stringify(previous?.[key]) !== JSON.stringify(spec[key]));
   return (
     <ModalShell
       label={title}
@@ -57,37 +92,7 @@ export function StudioReview({ review, workspacePath, stale, onCancel, onConfirm
           <>
             <p>{t("pluginsStudio.scope")}</p>
             <Permissions spec={spec} />
-            {!previous || action === "enable" ? (
-              <div>
-                <h3 className="mb-1 font-medium">{t(previous ? "pluginsStudio.after" : "pluginsStudio.newApp")}</h3>
-                <pre className="rounded-lg bg-text-primary/5 p-3 whitespace-pre-wrap wrap-anywhere">
-                  {JSON.stringify(spec, null, 2)}
-                </pre>
-              </div>
-            ) : changes.length === 0 ? (
-              <p>{t("pluginsStudio.sameSpec")}</p>
-            ) : (
-              <table className="w-full table-fixed text-left">
-                <thead>
-                  <tr>
-                    <th scope="col" className="p-2 font-medium">{t("pluginsStudio.before")}</th>
-                    <th scope="col" className="p-2 font-medium">{t("pluginsStudio.after")}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {changes.map((key) => (
-                    <tr key={key} className="border-t border-text-primary/10 align-top">
-                      {[previous, spec].map((source, index) => (
-                        <td key={index} className="p-2 even:bg-text-primary/5">
-                          <code className="text-text-secondary">{key}</code>
-                          <pre className="whitespace-pre-wrap wrap-anywhere">{JSON.stringify(source[key], null, 2)}</pre>
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
+            <SpecDiff spec={spec} previous={previous} full={action === "enable"} />
           </>
         )}
       </div>

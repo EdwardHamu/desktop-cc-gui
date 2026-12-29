@@ -18,7 +18,7 @@
  */
 
 export * from "./manifest";
-export type { StudioSpec, StudioField } from "./studio";
+export type { StudioSpec, StudioField, StudioDevelopmentRequest } from "./studio";
 export * from "./permissions";
 export * from "./version";
 export * from "./registry";

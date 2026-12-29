@@ -174,7 +174,7 @@ export const AiChatSidebar = memo(function AiChatSidebar({
   /** 新建浏览器 nav entry (desktop only): open a browser tab. */
   onNewBrowser?: () => void;
   /** 插件 nav entry: open the native plugin hub center tab. */
-  onOpenPlugins?: () => void;
+  onOpenPlugins?: (view?: "studio") => void;
   /** 任务工作台入口（原生中心页签；替换原「自动化」占位项）。 */
   onOpenMission?: () => void;
   onOpenSettings?: () => void;
@@ -183,6 +183,7 @@ export const AiChatSidebar = memo(function AiChatSidebar({
 } = {}) {
   const { t } = useTranslation();
   const { searchOpen, openSearch, closeSearch } = useSearchPalette();
+  const onOpenStudio = !isWeb && onOpenPlugins ? () => onOpenPlugins("studio") : undefined;
   const { collapsedGroups, toggleGroup } = useCollapsedGroups();
   const topLevelRepos = useMemo(
     () => (sections ? sections.flatMap((section) => section.repos) : repos),
@@ -237,14 +238,13 @@ export const AiChatSidebar = memo(function AiChatSidebar({
         className,
       )}
     >
-      {!flat && <SidebarDragStrip onClose={onClose} onOpenSearch={openSearch} />}
+      {!flat && <SidebarDragStrip onClose={onClose} onOpenSearch={openSearch} onOpenStudio={onOpenStudio} />}
       <div className="flex min-h-0 w-full flex-1 flex-col gap-3 p-3">
-        {flat && <SidebarBrandRow onOpenSearch={openSearch} />}
+        {flat && <SidebarBrandRow onOpenSearch={openSearch} onOpenStudio={onOpenStudio} />}
 
         <SidebarPrimaryNav
           onNewSession={onNewSession}
           onNewBrowser={onNewBrowser}
-          onOpenPlugins={onOpenPlugins}
           onOpenMission={onOpenMission}
         />
 
@@ -309,7 +309,7 @@ export const AiChatSidebar = memo(function AiChatSidebar({
             </div>
           </div>
         </div>
-        <SidebarFooter onOpenSettings={onOpenSettings} />
+        <SidebarFooter onOpenSettings={onOpenSettings} onOpenPlugins={() => onOpenPlugins?.()} />
       </div>
 
       <SessionSearchPalette

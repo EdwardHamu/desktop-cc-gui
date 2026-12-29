@@ -1,6 +1,8 @@
+import { studioCardTranslations } from "@/features/chat/components/studio-card-i18n";
 import { studioTranslations } from "@/features/plugins/studio/translations";
 
 export const zh = {
+  studioCard: studioCardTranslations.zh,
   pluginsStudio: studioTranslations.zh,
   studioEntry: {
     tab: "AI 工作台",
@@ -2024,6 +2026,7 @@ export const zh = {
     stateFailed: "加载失败",
     stateIncompatible: "版本不兼容",
     hub: {
+      shortcuts: "插件快捷入口",
       collapseEntries: "折叠插件入口",
       expandEntries: "展开插件入口",
       dragEntry: "拖拽排序：{{name}}",

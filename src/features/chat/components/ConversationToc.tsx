@@ -10,27 +10,17 @@ import { prefersReducedMotion } from "./use-scroll-follow";
 type ConversationTocProps = {
   turns: readonly Pick<AnchorRow, "id" | "text">[];
   activeTurnId: string | null;
+  searchOpen: boolean;
   onJumpToTurn: (id: string, behavior: ScrollBehavior) => void;
 };
 
 export const ConversationToc = memo(function ConversationToc(props: ConversationTocProps) {
   const visible = useTimelineVisible();
-  if (props.turns.length < MIN_CONVERSATION_TURNS) return null;
-
-  // Keep the gutter stable as the active number changes and while a kept
-  // timeline is hidden, so its virtual rows retain the same wrapping.
-  const countWidth = 2 * String(props.turns.length).length + 1;
-  return (
-    <div
-      className="pointer-events-none order-last z-10 shrink-0 pt-3 pr-3 text-caption-1-medium tabular-nums"
-      style={{ width: `calc(3.25rem + ${countWidth}ch)` }}
-    >
-      {visible && <TurnDirectory {...props} />}
-    </div>
-  );
+  if (!visible || props.turns.length < MIN_CONVERSATION_TURNS) return null;
+  return <TurnDirectory {...props} />;
 });
 
-function TurnDirectory({ turns, activeTurnId, onJumpToTurn }: ConversationTocProps) {
+function TurnDirectory({ turns, activeTurnId, searchOpen, onJumpToTurn }: ConversationTocProps) {
   const { t } = useTranslation();
   const panelId = useId();
   const progressId = `${panelId}-progress`;
@@ -93,6 +83,11 @@ function TurnDirectory({ turns, activeTurnId, onJumpToTurn }: ConversationTocPro
     <nav
       ref={navRef}
       aria-label={label}
+      className={cx(
+        // Anchor the panel to the timeline, not to the variable-width pill.
+        "pointer-events-none absolute inset-x-0 bottom-0 z-10 text-caption-1-medium tabular-nums",
+        searchOpen ? "top-14" : "top-0",
+      )}
       onPointerLeave={(event) => {
         if (expanded && event.pointerType === "mouse") close();
       }}
@@ -115,7 +110,7 @@ function TurnDirectory({ turns, activeTurnId, onJumpToTurn }: ConversationTocPro
           if (event.currentTarget.matches(":focus-visible")) preview();
         }}
         onClick={() => mode === "activated" ? close() : setMode("activated")}
-        className="pointer-events-auto flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-full border border-separator-border/80 bg-background-primary-default/90 px-2 py-1.5 text-text-secondary shadow-xs backdrop-blur-sm hover:text-text-primary focus-visible:outline-2 focus-visible:outline-border-focus-ring"
+        className="pointer-events-auto absolute top-3 right-3 flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-separator-border/80 bg-background-primary-default/90 px-2 py-1.5 text-text-secondary shadow-xs backdrop-blur-sm hover:text-text-primary focus-visible:outline-2 focus-visible:outline-border-focus-ring"
       >
         <List className="size-3.5 shrink-0" aria-hidden />
         <span id={progressId} className="whitespace-nowrap">{progress}</span>
