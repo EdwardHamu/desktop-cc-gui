@@ -1,4 +1,6 @@
-//! `ccgui-preview://` — file protocol behind the HTML preview tab.
+//! `ccgui-preview://` — file previews and isolated, in-memory Studio runs.
+//! `/studio/<token>/index.html` never resolves a directory. Only the main
+//! webview can consume the single-use response, under its own sandbox CSP.
 //!
 //! Tauri's asset protocol encodes a whole absolute path into a single URL
 //! segment (`asset://localhost/%2FUsers%2F…%2Findex.html`), so a document
@@ -31,6 +33,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::http::{header, Method, Request, Response, StatusCode};
@@ -58,6 +61,139 @@ const PREVIEW_CSP: &str = "default-src 'none'; \
     media-src 'self' ccgui-preview: http://ccgui-preview.localhost data: blob:; \
     worker-src 'self' ccgui-preview: http://ccgui-preview.localhost blob:; \
     connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'";
+
+// A Studio run is one UTF-8 document, not a grant to any directory. Never
+// let a missing/expired Studio URL fall back to file protocol handling.
+pub(crate) const MAX_STUDIO_HTML_BYTES: usize = 10 * 1024 * 1024;
+// A cancelled navigation may leave an unclaimed document until expiry.
+const MAX_PENDING_STUDIO_BYTES: usize = 2 * MAX_STUDIO_HTML_BYTES;
+const MAX_STUDIO_RUNS: usize = 16;
+const STUDIO_TTL: Duration = Duration::from_secs(60);
+const STUDIO_CSP: &str = "sandbox allow-scripts; default-src 'none'; \
+    script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+    img-src data: blob:; font-src data: blob:; media-src data: blob:; \
+    connect-src 'none'; frame-src 'none'; worker-src 'none'; \
+    form-action 'none'; base-uri 'none'; object-src 'none'";
+
+struct StudioRun {
+    token: String,
+    issued: Instant,
+    html: Box<str>,
+}
+
+struct StudioRuns(VecDeque<StudioRun>);
+
+impl StudioRuns {
+    fn expire(&mut self, now: Instant) {
+        self.0
+            .retain(|run| now.duration_since(run.issued) < STUDIO_TTL);
+    }
+
+    fn issue(&mut self, html: String, now: Instant) -> Option<String> {
+        if html.len() > MAX_STUDIO_HTML_BYTES {
+            return None;
+        }
+        self.enqueue(html, now)
+    }
+
+    fn enqueue(&mut self, html: String, now: Instant) -> Option<String> {
+        self.expire(now);
+        let mut bytes = self.0.iter().map(|run| run.html.len()).sum::<usize>() + html.len();
+        while self.0.len() >= MAX_STUDIO_RUNS || bytes > MAX_PENDING_STUDIO_BYTES {
+            bytes -= self.0.pop_front()?.html.len();
+        }
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        self.0.push_back(StudioRun {
+            token: token.clone(),
+            issued: now,
+            html: html.into_boxed_str(),
+        });
+        Some(token)
+    }
+
+    fn take(&mut self, token: &str, now: Instant) -> Option<Box<str>> {
+        self.expire(now);
+        let index = self.0.iter().position(|run| run.token == token)?;
+        self.0.remove(index).map(|run| run.html)
+    }
+}
+
+static STUDIO_RUNS: parking_lot::Mutex<StudioRuns> =
+    parking_lot::Mutex::new(StudioRuns(VecDeque::new()));
+
+pub(crate) fn issue_studio_preview(html: String) -> Option<String> {
+    STUDIO_RUNS.lock().issue(html, Instant::now())
+}
+
+const COLLAB_SDK: &str = include_str!("studio_web_sdk.js");
+
+/// Only the authorized saved-page run path calls this. Keep the original
+/// source quota; count the injected bytes against the pending queue instead.
+pub(crate) fn issue_collab_preview(html: String, nonce: &str) -> Option<String> {
+    let html = collab_document(html, nonce)?;
+    STUDIO_RUNS.lock().enqueue(html, Instant::now())
+}
+
+fn collab_document(mut html: String, nonce: &str) -> Option<String> {
+    if html.len() > MAX_STUDIO_HTML_BYTES
+        || !matches!(nonce.len(), 32 | 36)
+        || uuid::Uuid::parse_str(nonce).is_err()
+    {
+        return None;
+    }
+    // Execute before any page script, but leave a leading doctype in place
+    // (inserting before it would switch standards-mode pages to quirks mode).
+    let start = html.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n', '\x0c']);
+    let offset = if start
+        .get(..9)
+        .is_some_and(|s| s.eq_ignore_ascii_case("<!doctype"))
+    {
+        start
+            .find('>')
+            .map_or(0, |i| html.len() - start.len() + i + 1)
+    } else {
+        0
+    };
+    let script = format!(r#"<script data-run="{nonce}">{COLLAB_SDK}</script>"#);
+    html.insert_str(offset, &script);
+    Some(html)
+}
+
+fn studio_response(
+    request: &Request<Vec<u8>>,
+    label: &str,
+    runs: &parking_lot::Mutex<StudioRuns>,
+) -> Response<Vec<u8>> {
+    let builder = secured(Response::builder(), STUDIO_CSP).header("x-dns-prefetch-control", "off");
+    let token = request
+        .uri()
+        .path()
+        .strip_prefix("/studio/")
+        .and_then(|path| path.strip_suffix("/index.html"))
+        .filter(|token| token.len() == TOKEN_LEN);
+    let html = token
+        .filter(|_| {
+            label == "main"
+                && request.method() == Method::GET
+                && request.uri().query().is_none()
+                && !request
+                    .headers()
+                    .get("sec-fetch-dest")
+                    .is_some_and(|dest| dest != "iframe")
+        })
+        .and_then(|token| runs.lock().take(token, Instant::now()));
+    match html {
+        Some(html) => builder
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::CONTENT_LENGTH, html.len())
+            .body(String::from(html).into_bytes()),
+        None => builder
+            .status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(Vec::new()),
+    }
+    .expect("static studio preview response")
+}
 
 /// Token → canonical directory, oldest first.
 struct Roots {
@@ -289,9 +425,12 @@ fn parse_single_range(value: &str, len: u64) -> Option<(u64, u64)> {
 }
 
 /// Headers every preview response carries, error pages included.
-fn secured(builder: tauri::http::response::Builder) -> tauri::http::response::Builder {
+fn secured(
+    builder: tauri::http::response::Builder,
+    csp: &'static str,
+) -> tauri::http::response::Builder {
     builder
-        .header(header::CONTENT_SECURITY_POLICY, PREVIEW_CSP)
+        .header(header::CONTENT_SECURITY_POLICY, csp)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::REFERRER_POLICY, "no-referrer")
         // Drafts are edited and refreshed in place; never replay a stale copy.
@@ -300,7 +439,7 @@ fn secured(builder: tauri::http::response::Builder) -> tauri::http::response::Bu
 
 fn error_response(status: StatusCode, message: &str) -> Response<Vec<u8>> {
     eprintln!("[preview] {message}");
-    secured(Response::builder())
+    secured(Response::builder(), PREVIEW_CSP)
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(message.as_bytes().to_vec())
@@ -338,7 +477,7 @@ fn handle<F: Fn(&str) -> Option<PathBuf>>(
         }
     };
     let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
-    let builder = secured(Response::builder())
+    let builder = secured(Response::builder(), PREVIEW_CSP)
         .header(header::CONTENT_TYPE, mime_for(&path))
         .header(header::ACCEPT_RANGES, "bytes");
 
@@ -384,7 +523,15 @@ fn handle<F: Fn(&str) -> Option<PathBuf>>(
 }
 
 pub(crate) fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
-    builder.register_asynchronous_uri_scheme_protocol(PROTOCOL, |_context, request, responder| {
+    builder.register_asynchronous_uri_scheme_protocol(PROTOCOL, |context, request, responder| {
+        if request.uri().path().starts_with("/studio/") {
+            responder.respond(studio_response(
+                &request,
+                context.webview_label(),
+                &STUDIO_RUNS,
+            ));
+            return;
+        }
         // Off the webview thread: file reads are blocking, and drafts can pull
         // in media along with their stylesheets.
         tauri::async_runtime::spawn(async move {
@@ -406,6 +553,133 @@ mod tests {
             .uri(uri_path)
             .body(Vec::new())
             .unwrap()
+    }
+
+    #[test]
+    fn studio_only_serves_one_main_frame_get_without_any_file_grant() {
+        let runs = parking_lot::Mutex::new(StudioRuns(VecDeque::new()));
+        let html = "<script>/* 中文 */</script>";
+        let token = runs.lock().issue(html.into(), Instant::now()).unwrap();
+        let url = format!("/studio/{token}/index.html");
+        assert!(parse_request_path(&url).is_none());
+        assert!(ROOTS.lock().lookup(&token).is_none());
+        let mut head = get(&url);
+        *head.method_mut() = Method::HEAD;
+        let mut script = get(&url);
+        script
+            .headers_mut()
+            .insert("sec-fetch-dest", "script".parse().unwrap());
+        for (req, label) in [
+            (get(&url), "settings"),
+            (get(&format!("{url}?unused")), "main"),
+            (get(&format!("/studio/{token}/draft.css")), "main"),
+            (get(&format!("/studio/{token}/../index.html")), "main"),
+            (head, "main"),
+            (script, "main"),
+        ] {
+            let denied = studio_response(&req, label, &runs);
+            assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+            assert!(denied.body().is_empty());
+        }
+        let response = studio_response(&get(&url), "main", &runs);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.body().as_slice(), html.as_bytes());
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        let replay = studio_response(&get(&url), "main", &runs);
+        assert_eq!(replay.status(), StatusCode::NOT_FOUND);
+        for response in [response, replay] {
+            let headers = response.headers();
+            assert!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+            assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+            let policy = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+            assert_eq!(
+                policy.split("; ").collect::<Vec<_>>(),
+                [
+                    "sandbox allow-scripts",
+                    "default-src 'none'",
+                    "script-src 'unsafe-inline'",
+                    "style-src 'unsafe-inline'",
+                    "img-src data: blob:",
+                    "font-src data: blob:",
+                    "media-src data: blob:",
+                    "connect-src 'none'",
+                    "frame-src 'none'",
+                    "worker-src 'none'",
+                    "form-action 'none'",
+                    "base-uri 'none'",
+                    "object-src 'none'",
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn collab_injects_only_into_the_single_use_copy_before_page_scripts() {
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let prefix = "\u{feff} \n<!DoCtYpe html>";
+        let page = "<html><script>window.ccgui.state.get()</script></html>";
+        let html = format!("{prefix}{page}");
+        let token = issue_collab_preview(html.clone(), &nonce).unwrap();
+        let request = get(&format!("/studio/{token}/index.html"));
+        let response = studio_response(&request, "main", &STUDIO_RUNS);
+        assert_eq!(
+            response.headers()[header::CONTENT_SECURITY_POLICY],
+            STUDIO_CSP
+        );
+        let rendered = String::from_utf8(response.into_body()).unwrap();
+        assert_eq!(
+            rendered,
+            format!(r#"{prefix}<script data-run="{nonce}">{COLLAB_SDK}</script>{page}"#)
+        );
+        assert!(!COLLAB_SDK.to_ascii_lowercase().contains("</script"));
+        assert_eq!(
+            studio_response(&request, "main", &STUDIO_RUNS).status(),
+            StatusCode::NOT_FOUND
+        );
+        let plain = issue_studio_preview(html.clone()).unwrap();
+        assert_eq!(
+            &*STUDIO_RUNS.lock().take(&plain, Instant::now()).unwrap(),
+            html
+        );
+    }
+
+    #[test]
+    fn collab_preserves_the_source_quota_and_rejects_unsafe_nonces() {
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        assert!(issue_collab_preview(String::new(), &"\"".repeat(32)).is_none());
+        assert!(issue_collab_preview("x".repeat(MAX_STUDIO_HTML_BYTES + 1), &nonce).is_none());
+        let run = collab_document("x".repeat(MAX_STUDIO_HTML_BYTES), &nonce).unwrap();
+        assert!(run.starts_with("<script data-run="));
+        assert!(run.ends_with('x'));
+        assert!(run.len() > MAX_STUDIO_HTML_BYTES);
+    }
+
+    #[test]
+    fn studio_caps_pending_bytes_and_count_and_expires_even_without_new_issues() {
+        let mut runs = StudioRuns(VecDeque::new());
+        let now = Instant::now();
+        assert!(runs
+            .issue("x".repeat(MAX_STUDIO_HTML_BYTES + 1), now)
+            .is_none());
+        let full = "x".repeat(10 * 1024 * 1024);
+        let oldest = runs.issue(full.clone(), now).unwrap();
+        let next = runs.issue(full, now).unwrap();
+        let first = runs.issue("a".into(), now).unwrap();
+        assert!(runs.take(&oldest, now).is_none());
+        assert_eq!(runs.take(&next, now).unwrap().len(), MAX_STUDIO_HTML_BYTES);
+        let mut last = String::new();
+        for _ in 0..MAX_STUDIO_RUNS {
+            last = runs.issue("same html".into(), now).unwrap();
+        }
+        assert_eq!(runs.0.len(), MAX_STUDIO_RUNS);
+        assert!(runs.take(&first, now).is_none());
+        assert!(runs.take(&last, now + STUDIO_TTL).is_none());
+        assert!(runs.0.is_empty());
     }
 
     /// The frontend contract (`previewUrl`): the token, then each segment

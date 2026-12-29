@@ -1,10 +1,16 @@
 import { studioCardTranslations } from "@/features/chat/components/studio-card-i18n";
 import { studioTranslations } from "@/features/plugins/studio/translations";
+import { webChatTranslations } from "@/features/plugins/studio/web-chat-i18n";
+import { webTranslations } from "@/features/plugins/studio/web-translations";
 
 export const zh = {
+  webChat: webChatTranslations.zh,
+  studioWeb: webTranslations.zh,
   studioCard: studioCardTranslations.zh,
   pluginsStudio: studioTranslations.zh,
   studioEntry: {
+    webCreate: "请为 AI 工作台设计并实现一个独立交互网页，布局和交互由你自由设计。",
+    webEdit: "请根据我的需求修改下面的 AI 工作台网页，返回完整网页。",
     tab: "AI 工作台",
     preview: "在工作台预览",
     workspace: "插件工作区",
@@ -405,7 +411,7 @@ export const zh = {
     planUsageLimits: "套餐用量上限",
     managePlan: "管理套餐",
     confirmDeleteSession: "确定删除该会话？原生会话文件将被删除。",
-    confirmRemoveWorkspace: "确定移除该工作区？同时删除此工作区的 AI 工作台应用及其记录，不删除磁盘上的项目文件。",
+    confirmRemoveWorkspace: "确定移除该工作区？同时删除此工作区在 AI 工作台保存的网页、数据应用及其记录，不删除磁盘上的项目文件。",
     setWorkspaceAlias: "设置别名",
     workspaceAliasTitle: "设置工作区别名",
     workspaceAliasPlaceholder: "例如：支付后端",

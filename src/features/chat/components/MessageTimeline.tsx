@@ -6,7 +6,7 @@ import { useTranslation } from "react-i18next";
 import { isWeb } from "@/lib/platform";
 import { dismissCenterSurfaces } from "../center-surfaces";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
-import { studioBlock } from "@/features/plugins/studio/delivery";
+import { studioDelivery } from "@/features/plugins/studio/delivery";
 import Copy from "lucide-react/dist/esm/icons/copy";
 import FileDown from "lucide-react/dist/esm/icons/file-down";
 import Check from "lucide-react/dist/esm/icons/check";
@@ -567,7 +567,10 @@ function MessageActions({
   onFork: () => void;
 }) {
   const { t } = useTranslation();
-  const draft = !isWeb && !live && saveDirectory ? studioBlock(text) : null;
+  const draft = useMemo(
+    () => !isWeb && !live && saveDirectory && !/^[\\/]{2}/.test(saveDirectory) ? studioDelivery(text) : null,
+    [live, saveDirectory, text],
+  );
   return (
     <div className="flex items-center gap-0.5">
       <CopyButton text={text} disabled={live} />
@@ -580,10 +583,12 @@ function MessageActions({
           className="chat-glass-surface relative cursor-pointer rounded-lg border border-separator-border px-2 py-1 text-caption-1-medium text-text-secondary hover:text-text-primary"
           onClick={() => {
             dismissCenterSurfaces();
-            usePluginHubStore.getState().openDraft(saveDirectory, draft);
+            const { openDraft } = usePluginHubStore.getState();
+            if (draft.kind === "web") openDraft(saveDirectory, draft.text, "web");
+            else openDraft(saveDirectory, draft.text);
           }}
         >
-          {t("studioEntry.preview")}
+          {draft.kind === "web" ? t("studioWeb.import") : t("studioEntry.preview")}
         </button>
       )}
       {showFork && (

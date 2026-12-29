@@ -8,6 +8,8 @@ import { useScopedSession } from "../split/session-scope";
 import { useChatStore } from "../store";
 import { studioCardTranslations } from "./studio-card-i18n";
 import type { ProcessItem } from "./timeline-rows";
+import { webCardLabels } from "./web-card-i18n";
+import { hasWebPanel, useWebPanel } from "./web-review-panel";
 
 type Action = keyof typeof studioCardTranslations.en.actions;
 type Progress = {
@@ -21,8 +23,12 @@ type Progress = {
   autoVerified?: boolean;
 };
 
+function isWebTool(item: ProcessItem) {
+  return item.text === "ccgui_web" || item.text.startsWith("ccgui_web · ");
+}
+
 export function isStudioTool(item: ProcessItem): boolean {
-  return item.type === "tool" && (item.text === "ccgui_studio" || item.text.startsWith("ccgui_studio · "));
+  return item.type === "tool" && (item.text === "ccgui_studio" || item.text.startsWith("ccgui_studio · ") || isWebTool(item));
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -150,6 +156,123 @@ function StudioLinks({ progress, workspacePath }: { progress: Progress; workspac
   );
 }
 
+const cardClass = "chat-glass-surface relative my-1.5 flex min-w-0 flex-col items-start gap-2 rounded-xl border border-separator-border p-3 text-body-2-regular text-text-secondary";
+
+type Review = { grantId: string; operationId: string };
+const webChanges = ["patch", "receipt", "create", "edit", "rollback", "publish"] as const;
+type WebProgress = {
+  action?: typeof webChanges[number];
+  error?: "studio_conflict" | "studio_forbidden" | "studio_limit" | "studio_invalid_request";
+  status: "pending" | "applied" | "rejected" | "unknown" | "draft" | "failed";
+  id?: string;
+  name?: string;
+  revision?: string;
+  stateRev?: number;
+  keys?: string[];
+  review?: Review;
+};
+
+function webLabel(value: unknown) {
+  const label = token(value);
+  return label && !/[<>\r\n]/.test(label) ? label : undefined;
+}
+
+function webProgress({ result, args }: ProcessItem): WebProgress | undefined {
+  // Error messages can include the source being edited. Never copy them into the card.
+  const text = resultText(result);
+  if (record(result)?.isError === true) {
+    const error = text === "studio_conflict" || text === "studio_forbidden" || text === "studio_limit"
+      || text === "studio_invalid_request" ? text : undefined;
+    return { status: "failed", error };
+  }
+  // Avoid parsing large source and state reads. Input can veto a receipt, never supply its fields.
+  const input = record(args);
+  if (!text || (input?.action !== undefined && !webChanges.some(action => action === input.action))) return;
+  let body;
+  try {
+    body = record(JSON.parse(text));
+  } catch {
+    return;
+  }
+  if (body?.web !== 1) return;
+  const { action, status, stateRev, keys } = body;
+  const id = webLabel(body.id);
+  const grantId = token(body.grantId);
+  if (!id || !grantId) return;
+  if (input?.action !== undefined && input.action !== action) return;
+  if (input?.grantId !== undefined && input.grantId !== grantId) return;
+  const page = { id, name: webLabel(body.name), revision: webLabel(body.revision) ?? webLabel(body.baseRevision) };
+  switch (action) {
+    case "patch": case "receipt": {
+      const operationId = token(body.operationId);
+      if (!operationId || (input?.operationId !== undefined && input.operationId !== operationId)) return;
+      if (status !== "pending" && status !== "applied" && status !== "rejected" && status !== "unknown") return;
+      if (stateRev !== undefined && (typeof stateRev !== "number" || !Number.isSafeInteger(stateRev) || stateRev < 0)) return;
+      if (keys !== undefined && (!Array.isArray(keys) || !keys.every(key => typeof key === "string"))) return;
+      return {
+        ...page, action, status, stateRev, keys,
+        review: status === "pending" || status === "applied" ? { grantId, operationId } : undefined,
+      };
+    }
+    case "create": case "edit": case "rollback":
+      if (status === "draft" && token(body.draftId)) return { ...page, action, status };
+      return;
+    case "publish": {
+      const proposalId = token(body.proposalId);
+      if (status === "pending" && proposalId) {
+        return { ...page, action, status, review: { grantId, operationId: proposalId } };
+      }
+    }
+  }
+}
+
+function ReviewButton({ review, label }: { review: Review; label: string }) {
+  if (!useWebPanel(review.grantId)) return null;
+  return (
+    <button
+      type="button"
+      className={buttonClass}
+      onClick={() => {
+        if (hasWebPanel(review.grantId)) window.dispatchEvent(new CustomEvent("ccgui-web-review", { detail: review }));
+      }}
+    >
+      {label}
+    </button>
+  );
+}
+
+const WebProgressCard = memo(function WebProgressCard({ item, local }: { item: ProcessItem; local: boolean }) {
+  const { t, i18n } = useTranslation();
+  const progress = webProgress(item);
+  if (!progress) return null;
+  const labels = webCardLabels(i18n.language);
+  const { action, status, id, name, revision, stateRev, keys, review } = progress;
+  const tone = status === "failed" || status === "rejected" ? "text-text-error-primary"
+    : status === "pending" ? "text-text-warning-primary" : "text-text-secondary";
+  const details = [
+    revision && `${labels.source} ${revision}`,
+    stateRev !== undefined && `${labels.data} ${stateRev}`,
+    keys && labels.items(keys.length),
+    ...(keys?.slice(0, 3).map(webLabel) ?? []),
+    keys && keys.length > 3 && "…",
+  ].filter(Boolean);
+  return (
+    <section className={cardClass}>
+      <div className="flex w-full flex-wrap items-center gap-x-2 gap-y-1">
+        <span className="text-body-2-medium text-text-primary">
+          {t("studioWeb.web")}{action && <> · {labels[action]}</>}
+        </span>
+        {id && <bdi className="break-all">{name ?? id}</bdi>}
+        <span role="status" className={`ml-auto text-caption-1-medium ${tone}`}>{t(`studioCard.states.${status}`)}</span>
+      </div>
+      {progress.error && <p>{t(`pluginsStudio.${progress.error}`)}</p>}
+      {!!details.length && <p className="max-w-full select-text [overflow-wrap:anywhere]">{details.join(" · ")}</p>}
+      {status === "pending" && <p className="text-caption-1-regular text-text-tertiary">{t("studioCard.pendingHint")}</p>}
+      {local && review && <ReviewButton review={review} label={labels.review} />}
+    </section>
+  );
+});
+
 const StudioProgressCard = memo(function StudioProgressCard({ item, workspacePath, running }: {
   item: ProcessItem;
   workspacePath: string | null;
@@ -161,7 +284,7 @@ const StudioProgressCard = memo(function StudioProgressCard({ item, workspacePat
   const tone = status === "failed" || status === "rejected" ? "text-text-error-primary"
     : status === "pending" ? "text-text-warning-primary" : "text-text-secondary";
   return (
-    <section className="chat-glass-surface relative my-1.5 flex min-w-0 flex-col items-start gap-2 rounded-xl border border-separator-border p-3 text-body-2-regular text-text-secondary">
+    <section className={cardClass}>
       <div className="flex w-full flex-wrap items-center gap-x-2 gap-y-1">
         <span className="text-body-2-medium text-text-primary">
           {t("studioEntry.tab")}{action && <> · {t(`studioCard.actions.${action}`)}</>}
@@ -199,7 +322,9 @@ export function StudioProgressCards({ items, workspacePath, running }: {
     && s.workspaces.some(w => w.path === workspacePath && !(w.meta && "wsl" in w.meta)));
   if (session?.engine !== "pi") return null;
   const target = !isWeb && local && workspacePath === session.workspacePath ? workspacePath : null;
-  return items.map((item, index) => isStudioTool(item)
-    ? <StudioProgressCard key={index} item={item} workspacePath={target} running={running && item.result == null} />
-    : null);
+  return items.map((item, index) => {
+    if (!isStudioTool(item)) return null;
+    if (isWebTool(item)) return <WebProgressCard key={index} item={item} local={!!target} />;
+    return <StudioProgressCard key={index} item={item} workspacePath={target} running={running && item.result == null} />;
+  });
 }

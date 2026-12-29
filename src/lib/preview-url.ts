@@ -22,10 +22,17 @@ export interface PreviewTarget {
  * Desktop only — the preview tab is not offered in web-access mode.
  */
 export function previewUrl(target: PreviewTarget): string {
-  const origin = IS_WINDOWS
-    ? "http://ccgui-preview.localhost"
-    : "ccgui-preview://localhost";
-  return `${origin}/${encodeURIComponent(target.token)}/${encodeURIComponent(target.name)}`;
+  return `${previewOrigin()}/${encodeURIComponent(target.token)}/${encodeURIComponent(target.name)}`;
+}
+
+function previewOrigin() {
+  return IS_WINDOWS ? "http://ccgui-preview.localhost" : "ccgui-preview://localhost";
+}
+
+/** A single-use in-memory document, never a filesystem preview root. */
+export function studioWebUrl(token: string): string {
+  if (!/^[0-9a-f]{32}$/.test(token)) throw new Error("studio_invalid_request");
+  return `${previewOrigin()}/studio/${token}/index.html`;
 }
 
 /** Scope a preview to `path`'s directory and return the URL to render. The

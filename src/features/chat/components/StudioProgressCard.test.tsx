@@ -204,3 +204,123 @@ it("keeps Web, remote, WSL and unregistered workspaces read-only", async () => {
   expect(button("前往审批")).toBeUndefined();
   expect(host.open).not.toHaveBeenCalled();
 });
+
+const webCall = (action: string, result?: unknown): Message => ({
+  ...tool(action, result), text: "ccgui_web",
+});
+const page = { web: 1, id: "page-1", name: "项目看板", grantId: "grant-1", revision: "source-v3" };
+const patch = { ...page, action: "patch", status: "applied", operationId: "op-1", stateRev: 7, keys: ["task:a", "task:b"] };
+
+it("shows a real web patch outside the collapsed process and only routes its identity to a matching panel", async () => {
+  const review = vi.fn();
+  window.addEventListener("ccgui-web-review", review);
+  const panel = document.createElement("aside");
+  panel.dataset.webGrant = "other";
+  document.body.appendChild(panel);
+  try {
+    const text = JSON.stringify({ ...patch, html: "<script>secret()</script>", data: "private value" });
+    await render([{ ...webCall("patch", { content: [{ type: "text", text }] }), text: "ccgui_web · patch" }]);
+    const card = container.querySelector("section")!;
+    expect(card.closest("[data-process-row]")).toBeNull();
+    expect(card.textContent).toContain("已应用");
+    expect(card.textContent).toContain(page.name);
+    expect(card.textContent).toContain("数据版本 7");
+    expect(card.textContent).toContain("源码版本 source-v3");
+    expect(card.textContent).toContain("2 项");
+    expect(card.textContent).toContain("task:b");
+    expect(card.textContent).not.toMatch(/secret|private value/);
+    expect(button("查看变更")).toBeUndefined();
+    await act(async () => { panel.dataset.webGrant = page.grantId; });
+    expect(review).not.toHaveBeenCalled();
+    act(() => button("查看变更")!.click());
+    expect(review).toHaveBeenCalledTimes(1);
+    expect(review.mock.calls[0][0].detail).toEqual({ grantId: page.grantId, operationId: patch.operationId });
+    expect(host.open).not.toHaveBeenCalled();
+    expect(host.dismiss).not.toHaveBeenCalled();
+    await act(async () => {
+      panel.remove();
+      button("查看变更")!.click();
+    });
+    expect(review).toHaveBeenCalledTimes(1);
+    expect(button("查看变更")).toBeUndefined();
+  } finally {
+    window.removeEventListener("ccgui-web-review", review);
+    panel.remove();
+  }
+});
+
+it("supports stored pending receipts without treating source approval as a data patch", async () => {
+  const review = vi.fn();
+  window.addEventListener("ccgui-web-review", review);
+  container.dataset.webGrant = page.grantId;
+  try {
+    for (const [action, fields, operationId] of [
+      ["receipt", { operationId: "op-2", stateRev: 0 }, "op-2"],
+      ["publish", { proposalId: "proposal-1" }, "proposal-1"],
+    ] as const) {
+      const text = JSON.stringify({ ...page, action, status: "pending", ...fields });
+      await render([webCall(action, { text, details: { operationId: "wrong" } })]);
+      const card = container.querySelector("section")!;
+      expect(card.textContent).toContain("待审批");
+      expect(card.textContent).not.toContain("已应用");
+      if (action === "receipt") expect(card.textContent).toContain("数据版本 0");
+      act(() => button("查看变更")!.click());
+      expect(review.mock.lastCall![0].detail).toEqual({ grantId: page.grantId, operationId });
+    }
+  } finally {
+    window.removeEventListener("ccgui-web-review", review);
+  }
+});
+
+it("separates draft, rejected and unknown snapshots from successful changes", async () => {
+  container.dataset.webGrant = page.grantId;
+  for (const [action, fields, label] of [
+    ["create", { status: "draft", draftId: "d1" }, "草稿已保存"],
+    ["edit", { status: "draft", draftId: "d2" }, "草稿已保存"],
+    ["rollback", { status: "draft", draftId: "d3" }, "草稿已保存"],
+    ["patch", { status: "rejected", operationId: "op" }, "已拒绝"],
+    ["receipt", { status: "unknown", operationId: "op" }, "未取得有效结果"],
+  ] as const) {
+    await render([webCall(action, JSON.stringify({ ...page, action, ...fields }))]);
+    expect(container.querySelector("section")?.textContent).toContain(label);
+    expect(button("查看变更")).toBeUndefined();
+  }
+});
+
+it("never turns input, reads, malformed results, other tools or errors into web changes", async () => {
+  container.dataset.webGrant = page.grantId;
+  const text = JSON.stringify(patch);
+  for (const message of [
+    { ...webCall("patch"), args: patch },
+    webCall("read", JSON.stringify({ ...patch, action: "read", data: patch })),
+    webCall("patch", { details: patch }),
+    webCall("patch", { content: [{ type: "text", text }, { type: "text", text }] }),
+    webCall("patch", "quoted " + text),
+    webCall("patch", JSON.stringify({ ...patch, web: 2 })),
+    webCall("patch", JSON.stringify({ ...patch, operationId: "" })),
+    webCall("patch", JSON.stringify({ ...patch, grantId: null })),
+    webCall("publish", JSON.stringify({ ...patch, action: "publish", status: "pending" })),
+    webCall("edit", text),
+    { ...webCall("patch", text), args: { action: "patch", operationId: "other" } },
+    { ...webCall("patch", text), args: { action: "patch", grantId: "wrong" } },
+    webCall("patch", JSON.stringify({ ...patch, stateRev: -1 })),
+    webCall("patch", JSON.stringify({ ...patch, keys: [123] })),
+    { ...webCall("patch", text), text: "ccgui_web_context" },
+    { ...webCall("patch", text), role: "thinking" },
+  ]) {
+    await render([message]);
+    expect(container.querySelector("section")).toBeNull();
+  }
+  await render([webCall("patch", { isError: true, content: [{ type: "text", text: "studio_conflict" }] })]);
+  expect(container.querySelector("section")?.textContent).toContain(i18n.t("pluginsStudio.studio_conflict"));
+  await render([webCall("patch", { isError: true, text: text + "<script>secret()</script>" })]);
+  expect(container.querySelector("section")?.textContent).toContain("失败");
+  expect(container.querySelector("section")?.textContent).not.toMatch(/secret|已应用|项目看板/);
+  expect(button("查看变更")).toBeUndefined();
+  await render([webCall("patch", text)], false, "claude");
+  expect(container.querySelector("section")).toBeNull();
+  host.web = true;
+  await render([webCall("patch", text)]);
+  expect(container.querySelector("section")?.textContent).toContain("已应用");
+  expect(button("查看变更")).toBeUndefined();
+});

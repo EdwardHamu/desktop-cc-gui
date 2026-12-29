@@ -2,11 +2,17 @@ import type { Messages } from "./zh";
 
 import { studioCardTranslations } from "@/features/chat/components/studio-card-i18n";
 import { studioTranslations } from "@/features/plugins/studio/translations";
+import { webChatTranslations } from "@/features/plugins/studio/web-chat-i18n";
+import { webTranslations } from "@/features/plugins/studio/web-translations";
 
 export const ko: Messages = {
+  webChat: webChatTranslations.ko,
+  studioWeb: webTranslations.ko,
   studioCard: studioCardTranslations.ko,
   pluginsStudio: studioTranslations.ko,
   studioEntry: {
+    webCreate: "AI 스튜디오에서 사용할 독립형 인터랙티브 웹페이지를 자유롭게 디자인하고 구현해 주세요.",
+    webEdit: "아래 AI 스튜디오 웹페이지를 요청에 맞게 수정하고 전체 페이지를 반환해 주세요.",
     tab: "AI 스튜디오",
     preview: "스튜디오에서 미리 보기",
     workspace: "플러그인 작업 공간",
@@ -388,7 +394,7 @@ export const ko: Messages = {
     planUsageLimits: "요금제 사용 한도",
     managePlan: "요금제 관리",
     confirmDeleteSession: "이 세션을 삭제할까요? 네이티브 세션 파일이 삭제됩니다.",
-    confirmRemoveWorkspace: "이 작업공간과 AI 스튜디오 앱 및 기록을 제거할까요? 디스크의 프로젝트 파일은 유지됩니다.",
+    confirmRemoveWorkspace: "이 작업공간과 AI 스튜디오에 저장된 웹페이지, 데이터 앱 및 기록을 제거할까요? 디스크의 프로젝트 파일은 유지됩니다.",
     setWorkspaceAlias: "별칭 설정",
     workspaceAliasTitle: "작업공간 별칭 설정",
     workspaceAliasPlaceholder: "예: 결제 백엔드",

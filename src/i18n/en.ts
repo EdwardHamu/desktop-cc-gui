@@ -2,11 +2,17 @@ import type { Messages } from "./zh";
 
 import { studioCardTranslations } from "@/features/chat/components/studio-card-i18n";
 import { studioTranslations } from "@/features/plugins/studio/translations";
+import { webChatTranslations } from "@/features/plugins/studio/web-chat-i18n";
+import { webTranslations } from "@/features/plugins/studio/web-translations";
 
 export const en: Messages = {
+  webChat: webChatTranslations.en,
+  studioWeb: webTranslations.en,
   studioCard: studioCardTranslations.en,
   pluginsStudio: studioTranslations.en,
   studioEntry: {
+    webCreate: "Design and implement a standalone interactive page for AI Studio. Choose the layout and interactions freely.",
+    webEdit: "Revise the AI Studio page below according to my request and return the complete page.",
     tab: "AI Studio",
     preview: "Preview in Studio",
     workspace: "Plugin workspace",
@@ -425,7 +431,7 @@ export const en: Messages = {
     confirmDeleteSession:
       "Delete this session? The native session file will be removed.",
     confirmRemoveWorkspace:
-      "Remove this workspace, including its AI Studio apps and their rows? Project files stay on disk.",
+      "Remove this workspace, including saved AI Studio pages, data apps and their rows? Project files stay on disk.",
     setWorkspaceAlias: "Set alias",
     workspaceAliasTitle: "Set workspace alias",
     workspaceAliasPlaceholder: "e.g. Payments backend",

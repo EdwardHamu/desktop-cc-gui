@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 const transport = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("./transport", () => ({ invoke: transport.invoke }));
 
-import { openFilePreview, previewUrl } from "./preview-url";
+import { openFilePreview, previewUrl, studioWebUrl } from "./preview-url";
 
 const TOKEN = "0123456789abcdef0123456789abcdef";
 
@@ -20,6 +20,13 @@ describe("previewUrl", () => {
     );
   });
 
+  it("keeps Studio pages on a distinct route with an opaque document token", () => {
+    expect(studioWebUrl(TOKEN)).toBe(`ccgui-preview://localhost/studio/${TOKEN}/index.html`);
+    for (const token of ["", "../file", TOKEN + "/path", TOKEN + "?read", "a".repeat(31)]) {
+      expect(() => studioWebUrl(token)).toThrow();
+    }
+  });
+
   it("uses the http-over-localhost form on Windows", async () => {
     vi.resetModules();
     vi.doMock("@/lib/platform", () => ({ IS_WINDOWS: true }));
@@ -27,6 +34,7 @@ describe("previewUrl", () => {
     expect(windowsUrl.previewUrl({ token: TOKEN, name: "index.html" })).toBe(
       `http://ccgui-preview.localhost/${TOKEN}/index.html`,
     );
+    expect(windowsUrl.studioWebUrl(TOKEN)).toBe(`http://ccgui-preview.localhost/studio/${TOKEN}/index.html`);
     vi.doUnmock("@/lib/platform");
   });
 });

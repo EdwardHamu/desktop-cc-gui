@@ -9,12 +9,16 @@ import { DiffView } from "@/features/git/DiffView";
 import type { DiffTarget } from "@/features/git/store";
 import type { EngineInfo, GitStatus, Workspace } from "@/lib/ipc";
 import { cx } from "@/utils/cx";
-import { creatorChatWorkspace, startCreatorChat, startStudioChat } from "@/features/plugins/hub/creator-chat";
+import { creatorChatWorkspace, startCreatorChat, startStudioChat, startWebChat } from "@/features/plugins/hub/creator-chat";
 import { ReleaseNotesPane } from "@/features/update/ReleaseNotesPane";
 import { focusComposerWhenVisible } from "@/features/chat/focus-composer";
-import { TimelineVisibleContext } from "./components/timeline-visibility";
+import { WebChatLayout } from "./WebChatLayout";
 import { SplitLayout } from "./split/SplitLayout";
 import type { ActiveSession } from "./store";
+
+const WebCollaboration = lazy(() =>
+  import("@/features/plugins/studio/WebCollaboration").then(m => ({ default: m.WebCollaboration })),
+);
 
 // CodeMirror + react-markdown are heavy; split them out of the startup chunk.
 const EditorPane = lazy(() => import("@/features/files/EditorPane"));
@@ -211,14 +215,19 @@ export function ChatCenterPane({
   return (
     <>
       <Surface visible={surfaces.chat}>
-        <TimelineVisibleContext.Provider value={surfaces.chat}>
+        <WebChatLayout
+          visible={surfaces.chat}
+          active={active}
+          workspaces={workspaces}
+          panel={WebCollaboration}
+        >
           <SplitLayout
             active={active}
             engines={engines}
             workspaces={workspaces}
             startNewChat={startNewChat}
           />
-        </TimelineVisibleContext.Provider>
+        </WebChatLayout>
       </Surface>
 
       {openFiles.length > 0 && (
@@ -264,6 +273,10 @@ export function ChatCenterPane({
               studio={{
                 workspaces,
                 currentPath: active?.workspacePath,
+                active: surfaces.hub,
+                onCreateWeb: (path, html) => {
+                  if (startWebChat(path, html)) focusComposerWhenVisible(composerInputRef);
+                },
                 onCreate: (path, spec) => {
                   if (startStudioChat(path, spec)) focusComposerWhenVisible(composerInputRef);
                 },

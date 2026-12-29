@@ -20,7 +20,21 @@ export interface StudioTarget {
   edit?: boolean;
 }
 
+/** A renderer-only binding: never persist it or carry the page source into chat. */
+export interface WebChatBinding {
+  workspacePath: string;
+  workspaceId: string;
+  id: string;
+  revision: string;
+  name: string;
+  /** Native Pi session id, NOT the composer's pi/<id> key. */
+  sessionId: string;
+  sessionTitle: string;
+}
+
 interface PluginHubState {
+  webChat: WebChatBinding | null;
+  stopWebChat: (binding: WebChatBinding) => void;
   studioTarget: StudioTarget | null;
   openStudioTarget: (target: StudioTarget) => void;
   /** The center tab exists (page stays mounted, visibility follows `active`). */
@@ -28,8 +42,9 @@ interface PluginHubState {
   /** The hub is the center pane currently in view. */
   active: boolean;
   studioWorkspace?: string;
-  studioDraft: { workspacePath: string; text: string } | null;
-  openDraft: (workspacePath: string, text: string) => void;
+  studioMode: "web" | "data";
+  studioDraft: { workspacePath: string; text: string; kind?: "web" } | null;
+  openDraft: (workspacePath: string, text: string, kind?: "web") => void;
   view: PluginHubView;
   /** Sidebar entry + palette commands: open (or focus) the hub. */
   openHub: (view?: PluginHubView) => void;
@@ -40,23 +55,32 @@ interface PluginHubState {
 }
 
 export const usePluginHubStore = create<PluginHubState>()((set, get) => ({
+  webChat: null,
+  stopWebChat: binding => {
+    if (get().webChat === binding) set({ webChat: null });
+  },
   open: false,
   active: false,
   view: "market",
+  studioMode: "web",
   studioTarget: null,
   openStudioTarget: (target) => set({
+    webChat: null,
     open: true, active: true, view: "studio", studioWorkspace: target.workspacePath,
-    studioTarget: target, studioDraft: null,
+    studioMode: "data", studioTarget: target, studioDraft: null,
   }),
   studioDraft: null,
-  openDraft: (workspacePath, text) => set({
-    open: true, active: true, view: "studio", studioWorkspace: workspacePath, studioTarget: null, studioDraft: { workspacePath, text },
+  openDraft: (workspacePath, text, kind) => set({
+    webChat: null,
+    open: true, active: true, view: "studio", studioWorkspace: workspacePath,
+    studioMode: kind ?? "data", studioTarget: null,
+    studioDraft: kind ? { workspacePath, text, kind } : { workspacePath, text },
   }),
 
   // No view argument = keep whatever tab the user left open; a palette
   // command naming a tab switches to it.
-  openHub: (view) => set({ open: true, active: true, ...(view ? { view } : {}) }),
-  activate: () => set({ active: true }),
+  openHub: (view) => set({ webChat: null, open: true, active: true, ...(view ? { view } : {}) }),
+  activate: () => set({ webChat: null, active: true }),
   deactivate: () => {
     if (!get().active) return;
     set({ active: false });

@@ -1,4 +1,5 @@
-//! Desktop-only, non-executable workspace apps. Nothing is loaded from the checkout.
+//! Desktop Studio: declarative data apps and separately sandboxed HTML pages.
+//! Nothing is loaded from the checkout.
 //! Pi has a separate request vocabulary; its catalog is not an authorization cache.
 use crate::db::{remote_workspace_meta, Db};
 use crate::workspace_extensions::wsl_share;
@@ -13,7 +14,9 @@ use std::{
 use uuid::Uuid;
 
 mod development;
+mod web;
 pub(crate) use development::{developer_request, studio_inventory};
+pub(crate) use web::collab::web_agent_request;
 
 const MAX_APPS: usize = 16;
 const MAX_ROWS: usize = 500;
@@ -444,6 +447,15 @@ fn desktop_request(db: &Db, workspace: &str, request: Value) -> Result<Value, St
     if !request.is_object() {
         return Err(REQUEST.into());
     }
+    if matches!(
+        request["action"].as_str(),
+        Some("webList" | "webRead" | "webSave" | "webDelete" | "webRun")
+    ) {
+        return web::desktop(db, workspace, request);
+    }
+    if request["action"] == "webCollab" {
+        return web::collab::desktop(db, workspace, request);
+    }
     if development::is_desktop_action(&request) {
         return development::desktop(db, workspace, request);
     }
@@ -543,10 +555,14 @@ pub async fn studio_request(
         return Err(FORBIDDEN.into());
     }
     let db = Arc::clone(db.inner());
-    let notify = !matches!(
-        request["action"].as_str(),
-        Some("list" | "check" | "development" | "history")
-    );
+    let notify = if request["action"] == "webCollab" {
+        matches!(request["op"].as_str(), Some("patch" | "undo" | "decide"))
+    } else {
+        !matches!(
+            request["action"].as_str(),
+            Some("list" | "check" | "development" | "history" | "webList" | "webRead" | "webRun")
+        )
+    };
     let result = tauri::async_runtime::spawn_blocking(move || {
         desktop_request(&db, &workspace_path, request)
     })
@@ -624,8 +640,12 @@ mod tests {
     use super::*;
     use crate::plugins::test_support::Scratch;
 
+    #[path = "collab_tests.rs"]
+    mod collaboration;
     #[path = "development_tests.rs"]
     mod lifecycle;
+    #[path = "web_tests.rs"]
+    mod web;
 
     fn spec() -> Value {
         json!({

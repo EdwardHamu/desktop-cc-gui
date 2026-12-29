@@ -112,6 +112,8 @@ enum Tool {
     Apps,
     #[serde(rename = "ccgui_studio")]
     Studio,
+    #[serde(rename = "ccgui_web")]
+    Web,
     #[serde(rename = "ccgui_studio_context")]
     Context,
 }
@@ -120,7 +122,7 @@ enum Tool {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Packet {
     // Missing on the original ccgui_apps wire format. Never infer the tool
-    // from an action: catalog has different permissions in both protocols.
+    // from an action: catalog has different permissions in each protocol.
     #[serde(default)]
     tool: Tool,
     token: String,
@@ -153,11 +155,21 @@ impl Auth {
             return None;
         }
         self.sequence = packet.sequence;
-        // Only the two Pi tools and a private read-only inventory, never desktop commands. The
+        // Only explicit Pi tools and a private read-only inventory, never desktop commands. The
         // corresponding backend rechecks permissions and revisions in its DB.
         match (packet.tool, packet.request["action"].as_str()?) {
             (Tool::Context, "inventory") if packet.request == json!({"action":"inventory"}) => {
                 Some((Tool::Context, packet.request))
+            }
+            (Tool::Web, "catalog" | "context") if packet.request.as_object()?.len() == 1 => {
+                Some((Tool::Web, packet.request))
+            }
+            (
+                Tool::Web,
+                "state" | "patch" | "receipt" | "errors" | "history" | "read" | "diff" | "create"
+                | "edit" | "rollback" | "publish",
+            ) if !packet.request["grantId"].as_str()?.trim().is_empty() => {
+                Some((Tool::Web, packet.request))
             }
             (Tool::Apps, "catalog" | "list" | "add")
             | (
@@ -215,11 +227,15 @@ impl Bridge {
             .auth
             .accept(body, session, &self.binding)
             .ok_or(UNAVAILABLE)?;
+        // Use the reader's authenticated native Pi session, never a model argument.
+        let session_id = session
+            .filter(|id| !id.is_empty())
+            .ok_or(UNAVAILABLE)?
+            .to_owned();
         let action = request["action"].as_str().ok_or(UNAVAILABLE)?.to_owned();
         let draft = tool == Tool::Studio && matches!(action.as_str(), "create" | "update");
         if draft {
-            self.retries
-                .check(&ctx.core.run_id, session.ok_or(UNAVAILABLE)?)?;
+            self.retries.check(&ctx.core.run_id, &session_id)?;
         }
         let db = ctx.core.db.clone().ok_or(UNAVAILABLE)?;
         let binding = self.binding.clone();
@@ -239,6 +255,19 @@ impl Bridge {
                 Tool::Apps => (
                     crate::plugin_studio::agent_request(&db, &binding.path, &binding.id, request)?,
                     action == "add",
+                ),
+                Tool::Web => (
+                    crate::plugin_studio::web_agent_request(
+                        &db,
+                        &binding.path,
+                        &binding.id,
+                        &session_id,
+                        request,
+                    )?,
+                    matches!(
+                        action.as_str(),
+                        "patch" | "create" | "edit" | "rollback" | "publish"
+                    ),
                 ),
                 Tool::Studio => {
                     let data = crate::plugin_studio::developer_request(
@@ -500,6 +529,68 @@ mod tests {
         ] {
             packet["sequence"] = json!(auth.sequence + 1);
             packet["request"]["action"] = json!(action);
+            assert!(auth
+                .accept(&packet.to_string(), session, &binding)
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn web_is_session_bound_replay_protected_and_never_accepts_desktop_actions() {
+        let mut auth = Auth::fresh();
+        let binding = Binding {
+            path: "project".into(),
+            root: "root".into(),
+            id: "ws".into(),
+        };
+        let mut packet = json!({
+            "token":auth.token, "sequence":1, "sessionId":"sid", "cwd":"project",
+            "tool":"ccgui_web", "request":{"action":"context"}
+        });
+        let raw = packet.to_string();
+        let session = Some("sid");
+        assert!(auth.accept(&raw, None, &binding).is_none());
+        assert!(auth.accept(&raw, Some("other"), &binding).is_none());
+        assert!(Auth::fresh().accept(&raw, session, &binding).is_none());
+        assert_eq!(
+            auth.accept(&raw, session, &binding),
+            Some((Tool::Web, json!({"action":"context"})))
+        );
+        assert!(auth.accept(&raw, session, &binding).is_none());
+        packet["request"] = json!({"action":"catalog"});
+        packet["tool"] = json!("ccgui_studio");
+        assert!(auth
+            .accept(&packet.to_string(), session, &binding)
+            .is_none());
+        packet["tool"] = json!("ccgui_web");
+        for action in [
+            "catalog", "state", "patch", "receipt", "errors", "history", "read", "diff", "create",
+            "edit", "rollback", "publish",
+        ] {
+            packet["sequence"] = json!(auth.sequence + 1);
+            packet["request"]["action"] = json!(action);
+            if action != "catalog" {
+                packet["request"]["grantId"] = json!("grant");
+            }
+            assert_eq!(
+                auth.accept(&packet.to_string(), session, &binding),
+                Some((Tool::Web, packet["request"].clone()))
+            );
+        }
+        for request in [
+            json!({"action":"catalog","id":"other"}),
+            json!({"action":"context","sessionId":"other"}),
+            json!({"action":"state"}),
+            json!({"action":"patch","grantId":null}),
+            json!({"action":"publish","grantId":" "}),
+            json!({"action":"approve","grantId":"grant"}),
+            json!({"action":"bind","grantId":"grant"}),
+            json!({"action":"webSave","grantId":"grant"}),
+            json!({"action":"run","grantId":"grant"}),
+            json!({"action":"list","grantId":"grant"}),
+        ] {
+            packet["sequence"] = json!(auth.sequence + 1);
+            packet["request"] = request;
             assert!(auth
                 .accept(&packet.to_string(), session, &binding)
                 .is_none());

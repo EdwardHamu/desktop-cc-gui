@@ -14,17 +14,102 @@ const { default: registerBridge } = await import(`data:text/javascript;base64,${
 type Payload = Record<string, unknown>;
 type Hook = (event: Payload, ctx: Payload) => Promise<{ messages: Payload[] } | undefined>;
 
-async function studioHooks() {
+type WorkspaceTool = {
+  name: string;
+  description: string;
+  parameters: { additionalProperties: boolean; properties: { action: { enum: string[] } } };
+  execute(id: string, request: Payload, signal: AbortSignal | undefined, update: undefined, ctx: Payload):
+    Promise<{ content: { text: string }[]; details: Payload }>;
+};
+
+let launch = 0;
+async function studioHooks(tools = new Map<string, WorkspaceTool>(), token = "test-token") {
   // Import an isolated copy with a synthetic launch token. Never use a parent token.
-  const js = javascript.replace("const studioToken = process.env.CCGUI_STUDIO_TOKEN;", 'const studioToken = "test-token";');
-  const { default: register } = await import(`data:text/javascript;base64,${Buffer.from(js).toString("base64")}`);
+  const js = javascript.replace("const studioToken = process.env.CCGUI_STUDIO_TOKEN;", `const studioToken = ${JSON.stringify(token)};`);
+  const { default: register } = await import(`data:text/javascript;base64,${Buffer.from(js).toString("base64")}#launch-${++launch}`);
   const hooks = new Map<string, Hook>();
   register({
-    registerTool() {},
+    registerTool(tool: WorkspaceTool) { tools.set(tool.name, tool); },
     on(event: string, handler: Hook) { hooks.set(event, handler); },
   });
   return hooks;
 }
+
+test("Pi web uses the private session route and preserves host results and legacy app packets", async () => {
+  const tools = new Map<string, WorkspaceTool>();
+  await studioHooks(tools, "");
+  assert.equal(tools.has("ccgui_web"), false);
+  await studioHooks(tools);
+  const web = tools.get("ccgui_web");
+  assert.ok(web);
+  assert.equal(web.parameters.additionalProperties, false);
+  assert.match(web.description, /ccgui\.state\.get/);
+  assert.match(web.description, /requestAgent/);
+  assert.match(tools.get("ccgui_studio")!.description, /ccgui_web/);
+  const requests: Record<string, Payload> = {
+    catalog: {}, context: {}, state: { cursor: "task:1", limit: 1 },
+    patch: { operationId: "op1", ops: [
+      { op: "set", key: "task:1", expectedKeyRev: 2, value: { name: "笔记📖", done: true } },
+      { op: "delete", key: "task:2", expectedKeyRev: 3 },
+    ] },
+    receipt: { operationId: "op1" }, errors: {}, history: {},
+    read: { offset: 0, limit: 100, version: "r1", query: "笔记" }, diff: { version: "r1" },
+    create: { name: "Notes", html: "<p>笔记</p>" },
+    edit: { edits: [{ oldText: "笔记", newText: "Notes" }] },
+    rollback: { version: "r1" }, publish: { draftId: "draft" },
+  };
+  assert.deepEqual(web.parameters.properties.action.enum.toSorted(), Object.keys(requests).sort());
+  let sequence = 0;
+  const grantId = "g";
+  let packet: Payload = {};
+  const ctx = {
+    hasUI: true, sessionManager: { getSessionId: () => "pi-session", getCwd: () => "/project" },
+    ui: { input(title: string, body: string) {
+      assert.equal(title, "ccgui:apps:v1");
+      packet = JSON.parse(body);
+      const { action } = packet.request as Payload;
+      return JSON.stringify({ data: { web: 1, action, grantId, status: "pending" } });
+    } },
+  };
+  for (const [action, args] of Object.entries(requests)) {
+    const request = ["catalog", "context"].includes(action) ? { action } : { action, grantId, ...args };
+    const result = await web.execute("call", request, undefined, undefined, ctx);
+    assert.deepEqual(packet, {
+      token: "test-token", sessionId: "pi-session", cwd: "/project", sequence: ++sequence,
+      tool: "ccgui_web", request,
+    });
+    assert.deepEqual(JSON.parse(result.content[0].text), { web: 1, action, grantId, status: "pending" });
+    assert.deepEqual(result.details, {});
+  }
+  await tools.get("ccgui_apps")!.execute("legacy", { action: "catalog" }, undefined, undefined, ctx);
+  assert.deepEqual(packet, {
+    token: "test-token", sessionId: "pi-session", cwd: "/project", sequence: ++sequence,
+    request: { action: "catalog" },
+  });
+});
+
+test("Pi web rejects missing grants, cancellation, host denial and replies after a session switch", async () => {
+  const tools = new Map<string, WorkspaceTool>();
+  await studioHooks(tools);
+  let session = "s1";
+  let calls = 0;
+  const ctx = {
+    hasUI: true, sessionManager: { getSessionId: () => session, getCwd: () => "/project" },
+    ui: { input() {
+      if (++calls === 1) return JSON.stringify({ error: "web_forbidden" });
+      session = "s2";
+      return JSON.stringify({ data: { web: 1, grantId: "private-grant" } });
+    } },
+  };
+  const run = (request: Payload, signal?: AbortSignal) =>
+    tools.get("ccgui_web")!.execute("call", request, signal, undefined, ctx);
+  await assert.rejects(run({ action: "state" }), /grantId/);
+  await assert.rejects(run({ action: "context" }, AbortSignal.abort()), /unavailable/);
+  assert.equal(calls, 0);
+  await assert.rejects(run({ action: "state", grantId: "revoked" }), /web_forbidden/);
+  await assert.rejects(run({ action: "context" }), /cancelled/);
+  assert.equal(calls, 2);
+});
 
 test("Pi Studio inventory is fresh, private and scoped to the latest user message", async () => {
   const hooks = await studioHooks();
