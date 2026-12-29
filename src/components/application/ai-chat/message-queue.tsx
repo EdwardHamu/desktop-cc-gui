@@ -53,7 +53,7 @@ export function MessageQueue({ queue, onRemove, onMove, onSendNow, onClear, clas
   return (
     <div
       className={cx(
-        "flex flex-col rounded-2xl border border-separator-border bg-background-secondary-default shadow-dropdown",
+        "chat-glass-surface relative flex flex-col rounded-2xl border border-separator-border shadow-dropdown",
         className,
       )}
     >

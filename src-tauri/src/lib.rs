@@ -37,6 +37,7 @@ pub mod pets;
 pub mod plugin_caps;
 pub mod plugin_host;
 pub mod plugin_usage;
+mod plugin_studio;
 pub mod plugins;
 pub mod preview_protocol;
 pub mod prompts;
@@ -529,7 +530,7 @@ pub fn run() {
             plugins::market::plugin_install_from_marketplace,
             plugins::market::plugin_check_updates,
             // engine
-            engine::send_message,
+            engine::desktop::send_message,
             engine::interrupt_session,
             engine::prewarm_omp_session,
             engine::close_omp_session,
@@ -629,6 +630,7 @@ pub fn run() {
             // bundled plugin-development skill (created via the plugin hub's
             // 创建插件 entry; idempotent per-engine install)
             creator_skill::creator_skill_install,
+            plugin_studio::studio_request,
             // agents & prompts (composer `#`/`!` pickers)
             bots::bot_list,
             bots::bot_create,

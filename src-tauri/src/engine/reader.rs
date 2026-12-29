@@ -1675,6 +1675,7 @@ pub(crate) async fn run_reader(stdout: ChildStdout, ctx: RunContext) {
         None,
         None,
         None,
+        None,
         #[cfg(windows)]
         None,
     )
@@ -1688,6 +1689,7 @@ pub(crate) async fn run_process_reader(
     stderr_reset: Option<StderrReset>,
     slash_catalog: Option<Arc<crate::slash_commands::snapshot::Catalog>>,
     launch_goal: Option<(String, Option<String>)>,
+    mut studio: Option<super::pi_studio::Bridge>,
     #[cfg(windows)] new_agy_workspace: Option<String>,
 ) {
     let (signature, workspace) = signature.unzip();
@@ -1999,6 +2001,25 @@ pub(crate) async fn run_process_reader(
         super::activity::output(&ctx.core.run_id, &ctx.core.engine_id);
         let mut compact_response = false;
         if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+            if ctx.core.engine_id == "pi" && super::pi_studio::reserved(&value) {
+                let live = pi_chat
+                    && !child_exited
+                    && !state.saw_done
+                    && !state.saw_error
+                    && !state.awaiting_followup
+                    && state.pi.as_ref().is_some_and(|pi| pi.started);
+                let reply = super::pi_studio::respond(
+                    &ctx,
+                    studio.as_mut().filter(|_| live),
+                    &value,
+                    state.native_session_id.as_deref(),
+                );
+                if let Err(error) = reply.await {
+                    ctx.dispatch_event(&mut state, EngineEvent::Error(error));
+                    break;
+                }
+                continue;
+            }
             if pi_chat {
                 if goal.pending()
                     && value["type"] == "response"
@@ -2047,6 +2068,11 @@ pub(crate) async fn run_process_reader(
                 }
             }
         } else {
+            // EOF may cut an authenticated UI frame in half. Do not surface
+            // the placeholder as an off-protocol startup diagnostic.
+            if ctx.core.engine_id == "pi" && trimmed.contains(super::pi_studio::MARKER) {
+                continue;
+            }
             // Every engine protocol here is NDJSON: a non-JSON line is
             // off-protocol diagnostics (clap usage errors, shell wrapper
             // complaints, node crashes) that no parse_line would keep.

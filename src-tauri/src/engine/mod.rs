@@ -53,6 +53,7 @@ mod pi_family_env;
 pub mod pi_goal;
 pub mod pi_goal_control;
 mod pi_runtime;
+mod pi_studio;
 pub mod plan_review;
 pub mod qoder;
 mod qoder_session;
@@ -879,7 +880,60 @@ fn prepare_launch(
     })
 }
 
-#[tauri::command]
+pub(crate) mod desktop {
+    use super::{pi_studio, send_message_inner_with_sink, PromptContribution, SendResult};
+    use std::sync::Arc;
+    use tauri::Manager;
+
+    #[tauri::command]
+    pub async fn send_message(
+        state: tauri::State<'_, crate::AppState>,
+        window: tauri::WebviewWindow,
+        studio_interactive: Option<bool>,
+        engine: String,
+        workspace_path: String,
+        session_id: Option<String>,
+        prompt: String,
+        prompt_contributions: Vec<PromptContribution>,
+        native_compact: Option<bool>,
+        image_paths: Option<Vec<String>>,
+        model: Option<String>,
+        effort: Option<String>,
+        permission: Option<String>,
+        provider_id: Option<String>,
+        run_id: Option<String>,
+        computer_use: Option<bool>,
+        memory_bot: Option<String>,
+    ) -> Result<SendResult, String> {
+        let desktop = pi_studio::desktop_chat(window.label(), &engine, studio_interactive)
+            .then(|| window.app_handle().clone());
+        send_message_inner_with_sink(
+            &state,
+            Arc::clone(&state.sink),
+            desktop,
+            engine,
+            workspace_path,
+            session_id,
+            prompt,
+            prompt_contributions,
+            native_compact,
+            image_paths,
+            model,
+            effort,
+            permission,
+            provider_id,
+            run_id,
+            computer_use,
+            memory_bot,
+            None,
+            false,
+        )
+        .await
+    }
+}
+
+/// Rust callers (including Web dispatch) do not have a desktop window capability.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_message(
     state: tauri::State<'_, crate::AppState>,
     engine: String,
@@ -944,6 +998,7 @@ pub(crate) async fn plugin_agent_send(
     send_message_inner_with_sink(
         state,
         Arc::clone(&state.plugin_sink),
+        None,
         engine,
         workspace_path,
         session_id,
@@ -1007,6 +1062,7 @@ pub(crate) async fn mission_agent_send(
     send_message_inner_with_sink(
         state,
         Arc::clone(&state.mission_sink),
+        None,
         engine,
         workspace_path,
         session_id,
@@ -1045,6 +1101,7 @@ pub(crate) async fn translate_text_send(
     send_message_inner_with_sink(
         state,
         Arc::clone(&state.mission_sink),
+        None,
         engine,
         workspace_path,
         None,
@@ -1086,6 +1143,7 @@ pub async fn send_message_inner(
     send_message_inner_with_sink(
         state,
         Arc::clone(&state.sink),
+        None,
         engine,
         workspace_path,
         session_id,
@@ -1110,6 +1168,7 @@ pub async fn send_message_inner(
 async fn send_message_inner_with_sink(
     state: &crate::AppState,
     sink: Arc<event_sink::EventSink>,
+    desktop: Option<tauri::AppHandle>,
     engine: String,
     workspace_path: String,
     session_id: Option<String>,
@@ -1167,6 +1226,7 @@ async fn send_message_inner_with_sink(
         state,
         parked,
         sink,
+        desktop,
         engine,
         workspace_path,
         session_id,
@@ -1389,6 +1449,7 @@ async fn send_reserved(
     state: &crate::AppState,
     parked: Option<Arc<registry::AwaitingFollowup>>,
     sink: Arc<event_sink::EventSink>,
+    desktop: Option<tauri::AppHandle>,
     engine: String,
     workspace_path: String,
     session_id: Option<String>,
@@ -1419,7 +1480,16 @@ async fn send_reserved(
     let expected_goal_session = (engine == "pi" && prompt.starts_with("/goal "))
         .then(|| session_id.clone())
         .flatten();
-    let (wsl_tp, mut launch, child_search_path, slash_catalog) =
+    let desktop = desktop.filter(|_| {
+        // A Goal or other unprivileged parked Pi may accept a manual
+        // follow-up, but cannot acquire new tools without a fresh launch.
+        Arc::ptr_eq(&sink, &state.sink)
+            && engine == "pi"
+            && !run_id.starts_with("pa-")
+            && computer_use != Some(true)
+            && parked.as_ref().is_none_or(|p| p.prefs.studio.is_some())
+    });
+    let (wsl_tp, mut launch, child_search_path, slash_catalog, studio) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let wsl_tp = wsl_transport::transport_for_workspace(&db, &workspace_for_launch);
             // 授权目录通过启动参数传递。无工具轮次不挂载目录。
@@ -1459,7 +1529,22 @@ async fn send_reserved(
             } else {
                 None
             };
-            Ok((wsl_tp, launch, resolve::cli_search_path(), slash_catalog))
+            let studio = desktop.and_then(|app| {
+                pi_studio::Bridge::prepare(
+                    app,
+                    &db,
+                    &workspace_for_launch,
+                    &launch.req,
+                    wsl_tp.is_some(),
+                )
+            });
+            Ok((
+                wsl_tp,
+                launch,
+                resolve::cli_search_path(),
+                slash_catalog,
+                studio,
+            ))
         })
         .await
         .map_err(|e| format!("prepare launch task failed: {e}"))??;
@@ -1476,6 +1561,7 @@ async fn send_reserved(
                 bin: launch.bin.clone(),
                 signature: launch.followup_signature,
                 provider_id: launch.req.provider_id.clone(),
+                studio: studio.as_ref().map(|bridge| bridge.binding.clone()),
             }
         });
     // Goal commands need a checked, local Pi extension. Never hand the
@@ -1755,6 +1841,9 @@ async fn send_reserved(
         }
         return Err("send cancelled".into());
     }
+    if matches!(engine.as_str(), "pi" | "omp") {
+        pi_studio::configure(&mut command, studio.as_ref());
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -1882,6 +1971,7 @@ async fn send_reserved(
         stderr_reset,
         slash_catalog,
         pi_goal_control::launch_goal(&engine, &launch.req).map(|cmd| (cmd, expected_goal_session)),
+        studio,
         #[cfg(windows)]
         agy::creation_workspace(&engine, &launch.req, wsl_tp.is_some()),
     ));
@@ -3765,6 +3855,7 @@ mod retry_lifecycle_tests {
             bin: "claude".into(),
             signature: Some([0; 32]),
             provider_id: None,
+            studio: None,
         }
     }
 

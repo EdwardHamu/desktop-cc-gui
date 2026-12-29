@@ -1,3 +1,5 @@
+import type { StudioSpec } from "@ccgui/plugin-sdk";
+import i18n from "@/lib/i18n";
 import { ipc, type Workspace } from "@/lib/ipc";
 import { dismissCenterSurfaces } from "@/features/chat/center-surfaces";
 import { sessionKey, useChatStore, type ActiveSession } from "@/features/chat/store";
@@ -14,6 +16,7 @@ import { sessionKey, useChatStore, type ActiveSession } from "@/features/chat/st
 
 /** `/` 选择器插入的 token（与 slash-command-menu 的 `/${name} ` 一致）。 */
 export const CREATOR_SKILL_COMMAND = "/ccgui-plugin-creator ";
+export const PI_CREATOR_SKILL_COMMAND = "/skill:ccgui-plugin-creator ";
 
 /** 目标工作区：当前会话所在的工作区优先，否则第一个可见工作区。 */
 export function creatorChatWorkspace(
@@ -21,6 +24,31 @@ export function creatorChatWorkspace(
   workspaces: Workspace[],
 ): Workspace | null {
   return workspaces.find((w) => w.path === active?.workspacePath) ?? workspaces[0] ?? null;
+}
+
+// Studio has a small, self-contained contract. Send it as an editable draft,
+// not a slash command: no global skill install, shadowing or CLI reload needed.
+export function startStudioChat(workspacePath: string, spec?: StudioSpec): boolean {
+  const state = useChatStore.getState();
+  const engine = state.activeEngine;
+  const key = sessionKey(engine, null, workspacePath);
+  if (state.drafts[key] || state.drafts[""]) {
+    useChatStore.setState({ actionError: i18n.t("studioEntry.draft") });
+    return false;
+  }
+  const prompt = [
+    i18n.t(spec ? "studioEntry.edit" : "studioEntry.create"),
+    "Reply with one fenced code block tagged ccgui-app containing only a JSON object. No scripts, commands, file changes or installation.",
+    'Schema: {id, name, description, view, fields, tools}. id: ^[a-z][a-z0-9-]{1,39}$; name: 1–60 chars; description: 0–300 chars; view: table | cards | board.',
+    'fields: 1–10 objects {key, label, options?}. Unique key ^[a-z][a-z0-9_]{0,31}$ (not constructor/prototype); label 1–40 chars. Omit options for text or use 2–12 unique strings (1–60 chars). Board groups by first options field.',
+    'tools: [] unless requested. "list" grants Pi read access to records, "add" grants insertion. No other fields. This app uses its own local data, not live external services.',
+    ...(spec ? [JSON.stringify(spec)] : []),
+    i18n.t("studioEntry.request"),
+  ].join("\n");
+  dismissCenterSurfaces();
+  state.startNewChat(workspacePath, engine);
+  state.setDraft(key, prompt);
+  return true;
 }
 
 /** 开新会话 + 预填 skill 调用；返回该会话的 draft key（调用方据此聚焦输入框）。 */
@@ -43,6 +71,6 @@ export function startCreatorChat(workspacePath: string): string {
   const { startNewChat, activeEngine, setDraft } = useChatStore.getState();
   startNewChat(workspacePath, activeEngine);
   const key = sessionKey(activeEngine, null, workspacePath);
-  setDraft(key, CREATOR_SKILL_COMMAND);
+  setDraft(key, activeEngine === "pi" ? PI_CREATOR_SKILL_COMMAND : CREATOR_SKILL_COMMAND);
   return key;
 }

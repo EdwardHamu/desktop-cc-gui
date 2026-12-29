@@ -679,6 +679,7 @@ require('readline').createInterface({input:process.stdin}).on('line', line => {
                         bin: "pi".into(),
                         signature: None,
                         provider_id: None,
+                        studio: None,
                     }),
                 },
                 engine_impl: Box::new(pi_family::pi()),
@@ -703,6 +704,7 @@ require('readline').createInterface({input:process.stdin}).on('line', line => {
                 None,
                 None,
                 Some(("/goal test".into(), Some("session".into()))),
+                None,
                 #[cfg(windows)]
                 None,
             );

@@ -1,4 +1,6 @@
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
+import { CenteredSpinner } from "@/components/base/empty-state";
+import type { StudioHostProps } from "../studio/StudioHost";
 import { useTranslation } from "react-i18next";
 import BookOpen from "lucide-react/dist/esm/icons/book-open";
 import FolderInput from "lucide-react/dist/esm/icons/folder-input";
@@ -15,6 +17,8 @@ import { DevelopGuideDialog } from "./DevelopGuideDialog";
 import { usePluginsStore } from "../manager/usePlugins";
 import { useMarketplaceStore } from "../marketplace/store";
 import { PluginListTranslateMenu } from "./translation/PluginTranslateControl";
+
+const StudioHost = lazy(() => import("../studio/StudioHost").then(m => ({ default: m.StudioHost })));
 
 const HEADER_BUTTON =
   "flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-body-2-medium text-text-secondary transition-colors hover:bg-background-primary-hover hover:text-text-primary";
@@ -34,7 +38,9 @@ const HEADER_BUTTON_BLOCKED = "disabled:cursor-not-allowed disabled:opacity-50";
  */
 export function PluginHub({
   onCreatePluginChat,
+  studio,
 }: {
+  studio?: StudioHostProps;
   /** 由 ChatCenterPane 提供（它持有 composer ref）；null = 还没有工作区，
    *  开不了会话，按钮置灰。 */
   onCreatePluginChat?: (() => void) | null;
@@ -58,7 +64,9 @@ export function PluginHub({
 
   // Detail is a full-page surface: it owns the whole hub area (including the
   // header row) so the back affordance matches the browse chrome height.
-  if (detailId) {
+  const showStudio = !isWeb && !!studio && view === "studio";
+  if (showStudio && detailId) setDetailId(null);
+  if (detailId && !showStudio) {
     return (
       <PluginDetailPage
         id={detailId}
@@ -71,7 +79,7 @@ export function PluginHub({
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-background-primary-default">
-      <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-separator-border px-4">
+      <div className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-3 border-b border-separator-border px-4 py-1">
         <div className="flex min-w-0 items-center gap-3">
           <h1 className="shrink-0 text-title-3-medium text-text-primary">
             {t("plugins.hub.title")}
@@ -91,9 +99,14 @@ export function PluginHub({
             >
               {t("plugins.hub.installedTab")}
             </PillTab>
+            {!isWeb && studio && (
+              <PillTab variant="gray" isSelected={showStudio} onSelect={() => setView("studio")}>
+                {t("studioEntry.tab")}
+              </PillTab>
+            )}
           </PillTabList>
         </div>
-        <div className="flex shrink-0 items-center gap-1">
+        <div className={showStudio ? "hidden" : "flex shrink-0 items-center gap-1"}>
           <PluginListTranslateMenu />
           <button
             type="button"
@@ -140,20 +153,26 @@ export function PluginHub({
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        {/* 1080px: the market table needs the width its columns promise (the
-            已安装 rows live with the same chrome so switching tabs doesn't
-            shift the frame). */}
-        <div className="mx-auto flex w-full max-w-[1080px] flex-col gap-2 px-6 py-6">
-          {view === "market" ? (
-            <PluginMarketView onOpenDetail={setDetailId} />
-          ) : (
-            <PluginInstalledView onOpenDetail={setDetailId} />
-          )}
+      {showStudio && studio ? (
+        <Suspense fallback={<CenteredSpinner />}>
+          <StudioHost {...studio} />
+        </Suspense>
+      ) : (
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          {/* 1080px: the market table needs the width its columns promise (the
+              已安装 rows live with the same chrome so switching tabs doesn't
+              shift the frame). */}
+          <div className="mx-auto flex w-full max-w-[1080px] flex-col gap-2 px-6 py-6">
+            {view === "market" ? (
+              <PluginMarketView onOpenDetail={setDetailId} />
+            ) : (
+              <PluginInstalledView onOpenDetail={setDetailId} />
+            )}
+          </div>
         </div>
-      </div>
 
-      {guideOpen && <DevelopGuideDialog onClose={() => setGuideOpen(false)} />}
+      )}
+      {guideOpen && !showStudio && <DevelopGuideDialog onClose={() => setGuideOpen(false)} />}
     </div>
   );
 }

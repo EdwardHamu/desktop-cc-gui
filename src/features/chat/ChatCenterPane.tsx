@@ -9,7 +9,7 @@ import { DiffView } from "@/features/git/DiffView";
 import type { DiffTarget } from "@/features/git/store";
 import type { EngineInfo, GitStatus, Workspace } from "@/lib/ipc";
 import { cx } from "@/utils/cx";
-import { creatorChatWorkspace, startCreatorChat } from "@/features/plugins/hub/creator-chat";
+import { creatorChatWorkspace, startCreatorChat, startStudioChat } from "@/features/plugins/hub/creator-chat";
 import { ReleaseNotesPane } from "@/features/update/ReleaseNotesPane";
 import { focusComposerWhenVisible } from "@/features/chat/focus-composer";
 import { TimelineVisibleContext } from "./components/timeline-visibility";
@@ -261,6 +261,13 @@ export function ChatCenterPane({
           <Suspense fallback={<CenteredSpinner />}>
             <PluginHub
               onCreatePluginChat={workspaces.length > 0 ? handleCreatePluginChat : null}
+              studio={{
+                workspaces,
+                currentPath: active?.workspacePath,
+                onCreate: (path, spec) => {
+                  if (startStudioChat(path, spec)) focusComposerWhenVisible(composerInputRef);
+                },
+              }}
             />
           </Suspense>
         </Surface>

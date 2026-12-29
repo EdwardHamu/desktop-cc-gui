@@ -1763,6 +1763,7 @@ export const ipc = {
      *  原生 compact RPC 命令。用户自定义的同名目录命令不会带这个标记，
      *  仍然作为普通提示词发给 CLI。 */
     nativeCompact?: boolean;
+    studioInteractive?: boolean;
     imagePaths: string[] | null;
     model: string | null;
     effort: string | null;

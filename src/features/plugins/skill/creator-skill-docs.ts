@@ -641,6 +641,10 @@ export function buildCreatorSkillFiles(repoRoot = repoRootFromHere()): SkillDocF
     renderExtensionTable(groups, gates),
     renderGroups(groups, scalars, gates),
     renderPermissions(permissions, gates, bridge),
+    "## Studio · ccgui-app",
+    "```ts",
+    read(`${sdkDir}/studio.ts`).replace(/\r\n/g, "\n").trim(),
+    "```\n",
   ].join("\n");
 
   return [{ path: GENERATED_SDK_DOC, content: sdkDoc }];

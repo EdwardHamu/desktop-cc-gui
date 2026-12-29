@@ -38,6 +38,16 @@ function render(props: Partial<Parameters<typeof MessageQueue>[0]> = {}) {
 }
 
 describe("MessageQueue", () => {
+  it("shares one glass surface across the header and scrolling list", async () => {
+    await render();
+
+    const card = container.firstElementChild;
+    expect(card?.matches(".relative.chat-glass-surface")).toBe(true);
+    expect(card?.querySelector(".chat-glass-surface")).toBeNull();
+    expect(card?.querySelector(".overflow-y-auto")?.textContent).toContain("第一条");
+    expect(card?.textContent).toContain("排队消息");
+  });
+
   it("offers send-now per row and reports the row it belongs to", async () => {
     const onSendNow = vi.fn();
     await render({ onSendNow });

@@ -3,6 +3,10 @@ import { joinPath, useFilesStore } from "@/features/files/store";
 import { Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type RefObject } from "react";
 import { useVirtualizer, type Virtualizer } from "@tanstack/react-virtual";
 import { useTranslation } from "react-i18next";
+import { isWeb } from "@/lib/platform";
+import { dismissCenterSurfaces } from "../center-surfaces";
+import { usePluginHubStore } from "@/features/plugins/hub/store";
+import { studioBlock } from "@/features/plugins/studio/delivery";
 import Copy from "lucide-react/dist/esm/icons/copy";
 import FileDown from "lucide-react/dist/esm/icons/file-down";
 import Check from "lucide-react/dist/esm/icons/check";
@@ -548,11 +552,25 @@ function MessageActions({
   forkUnavailable: ForkUnavailable | null;
   onFork: () => void;
 }) {
+  const { t } = useTranslation();
+  const draft = !isWeb && !live && saveDirectory ? studioBlock(text) : null;
   return (
     <div className="flex items-center gap-0.5">
       <CopyButton text={text} disabled={live} />
       {saveDirectory !== undefined && (
         <SaveReplyButton key={saveDirectory} text={text} question={question} workspacePath={saveDirectory} live={live} />
+      )}
+      {draft && saveDirectory && (
+        <button
+          type="button"
+          className="chat-glass-surface relative cursor-pointer rounded-lg border border-separator-border px-2 py-1 text-caption-1-medium text-text-secondary hover:text-text-primary"
+          onClick={() => {
+            dismissCenterSurfaces();
+            usePluginHubStore.getState().openDraft(saveDirectory, draft);
+          }}
+        >
+          {t("studioEntry.preview")}
+        </button>
       )}
       {showFork && (
         <ForkButton

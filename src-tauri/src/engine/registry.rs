@@ -61,6 +61,9 @@ pub(crate) struct FollowupPrefs {
     pub bin: String,
     pub signature: Option<[u8; 32]>,
     pub provider_id: Option<String>,
+    // A parked child retains its Studio capability. Never reuse it for
+    // another registration, a Web send or a plugin/background turn.
+    pub studio: Option<super::pi_studio::Binding>,
 }
 impl FollowupPrefs {
     pub(crate) fn can_reuse(&self, next: &Self) -> bool {
@@ -904,6 +907,7 @@ mod registry_tests {
             bin: "claude".into(),
             signature: Some([0; 32]),
             provider_id: None,
+            studio: None,
         };
         registry.set_awaiting_followup("s-1", "run-1", prefs());
         registry.set_awaiting_followup("s-2", "run-2", prefs());
@@ -1219,6 +1223,7 @@ mod registry_tests {
             bin: "claude".into(),
             signature: Some([0; 32]),
             provider_id: None,
+            studio: None,
         };
         registry.set_awaiting_followup("session-b", "run-b", prefs);
         assert!(registry.live_run_ids(&asked).is_empty());

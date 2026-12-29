@@ -18,7 +18,7 @@ vi.mock("@/lib/ipc", () => ({
 
 import { useChatStore } from "@/features/chat/store";
 import { usePluginHubStore } from "./store";
-import { CREATOR_SKILL_COMMAND, creatorChatWorkspace, startCreatorChat } from "./creator-chat";
+import { CREATOR_SKILL_COMMAND, creatorChatWorkspace, startCreatorChat, startStudioChat } from "./creator-chat";
 
 /**
  * 「创建插件」的入口动作：开一个新会话、把内置 skill 的调用预填进去、把中心面
@@ -74,6 +74,28 @@ describe("creator chat entry", () => {
     expect(usePluginHubStore.getState().active).toBe(false);
     // skill 落盘是 best-effort：调用一次，失败不影响开新会话。
     expect(creatorSkillInstall).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses Pi's explicit skill command for traditional plugins", () => {
+    useChatStore.setState({ activeEngine: "pi" });
+    const key = startCreatorChat(WORKSPACE.path);
+    expect(useChatStore.getState().drafts[key]).toBe("/skill:ccgui-plugin-creator ");
+  });
+
+  it("prepares an editable Studio request without a skill install, sending data or replacing drafts", () => {
+    useChatStore.setState({ activeEngine: "pi" });
+    expect(startStudioChat(WORKSPACE.path, {
+      id: "reading", name: "书架", description: "", view: "cards",
+      fields: [{ key: "title", label: "标题" }], tools: [],
+    })).toBe(true);
+    const state = useChatStore.getState();
+    expect(state.active?.workspacePath).toBe(WORKSPACE.path);
+    const draft = Object.values(state.drafts)[0];
+    expect(draft).toContain("ccgui-app");
+    expect(draft).toContain('"id":"reading"');
+    expect(startStudioChat(WORKSPACE.path)).toBe(false);
+    expect(useChatStore.getState().drafts).toEqual(state.drafts);
+    expect(creatorSkillInstall).not.toHaveBeenCalled();
   });
 
   it("still opens the chat when the skill install fails", async () => {

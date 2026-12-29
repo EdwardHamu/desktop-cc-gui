@@ -692,6 +692,18 @@ describe("stop during an in-flight send", () => {
     expect(vi.mocked(ipc.interruptSession)).toHaveBeenCalledWith("run-9");
   });
 
+  it.each([true, false])("restricts Studio to interactive Pi messages (host=%s)", async (host) => {
+    const tab = { engine: "pi", sessionId: "studio-42", workspacePath: WS };
+    useChatStore.setState({ activeEngine: "pi", openTabs: [tab], active: tab });
+    const runId = "studio-run";
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: tab.sessionId });
+    await useChatStore.getState().send("hello", [], host ? { onStarted: vi.fn() } : undefined);
+    expect(vi.mocked(ipc.sendMessage).mock.calls.at(-1)![0].studioInteractive).toBe(host ? undefined : true);
+    handleEngineEvents([
+      { runId, sessionId: tab.sessionId, engine: "pi", seq: 1, kind: "done", data: { usage: null } },
+    ], engineDeps());
+  });
+
   it("sends Pi goal commands verbatim and defers restored-session notices to the next real prompt", async () => {
     const tab = { engine: "pi", sessionId: "goal-42", workspacePath: WS };
     useChatStore.setState({ activeEngine: "pi", openTabs: [tab], active: tab });

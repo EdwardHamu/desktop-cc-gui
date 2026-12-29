@@ -488,6 +488,11 @@ export function createMessagingActions(
         prompt,
         promptContributions,
         nativeCompact: options?.nativeCompact === true,
+        // Plugin-originated sends use onStarted. Never grant them access to
+        // workspace apps just because they share the desktop chat pipeline.
+        ...(engine === "pi" && !options?.onStarted && !options?.computerUse
+          ? { studioInteractive: true }
+          : {}),
         imagePaths: images.length ? images : null,
         model,
         effort,

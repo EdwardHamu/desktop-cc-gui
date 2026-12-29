@@ -549,3 +549,24 @@ ctx.react: typeof React; // Shared host React instance: external bundles can't r
 | `plugin_exec_run`、`plugin_exec_spawn` | `exec:<bin>` 授权 |
 | `plugin_exec_kill` | 任意 `exec:` 授权 |
 | `plugin_agent_start`、`plugin_agent_interrupt` | `agent` |
+
+## Studio · ccgui-app
+```ts
+/** Non-executable plugin document accepted by the desktop Studio. This is not
+ * a JS manifest: all rendering, storage and agent access belong to the host. */
+export interface StudioSpec {
+  id: string;
+  name: string;
+  description: string;
+  view: "table" | "cards" | "board";
+  fields: StudioField[];
+  tools: ("list" | "add")[];
+}
+
+export interface StudioField {
+  key: string;
+  label: string;
+  /** Omit for plain text. A board groups by the first field with options. */
+  options?: string[];
+}
+```

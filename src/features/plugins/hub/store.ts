@@ -9,14 +9,16 @@ import { create } from "zustand";
 
 export const PLUGIN_HUB_TAB_KEY = "plugin-hub:main";
 
-export type PluginHubView = "market" | "installed";
+export type PluginHubView = "market" | "installed" | "studio";
 
 interface PluginHubState {
   /** The center tab exists (page stays mounted, visibility follows `active`). */
   open: boolean;
   /** The hub is the center pane currently in view. */
   active: boolean;
-  /** 市场 / 已安装 tab inside the page. */
+  studioWorkspace?: string;
+  studioDraft: { workspacePath: string; text: string } | null;
+  openDraft: (workspacePath: string, text: string) => void;
   view: PluginHubView;
   /** Sidebar entry + palette commands: open (or focus) the hub. */
   openHub: (view?: PluginHubView) => void;
@@ -30,6 +32,10 @@ export const usePluginHubStore = create<PluginHubState>()((set, get) => ({
   open: false,
   active: false,
   view: "market",
+  studioDraft: null,
+  openDraft: (workspacePath, text) => set({
+    open: true, active: true, view: "studio", studioWorkspace: workspacePath, studioDraft: { workspacePath, text },
+  }),
 
   // No view argument = keep whatever tab the user left open; a palette
   // command naming a tab switches to it.
@@ -39,6 +45,6 @@ export const usePluginHubStore = create<PluginHubState>()((set, get) => ({
     if (!get().active) return;
     set({ active: false });
   },
-  close: () => set({ open: false, active: false }),
+  close: () => set({ open: false, active: false, studioDraft: null, studioWorkspace: undefined }),
   setView: (view) => set({ view }),
 }));

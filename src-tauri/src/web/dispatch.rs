@@ -682,6 +682,7 @@ fn desktop_only_refusal(cmd: &str) -> Option<String> {
             | "pi_goal_read"
             | "pi_goal_limits_write"
             | "pi_goal_control"
+            | "studio_request"
             | "get_pi_workspace_trust"
             | "set_pi_workspace_trust"
             | "get_omp_workspace_extensions"
@@ -1680,6 +1681,7 @@ mod tests {
             "pi_goal_read",
             "pi_goal_limits_write",
             "pi_goal_control",
+            "studio_request",
             "get_pi_workspace_trust",
             "set_pi_workspace_trust",
             "get_omp_workspace_extensions",
