@@ -4,6 +4,7 @@ import type { ReactNode, Ref } from "react";
 import { memo, useCallback, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { isWeb } from "@/lib/platform";
+import ChevronsUp from "lucide-react/dist/esm/icons/chevrons-up";
 import FolderPlus from "lucide-react/dist/esm/icons/folder-plus";
 import { WORKSPACE_DROP_TARGET_ATTR } from "./workspace-sortable-list";
 import {
@@ -42,17 +43,22 @@ export type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/a
  * footer, context menus) lives in sidebar-chrome.tsx.
  */
 
+const workspaceActionClass =
+  "flex size-7 cursor-pointer items-center justify-center rounded-full text-foreground-icon-secondary transition-colors duration-150 enabled:hover:bg-background-tertiary-hover/55 enabled:hover:text-foreground-icon-primary disabled:cursor-default disabled:opacity-50";
+
 function WorkspaceSectionSwitcher({
   count,
   view,
   onChange,
   headerActions,
+  onCollapseAll,
   onAddWorkspace,
 }: {
   count: number;
   view: "workspaces" | "archived";
   onChange: (view: "workspaces" | "archived") => void;
   headerActions?: ReactNode;
+  onCollapseAll?: () => void;
   onAddWorkspace?: () => void;
 }) {
   const { t } = useTranslation();
@@ -89,9 +95,19 @@ function WorkspaceSectionSwitcher({
         className={cx("ml-auto flex shrink-0 items-center gap-0.5 empty:hidden", view === "archived" && "invisible")}
         {...(view === "archived" ? { inert: "" } : {})}
       >
+        <button
+          type="button"
+          aria-label={t("chat.collapseAllWorkspaces")}
+          title={t("chat.collapseAllWorkspaces")}
+          disabled={!onCollapseAll}
+          onClick={onCollapseAll}
+          className={workspaceActionClass}
+        >
+          <ChevronsUp className="size-4" aria-hidden />
+        </button>
         {headerActions}
         {!isWeb && (
-          <button type="button" aria-label={t("chat.addWorkspace")} title={t("chat.addWorkspaceHint")} onClick={onAddWorkspace} className="flex size-7 cursor-pointer items-center justify-center rounded-full text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary">
+          <button type="button" aria-label={t("chat.addWorkspace")} title={t("chat.addWorkspaceHint")} onClick={onAddWorkspace} className={workspaceActionClass}>
             <FolderPlus className="size-4" aria-hidden />
           </button>
         )}
@@ -196,7 +212,8 @@ export const AiChatSidebar = memo(function AiChatSidebar({
   );
   // 引擎筛选只作用于侧栏树（全局），⌘L 搜索面板与页签不受影响。
   const { filter: engineFilter, setHidden, setGrouped } = useSessionEngineFilter();
-  const { isRepoExpanded, toggleRepoExpanded } = useExpandedWorkspaces(allRepos, activeThreadId);
+  const { isRepoExpanded, toggleRepoExpanded, collapseAllWorkspaces } =
+    useExpandedWorkspaces(allRepos, activeThreadId);
   const { workspaceMenu, closeWorkspaceMenu, openWorkspaceMenu, openArchivedMenu } =
     useWorkspaceMenu(onWorkspaceAlias, onSetWorkspaceArchived, onSetWorkspacePinned);
   const { blankMenu, openBlankMenu, closeBlankMenu } = useBlankMenu();
@@ -253,6 +270,7 @@ export const AiChatSidebar = memo(function AiChatSidebar({
             count={archivedRepos.length}
             view={workspaceView}
             onChange={setWorkspaceView}
+            onCollapseAll={allRepos.some(isRepoExpanded) ? collapseAllWorkspaces : undefined}
             onAddWorkspace={onAddWorkspace}
             headerActions={
               <SessionEngineFilterMenu

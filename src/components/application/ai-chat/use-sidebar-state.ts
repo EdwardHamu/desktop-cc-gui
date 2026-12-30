@@ -143,7 +143,10 @@ export function useExpandedWorkspaces(allRepos: AiChatRepo[], activeThreadId?: s
       if (!isRepoExpanded(repo)) toggleRepoExpanded(repo);
     }
   }
-  return { isRepoExpanded, toggleRepoExpanded };
+  const collapseAllWorkspaces = useCallback(() => {
+    setExpandedWorkspaces(new Set());
+  }, []);
+  return { isRepoExpanded, toggleRepoExpanded, collapseAllWorkspaces };
 }
 
 /** Workspace right-click menu: pointer-anchored, one open at a time. The

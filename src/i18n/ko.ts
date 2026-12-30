@@ -410,6 +410,7 @@ export const ko: Messages = {
     pinWorkspaceFailed: "상단 고정 상태를 저장하지 못했습니다: {{message}}",
     archiveWorkspaceFailed: "작업공간의 보관 상태를 저장하지 못했습니다. {{message}}",
     archivedWorkspaces: "보관됨 ({{count}})",
+    collapseAllWorkspaces: "모든 작업공간 접기",
     selectSession: "세션을 선택하거나 시작하세요",
     thinking: "응답 중",
     retrying: "재시도 중 {{attempt}}/{{max}}",

@@ -427,6 +427,7 @@ export const zh = {
     pinWorkspaceFailed: "置顶状态保存失败：{{message}}",
     archiveWorkspaceFailed: "无法保存工作区的归档状态。{{message}}",
     archivedWorkspaces: "已归档 ({{count}})",
+    collapseAllWorkspaces: "收起全部工作区",
     selectSession: "选择或新建一个会话开始",
     thinking: "响应中",
     retrying: "重试中 {{attempt}}/{{max}}",

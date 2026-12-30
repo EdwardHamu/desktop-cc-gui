@@ -448,6 +448,7 @@ export const en: Messages = {
     pinWorkspaceFailed: "Couldn't save the pin state: {{message}}",
     archiveWorkspaceFailed: "Couldn't save the workspace archive status. {{message}}",
     archivedWorkspaces: "Archived ({{count}})",
+    collapseAllWorkspaces: "Collapse all workspaces",
     selectSession: "Select or start a session",
     thinking: "Responding",
     retrying: "Retrying {{attempt}}/{{max}}",

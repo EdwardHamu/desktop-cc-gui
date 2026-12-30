@@ -43,11 +43,12 @@ async function check() {
   const tabs = host.querySelector<HTMLElement>('[role="tablist"]')!;
   const controls = [...tabs.parentElement!.querySelectorAll("button")];
   const add = controls.filter((b) => b.ariaLabel === i18n.t("chat.addWorkspace"));
+  const collapse = controls.find((b) => b.ariaLabel === i18n.t("chat.collapseAllWorkspaces"));
   const filter = controls.find((b) => b.ariaLabel === i18n.t("chat.engineFilter"));
   const archive = tabs.querySelector<HTMLButtonElement>("#sidebar-archived-tab")!;
   const workspaces = tabs.querySelector<HTMLButtonElement>("#sidebar-workspaces-tab")!;
-  if (add.length !== 1 || !filter) throw new Error("missing or duplicate header control");
-  for (const button of [workspaces, archive, filter, add[0]]) {
+  if (add.length !== 1 || !filter || !collapse) throw new Error("missing or duplicate header control");
+  for (const button of [workspaces, archive, collapse, filter, add[0]]) {
     const r = button.getBoundingClientRect();
     if (r.left < bounds.left || r.right > bounds.right || button.scrollWidth > button.clientWidth) {
       throw new Error("clipped control " + (button.ariaLabel || button.innerText));

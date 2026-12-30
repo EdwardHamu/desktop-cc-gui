@@ -194,6 +194,38 @@ it("remembers which workspaces the user expanded", async () => {
   expect(rowFor("c").getAttribute("aria-expanded")).toBe("false");
 });
 
+it("收起全部工作区及 worktree，保留当前会话和分组，允许单独重新展开", async () => {
+  const onThreadSelect = vi.fn();
+  const parent = {
+    ...repo("parent", true),
+    worktrees: [{ ...repo("child", true), worktree: { branch: "feature" } }],
+  };
+  const other = { ...repo("other"), threads: [{ id: "draft", label: "新对话", time: "", isDraft: true }] };
+  const sections = [{ id: "g", name: "Projects", repos: [parent, other, repo("closed")] }];
+  await act(async () => {
+    root.render(<AiChatSidebar sections={sections} activeThreadId="draft" onThreadSelect={onThreadSelect} />);
+  });
+  const collapse = node.querySelector<HTMLButtonElement>('button[aria-label="chat.collapseAllWorkspaces"]')!;
+  expect(collapse.disabled).toBe(false);
+  expect(rowFor("parent").getAttribute("aria-expanded")).toBe("true");
+  expect(rowFor("other").getAttribute("aria-expanded")).toBe("true");
+
+  await act(async () => collapse.click());
+  expect(collapse.disabled).toBe(true);
+  expect(onThreadSelect).not.toHaveBeenCalled();
+  expect(rowFor("Projects").getAttribute("aria-expanded")).toBe("true");
+  for (const name of ["parent", "other", "closed"]) {
+    expect(rowFor(name).getAttribute("aria-expanded")).toBe("false");
+  }
+  expect(localStorage.getItem(KEY)).toBe("[]");
+
+  await act(async () => rowFor("parent").click());
+  expect(collapse.disabled).toBe(false);
+  expect(rowFor("feature").getAttribute("aria-expanded")).toBe("false");
+  expect(rowFor("other").getAttribute("aria-expanded")).toBe("false");
+  expect(JSON.parse(localStorage.getItem(KEY)!)).toEqual(["parent"]);
+});
+
 it("active draft 新对话会展开其所在的折叠工作区", async () => {
   localStorage.setItem(KEY, JSON.stringify([]));
   await act(async () => {
