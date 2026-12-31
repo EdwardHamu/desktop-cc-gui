@@ -357,6 +357,7 @@ async fn exchange(
     acp: &mut AcpProcess,
     req: &SendRequest,
     killed: &AtomicBool,
+    pid: u32,
 ) -> Result<Option<Value>, String> {
     let init = setup(
         acp,
@@ -468,7 +469,11 @@ async fn exchange(
     // We own the stop handshake: cancel both the prompt and every open
     // server request, not just the outer RPC.
     if killed.load(Ordering::SeqCst) || response.is_err() {
-        let _ = timeout(Duration::from_secs(1), cancel(acp, core, state, &session)).await;
+        let _ = timeout(
+            Duration::from_secs(1),
+            cancel(acp, core, state, &session, pid),
+        )
+        .await;
     }
     let result = response?;
     match result["stopReason"].as_str() {
@@ -479,28 +484,42 @@ async fn exchange(
     }
 }
 
-async fn cancel(acp: &mut AcpProcess, core: &TurnCore, state: &mut TurnState, session: &str) {
+async fn cancel(
+    acp: &mut AcpProcess,
+    core: &TurnCore,
+    state: &mut TurnState,
+    session: &str,
+    pid: u32,
+) {
     let _ = acp
         .write_line(&jsonrpc_notification(
             "session/cancel",
             json!({"sessionId":session}),
         ))
         .await;
-    let Some(entry) = core.registry.get(&core.run_id) else {
+    // A successor may already own the session alias. Target the original
+    // virtual process and send declines only for cards we actually settled.
+    let Some(entry) = core
+        .registry
+        .entry_for_run(&core.run_id, pid, Some(session))
+    else {
         return;
     };
-    let pending = entry
+    let contexts: Vec<_> = entry
         .questions
         .lock()
-        .map(|mut items| std::mem::take(&mut *items))
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|(id, input)| Some((id.clone(), input.get("agyAcp")?.clone())))
+                .collect()
+        })
         .unwrap_or_default();
-    let mut replies = Vec::new();
-    for (request_id, input) in pending {
-        core.dispatch_event(state, EngineEvent::QuestionSettled { request_id });
-        if let Ok(reply) = agy_questions::answer_frame(&input["agyAcp"], None) {
-            replies.push(reply);
-        }
-    }
+    let settled = super::reader::settle_entry_cards(core, state, &entry);
+    let replies = contexts
+        .into_iter()
+        .filter(|(id, _)| settled.contains(id))
+        .filter_map(|(_, context)| agy_questions::answer_frame(&context, None).ok());
     for reply in replies {
         let _ = acp.write_line(&reply).await;
     }
@@ -513,6 +532,7 @@ pub(super) async fn run_acp_turn(
     killed: Arc<AtomicBool>,
     pid: u32,
 ) {
+    let _artifacts = super::send::LaunchArtifacts::take(&mut built);
     let guard = VirtualRunGuard::new(core.registry.clone(), core.run_id.clone(), pid);
     let mut state = TurnState::new(req.session_id.clone());
     #[cfg(any(windows, test))]
@@ -526,10 +546,8 @@ pub(super) async fn run_acp_turn(
         let mut spawned = spawn_piped_acp(&mut built.command, "agy", &req.workspace)?;
         core.registry
             .set_stdin(&core.run_id, spawned.acp.stdin.clone());
-        let result = exchange(&core, &mut state, &mut spawned.acp, &req, &killed).await;
-        for request_id in core.registry.take_questions(&core.run_id) {
-            core.dispatch_event(&mut state, EngineEvent::QuestionSettled { request_id });
-        }
+        let result = exchange(&core, &mut state, &mut spawned.acp, &req, &killed, pid).await;
+        super::reader::settle_pending_cards(&core, &mut state, pid);
         // EOF lets AGY commit native history. An unresponsive CLI must not
         // retain a session lease or leave a tree running after cancellation.
         *spawned.acp.stdin.lock().await = None;
@@ -542,20 +560,16 @@ pub(super) async fn run_acp_turn(
         result
     }
     .await;
-    super::cleanup_staged_files(&built.cleanup_files);
-    match result {
-        Err(error) if !killed.load(Ordering::SeqCst) => {
-            core.dispatch_event(&mut state, EngineEvent::Error(error));
-        }
-        other => {
-            let usage = other.ok().flatten();
-            if let Some(data) = usage.clone() {
-                core.dispatch_event(&mut state, EngineEvent::Usage(data));
-            }
-            let session_id = state.native_session_id.clone();
-            core.dispatch_event(&mut state, EngineEvent::Done { session_id, usage });
+    let (outcome, usage) = match result {
+        Ok(usage) => (Ok(()), usage),
+        Err(error) => (Err(error), None),
+    };
+    if !killed.load(Ordering::SeqCst) {
+        if let Some(data) = usage.clone() {
+            core.dispatch_event(&mut state, EngineEvent::Usage(data));
         }
     }
+    super::qoder_session::finish_acp_turn(&core, &mut state, &killed, outcome, usage);
     drop(guard);
     core.sink.flush();
 }
@@ -572,9 +586,9 @@ mod tests {
         let registry = ProcessRegistry::default();
         let reserve =
             |run| super::super::reserve_chat_run(&registry, "agy", Some("s"), run, false, None);
-        reserve("first").unwrap();
+        let (token, _) = reserve("first").unwrap();
         assert!(reserve("second").is_err());
-        registry.remove_reservation("first");
+        registry.release_launch("first", &token);
         assert!(reserve("second").is_ok());
     }
 

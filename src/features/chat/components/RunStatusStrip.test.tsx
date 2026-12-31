@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import { useChatStore } from "../store";
+import { optimisticMeta } from "../store/engine-session";
 import { piRuntime, type PiRuntimeDelta } from "../store/pi-runtime";
 import { useGitStore } from "@/features/git/store";
 import { RunStatusStrip } from "./RunStatusStrip";
@@ -918,6 +919,26 @@ describe("Pi runtime strip", () => {
     emit({ closed: true });
     expect(container.textContent).not.toContain("正在结束");
     expect(pill("后台任务").textContent).toContain("状态未知");
+  });
+
+  it("withdraws a parked stop confirmation when the native ID becomes ambiguous", async () => {
+    const previous = useChatStore.getState().sessions;
+    const stop = vi.spyOn(ipc, "interruptSession").mockResolvedValue(true);
+    try {
+      emit({}, "done");
+      show();
+      await click(button("结束后台会话"));
+      expect(dialog()).not.toBeNull();
+      act(() => useChatStore.setState({ sessions: [
+        optimisticMeta("pi", id, WS, "first"),
+        optimisticMeta("pi", id, "/another", "second"),
+      ] }));
+      expect(dialog()).toBeNull();
+      expect(container.textContent).not.toContain("结束后台会话");
+      expect(stop).not.toHaveBeenCalled();
+    } finally {
+      act(() => useChatStore.setState({ sessions: previous }));
+    }
   });
 
   it("drops the stop prompt when the parked run resumes, even without job details", async () => {

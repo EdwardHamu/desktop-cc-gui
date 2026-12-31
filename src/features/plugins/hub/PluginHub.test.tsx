@@ -56,6 +56,11 @@ vi.mock("../runtime/loader", () => ({
   unloadPlugin: vi.fn(),
 }));
 vi.mock("../builtin", () => ({ BUILTIN_PLUGINS: [] }));
+vi.mock("../studio/StudioHost", () => ({
+  StudioHost: ({ currentPath, onCreate }: import("../studio/StudioHost").StudioHostProps) => (
+    <button onClick={() => onCreate(currentPath!)}>Create in Studio</button>
+  ),
+}));
 
 import i18n from "@/lib/i18n";
 import { PluginHub } from "./PluginHub";
@@ -715,6 +720,28 @@ describe("PluginHub", () => {
     expect(document.body.textContent).toContain(i18n.t("plugins.market.aiTitle"));
     expect(document.body.textContent).toContain(i18n.t("plugins.market.localTitle"));
     expect(document.body.textContent).toContain(i18n.t("plugins.market.submitTitle"));
+  });
+
+  it("routes Studio creation to the selected workspace and keeps plugin creation separate", async () => {
+    const onCreate = vi.fn();
+    const onCreatePluginChat = vi.fn();
+    await act(async () => {
+      root!.render(<PluginHub
+        studio={{ currentPath: "/workspace", workspaces: [], onCreate }}
+        onCreatePluginChat={onCreatePluginChat}
+      />);
+    });
+    await act(async () => buttonByText(i18n.t("studioEntry.tab")).click());
+    await act(async () => vi.dynamicImportSettled());
+    expect(usePluginHubStore.getState().view).toBe("studio");
+    await act(async () => buttonByText("Create in Studio").click());
+    expect(onCreate).toHaveBeenCalledExactlyOnceWith("/workspace");
+    expect(onCreatePluginChat).not.toHaveBeenCalled();
+
+    await act(async () => buttonByText(i18n.t("plugins.hub.marketTab")).click());
+    expect(container.textContent).not.toContain("Create in Studio");
+    await act(async () => buttonByText(i18n.t("plugins.hub.create")).click());
+    expect(onCreatePluginChat).toHaveBeenCalledOnce();
   });
 
   it("hands 「创建插件」 to the chat layer and blocks it without a workspace", async () => {

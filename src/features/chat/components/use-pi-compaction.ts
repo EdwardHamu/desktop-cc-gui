@@ -4,7 +4,7 @@ import { ipc, type EngineCatalog, type PiCompactionSnapshot } from "@/lib/ipc";
 import { isWeb } from "@/lib/transport";
 import type { AutoCompactControlSettings } from "@/components/application/agent-limits/agent-limits-card";
 import type { ActiveSession } from "../store";
-import { usePiRuntime } from "../store/pi-runtime";
+import { usePiRuntime } from "./use-pi-runtime";
 
 const changed = "ccgui:pi-compaction-changed";
 
@@ -24,7 +24,7 @@ export function usePiCompaction(
   streaming: boolean,
 ) {
   const { t } = useTranslation();
-  const runtime = usePiRuntime(active?.sessionId);
+  const runtime = usePiRuntime(active?.sessionId, active?.workspacePath);
   const context = runtime?.context;
   const workspace = active?.workspacePath;
   const pick = selected?.trim();

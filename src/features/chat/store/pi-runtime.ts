@@ -1,4 +1,3 @@
-import { useSyncExternalStore } from "react";
 import type { EngineEventPayload } from "@/lib/events";
 import { ipc, type Message } from "@/lib/ipc";
 import { isWeb } from "@/lib/transport";
@@ -368,7 +367,3 @@ export class PiRuntimeStore {
 }
 
 export const piRuntime = new PiRuntimeStore();
-
-export function usePiRuntime(sessionId: string | null | undefined): PiRuntime | undefined {
-  return useSyncExternalStore(piRuntime.subscribe, () => piRuntime.get(sessionId));
-}

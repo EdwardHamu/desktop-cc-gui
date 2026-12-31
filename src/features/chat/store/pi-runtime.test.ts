@@ -3,7 +3,7 @@ import { ipc } from "@/lib/ipc";
 import i18n from "@/lib/i18n";
 import type { EngineEventPayload } from "@/lib/events";
 import { useChatStore } from "../store";
-import { handleEngineEvents, settledRuns, type EngineEventDeps } from "./engine-events";
+import { handleEngineEvents, optimisticMeta, settledRuns, type EngineEventDeps } from "./engine-events";
 import { PiRuntimeStore, piRuntime } from "./pi-runtime";
 import { EMPTY_SESSION, runRouting, untrackRun } from "./stream";
 
@@ -44,7 +44,7 @@ beforeEach(() => {
   sessionStorage.clear();
   settledRuns.clear();
   useChatStore.setState({
-    active: tab, openTabs: [tab], streamingByKey: {}, archivedSessionKeys: {},
+    active: tab, openTabs: [tab], sessions: [], streamingByKey: {}, archivedSessionKeys: {},
     bySession: { [key]: { ...EMPTY_SESSION } }, drafts: {}, composerAttachments: {},
   });
 });
@@ -56,6 +56,34 @@ afterEach(() => {
 });
 
 describe("Pi runtime event routing", () => {
+  it("does not project unowned runtime or resumes across colliding workspace ids", () => {
+    const d = deps();
+    useChatStore.setState({ sessions: [
+      optimisticMeta("pi", sessionId, tab.workspacePath, "local"),
+      optimisticMeta("pi", sessionId, "/other", "other"),
+    ] });
+    handleEngineEvents([
+      ev(1, "pi_runtime", { jobs: [job] }),
+      ev(2, "turn_resumed", null),
+    ], d);
+    expect(piRuntime.get(sessionId)).toBeUndefined();
+    expect(runRouting.has(runId)).toBe(false);
+    expect(d.get().bySession[key].streaming).toBe(false);
+  });
+
+  it("does not use an evicted key alone to resume an ambiguous session", () => {
+    const d = deps();
+    d.set(() => ({ sessions: [
+      optimisticMeta("pi", sessionId, tab.workspacePath, "first"),
+      optimisticMeta("pi", sessionId, "/other", "second"),
+    ] }));
+    settledRuns.set(runId, { kind: "done", evictedKey: key });
+    handleEngineEvents([ev(2, "turn_resumed", null)], d);
+    expect(runRouting.has(runId)).toBe(false);
+    expect(d.get().bySession[key].streaming).toBe(false);
+    expect(settledRuns.has(runId)).toBe(true);
+  });
+
   it("keeps manual progress until the response; a failed compact can still resume a parked job", () => {
     const d = deps();
     const compaction = { automatic: false, startedAt: 123, trigger: "manual" as const };

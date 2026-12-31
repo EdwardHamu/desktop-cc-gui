@@ -50,7 +50,7 @@ import { BotsPane } from "./agents-prompts/BotsPane";
 import { PromptsPane } from "./agents-prompts/PromptsPane";
 import { BetaFeaturesSection } from "./BetaFeaturesSection";
 import { builtinSearchEntries } from "./builtin-search";
-import { matchSettingsSearch } from "./settings-search";
+import { createSettingsSearch } from "./settings-search";
 import { CliConfigBody } from "./CliConfigBody";
 import { GeneralSection } from "./GeneralSection";
 import { PerformanceDiagnosticsSection } from "./PerformanceDiagnostics";
@@ -244,8 +244,9 @@ describe("builtinSearchEntries", () => {
     const translate = (key: string) => i18n.t(key, { lng });
     const label = translate("settings.replyMarkdownDirectory");
     expect(i18n.getResource(lng, "translation", "settings.replyMarkdownDirectory")).toBe(label);
+    const search = createSettingsSearch(builtinSearchEntries, translate);
     for (const query of [label, alias, ".md"]) {
-      const hits = matchSettingsSearch(builtinSearchEntries, query, translate);
+      const hits = search(query);
       const hit = hits.find(({ entry }) => entry.page === "general" && entry.anchor === "replyMarkdownDirectory");
       expect(hit?.label).toBe(label);
       expect(hit?.section).toBe(translate("settings.behavior"));

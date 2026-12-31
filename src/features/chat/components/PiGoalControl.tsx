@@ -3,7 +3,8 @@ import { useTranslation } from "react-i18next";
 import { ipc, type PiGoalAction, type PiGoalSnapshot, type PiGoalState } from "@/lib/ipc";
 import { hasPendingUserInput } from "../auto-compact-context";
 import { sessionKey, useChatStore, type ActiveSession } from "../store";
-import { piRuntime, usePiRuntime } from "../store/pi-runtime";
+import { piRuntime } from "../store/pi-runtime";
+import { canShowPiRuntime, usePiRuntime } from "./use-pi-runtime";
 import { routedRunsFor } from "../store/stream";
 import { PiGoalPanel } from "./PiGoalPanel";
 
@@ -53,7 +54,7 @@ export function PiGoalControl({ tab, streaming }: { tab: ActiveSession; streamin
   const { t } = useTranslation();
   const { workspacePath, sessionId } = tab;
   const key = sessionKey("pi", sessionId, workspacePath);
-  const runtime = usePiRuntime(sessionId);
+  const runtime = usePiRuntime(sessionId, workspacePath);
   const parked = runtime?.parkedRunId;
   const routes = streaming ? routedRunsFor(key) : [];
   const runId = parked ?? (routes.length === 1 ? routes[0] : undefined);
@@ -165,6 +166,7 @@ export function PiGoalControl({ tab, streaming }: { tab: ActiveSession; streamin
   const onAction = (request: PiGoalAction) => perform(async () => {
     const { action } = request;
     const state = useChatStore.getState();
+    if (sessionId && !canShowPiRuntime(state, key, workspacePath)) throw new Error("STALE");
     const current = state.bySession[key];
     const running = !!(state.streamingByKey[key] || current?.streaming);
     const owner = piRuntime.get(sessionId)?.parkedRunId;
@@ -191,6 +193,7 @@ export function PiGoalControl({ tab, streaming }: { tab: ActiveSession; streamin
       throw new Error("STALE");
     }
     const latest = useChatStore.getState();
+    if (sessionId && !canShowPiRuntime(latest, key, workspacePath)) throw new Error("STALE");
     const target = latest.bySession[key];
     if (latest.streamingByKey[key] || target?.streaming || target?.loading || target?.queue.length ||
         target?.deliveryUncertain || target?.compaction || hasPendingUserInput(target?.messages ?? []) ||
