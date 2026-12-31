@@ -89,6 +89,16 @@ describe("ReleaseNotesPane", () => {
     return [...container.querySelectorAll("span")].some((el) => el.textContent === label);
   }
 
+  it("applies glass to the header and centered notes column, not the scroll area", async () => {
+    await render();
+
+    const glass = ".chat-glass-surface.relative";
+    expect(container.querySelector(`${glass} > div > h1`)).not.toBeNull();
+    const scroll = container.querySelector(".overflow-y-auto")!;
+    expect(scroll.matches(".chat-glass-surface")).toBe(false);
+    expect(scroll.querySelector(`:scope > .mx-auto${glass}`)).not.toBeNull();
+  });
+
   it("renders the discovered release's manifest notes, not the local entry", async () => {
     useUpdateStore.setState({
       stage: "available",

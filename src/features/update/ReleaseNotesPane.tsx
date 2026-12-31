@@ -106,7 +106,7 @@ function ReleaseHeader({
   const inFlight =
     stage === "downloading" || stage === "installing" || stage === "restarting";
   return (
-    <div className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-separator-border px-4">
+    <div className="chat-glass-surface relative flex h-12 shrink-0 items-center justify-between gap-3 border-b border-separator-border px-4">
       <div className="flex min-w-0 items-center gap-3">
         <h1 className="shrink-0 text-title-3-medium text-text-primary">{t("changelog.title")}</h1>
         {displayVersion && (
@@ -196,7 +196,7 @@ function ReleaseBody({
   const { t } = useTranslation();
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
-      <div className="mx-auto flex w-full max-w-[52rem] flex-col gap-4">
+      <div className="chat-glass-surface relative mx-auto flex w-full max-w-[52rem] flex-col gap-4">
         {body ? (
           <ChangelogMarkdown text={body} />
         ) : parts.length > 0 ? (
