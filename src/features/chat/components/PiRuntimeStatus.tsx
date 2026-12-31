@@ -35,9 +35,19 @@ const stateKeys = {
   waiting: "chat.piRuntime.waiting",
   completed: "chat.agentStatusDone",
   failed: "chat.piRuntime.failed",
+  timed_out: "chat.piRuntime.timedOut",
+  partial: "chat.piRuntime.partial",
   cancelled: "chat.piRuntime.cancelled",
   unknown: "chat.piRuntime.unknown",
 } satisfies Record<Progress, string>;
+
+const reasonKeys = {
+  "Missing tool": "chat.piRuntime.missingTool",
+  "Unknown model": "chat.piRuntime.unknownModel",
+  "Model unavailable": "chat.piRuntime.modelUnavailable",
+  "Output limit": "chat.piRuntime.outputLimit",
+  "Timed out": "chat.piRuntime.executionTimedOut",
+} satisfies Record<NonNullable<PiJob["reason"]>, string>;
 
 function StateBadge({ state }: { state: Progress }) {
   const { t } = useTranslation();
@@ -48,8 +58,8 @@ function StateBadge({ state }: { state: Progress }) {
         "inline-flex shrink-0 items-center gap-1 text-caption-2-medium",
         active && "text-[var(--color-status-streaming)]",
         state === "completed" && "text-[var(--color-status-unseen)]",
-        (state === "failed" || state === "blocked") && "text-text-error-primary",
-        (state === "waiting" || state === "unknown") && "text-text-warning-primary",
+        (state === "failed" || state === "timed_out" || state === "blocked") && "text-text-error-primary",
+        (state === "waiting" || state === "partial" || state === "unknown") && "text-text-warning-primary",
       )}
     >
       <span aria-hidden className={cx("size-1.5 rounded-full bg-current", active && "motion-safe:animate-pulse")} />
@@ -150,6 +160,10 @@ function usePanelClock(live: boolean) {
   return now;
 }
 
+function agentDuration(ms: number | undefined) {
+  return ms === 0 ? "0.0s" : formatDuration(ms);
+}
+
 function JobPanel({ jobs }: { jobs: PiJob[] }) {
   const { t, i18n } = useTranslation();
   const now = usePanelClock(jobs.some(hasLiveClock));
@@ -161,7 +175,12 @@ function JobPanel({ jobs }: { jobs: PiJob[] }) {
     <ul className={listClass}>
       {jobs.map((job) => {
         const end = hasLiveClock(job) ? now : job.endedAt;
-        const elapsed = validTime(job.startedAt) && validTime(end) ? formatDuration(end - job.startedAt) : null;
+        const measured = validTime(job.startedAt) && validTime(end) && end >= job.startedAt
+          ? end - job.startedAt : undefined;
+        const agent = job.kind === "subagent";
+        const elapsed = agent ? agentDuration(measured ?? job.elapsedMs) : formatDuration(measured);
+        const waited = agent && agentDuration(job.waitedMs);
+        const reason = agent && job.reason && Object.hasOwn(reasonKeys, job.reason) && t(reasonKeys[job.reason]);
         return (
           <li key={job.kind + ":" + job.id} className="space-y-1 py-2">
             <div className="flex items-start gap-2">
@@ -174,9 +193,11 @@ function JobPanel({ jobs }: { jobs: PiJob[] }) {
               {validTime(job.startedAt) && <span>{t("chat.piRuntime.started", { time: date.format(job.startedAt) })}</span>}
               {validTime(job.endedAt) && <span>{t("chat.piRuntime.ended", { time: date.format(job.endedAt) })}</span>}
               {elapsed && <span>{t("chat.piRuntime.elapsed", { duration: elapsed })}</span>}
+              {waited && <span>{t("chat.piRuntime.waited", { duration: waited })}</span>}
+              {reason && <span>{t("chat.piRuntime.reason", { reason })}</span>}
               {job.exitCode != null && <span>{t("chat.piRuntime.exitCode", { code: job.exitCode })}</span>}
             </div>
-            {job.summary && <p className="rounded-md bg-background-secondary-default px-2 py-1.5 whitespace-pre-wrap">{job.summary}</p>}
+            {!agent && job.summary && <p className="rounded-md bg-background-secondary-default px-2 py-1.5 whitespace-pre-wrap">{job.summary}</p>}
           </li>
         );
       })}
@@ -221,7 +242,8 @@ export function piRuntimeSections(runtime: PiRuntime | undefined, t: TFunction):
     const Icon = agent ? Bot : Terminal;
     const done = jobs.filter((job) => job.state === "completed").length;
     const states = new Set(jobs.map((job) => job.state));
-    const attention = (["failed", "unknown", "waiting", "cancelled", "queued"] as const).find((state) => states.has(state));
+    const attention = (["failed", "timed_out", "partial", "unknown", "waiting", "cancelled", "queued"] as const)
+      .find((state) => states.has(state));
     sections.push({
       id: agent ? "piSubagents" : "piBackground",
       label: t(agent ? "chat.subagentPill" : "chat.runActivity.backgroundTasks"),

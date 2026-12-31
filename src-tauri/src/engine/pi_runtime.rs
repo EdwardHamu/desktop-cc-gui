@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 
 const SUB: &str = "subagent";
 const BG: &str = "background";
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 #[derive(Default)]
 pub(super) struct PiRuntime {
@@ -23,20 +24,47 @@ struct Call {
     label: Option<String>,
     clear_plan: bool,
     all_sessions: bool,
+    task_id: Option<String>,
+}
+
+fn background_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "bg_task"
+            | "bg_status"
+            | "bg_task_spawn"
+            | "bg_task_watch"
+            | "bg_task_status"
+            | "bg_task_list"
+            | "bg_task_stop"
+            | "bg_task_log"
+    )
+}
+
+fn tracked_tool(name: &str) -> bool {
+    matches!(name, "update_todo" | "get_todo" | "bg_task_spawn_batch")
+        || name.starts_with("subagent_")
+        || background_tool(name)
 }
 
 impl Call {
     fn start(name: &str, args: &Value) -> Option<Self> {
         let mut call = Self::default();
         match name {
-            "subagent_spawn" => call.model = label(&args["model"]),
+            "subagent_spawn" => {
+                call.model = label(&args["model"]);
+                call.label = args["label"].as_str().and_then(subagent_label);
+            }
             "update_todo" => {
                 call.clear_plan =
                     args["newTask"] == true || args["todo"].as_array().is_some_and(Vec::is_empty)
             }
-            "bg_task" | "bg_task_spawn" | "bg_task_watch" | "bg_task_status" | "bg_task_list"
-            | "bg_task_stop" => {
+            _ if background_tool(name) => {
                 call.action = args["action"].as_str().unwrap_or_default().to_owned();
+                call.task_id = args["id"]
+                    .as_str()
+                    .filter(|id| valid_id(id))
+                    .map(str::to_owned);
                 call.label = label(&args["name"]);
                 call.all_sessions = args["all"] == true;
             }
@@ -59,6 +87,58 @@ fn label(value: &Value) -> Option<String> {
     (!s.is_empty() && !s.contains(char::is_control)).then(|| s.chars().take(128).collect())
 }
 
+// Ordinary display.label can be a task excerpt. Only a spawn argument or
+// Inspect's separately constructed, privacy-filtered name is authoritative.
+enum SubagentSource<'a> {
+    Spawn(Call),
+    Inspect(&'a Value),
+    Wait,
+    Other,
+}
+
+fn subagent_label(raw: &str) -> Option<String> {
+    if raw.chars().take(81).count() > 80 || raw.contains(char::is_control) {
+        return None;
+    }
+    let name = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!name.is_empty()).then_some(name)
+}
+
+fn label_suffix(display: &Value) -> Option<String> {
+    let index = display["labelIndex"].as_u64()?;
+    (2..=MAX_SAFE_INTEGER)
+        .contains(&index)
+        .then(|| format!(" ({index})"))
+}
+
+fn inspect_label(job: &Value, display: &Value) -> Option<String> {
+    let name = display["label"].as_str()?;
+    let suffix = label_suffix(display).unwrap_or_default();
+    let base = name.strip_suffix(&suffix)?;
+    if subagent_label(base).as_deref() != Some(base)
+        || base
+            .strip_prefix("Job #")
+            .is_some_and(|n| n.parse::<u64>().is_ok())
+    {
+        return None;
+    }
+    for key in [
+        "jobId",
+        "task",
+        "result",
+        "error",
+        "resultSummary",
+        "errorSummary",
+    ] {
+        if let Some(text) = job[key].as_str() {
+            if name == text || (text.encode_utf16().count() > 3 && name.contains(text)) {
+                return None;
+            }
+        }
+    }
+    Some(name.to_owned())
+}
+
 fn valid_id(id: &str) -> bool {
     (1..=160).contains(&id.len())
         && id
@@ -79,8 +159,12 @@ fn state(raw: &str) -> Option<&'static str> {
     })
 }
 
+fn active_state(state: &str) -> bool {
+    matches!(state, "queued" | "running" | "waiting")
+}
+
 fn active(state: &Value) -> bool {
-    matches!(state.as_str(), Some("queued" | "running" | "waiting"))
+    state.as_str().is_some_and(active_state)
 }
 
 fn text(result: &Value) -> &str {
@@ -133,10 +217,7 @@ impl PiRuntime {
                 let name = frame["toolName"].as_str()?;
                 let id = frame["toolCallId"].as_str()?;
                 // Some providers reuse short IDs across turns.
-                if matches!(name, "update_todo" | "get_todo")
-                    || name.starts_with("subagent_")
-                    || name.starts_with("bg_task")
-                {
+                if tracked_tool(name) {
                     self.recent.retain(|seen| seen != id);
                     if let Some(call) = Call::start(name, &frame["args"]) {
                         self.calls.insert(id.to_owned(), call);
@@ -164,10 +245,7 @@ impl PiRuntime {
         let Some(name) = frame["toolName"].as_str() else {
             return;
         };
-        if !matches!(name, "update_todo" | "get_todo")
-            && !name.starts_with("subagent_")
-            && !name.starts_with("bg_task")
-        {
+        if !tracked_tool(name) {
             return;
         }
         // Pi emits both tool_execution_end and message_end(toolResult). In
@@ -189,13 +267,30 @@ impl PiRuntime {
             return;
         }
         match name {
-            "subagent_spawn" | "subagent_wait" | "subagent_cancel" => {
-                self.subagent(details, call.model, jobs)
-            }
+            "subagent_spawn" => self.subagent(details, SubagentSource::Spawn(call), jobs),
+            "subagent_wait" => self.subagent(details, SubagentSource::Wait, jobs),
+            "subagent_cancel" => self.subagent(details, SubagentSource::Other, jobs),
             "subagent_inspect" => {
+                // Display rows and job summaries have independent ordering.
+                // Ambiguous IDs must not attach another job's metadata.
+                let mut displays = HashMap::new();
+                if let Some(rows) = details["display"]["jobs"].as_array() {
+                    for row in rows {
+                        if let Some(id) = row["jobId"].as_str().filter(|id| valid_id(id)) {
+                            displays
+                                .entry(id)
+                                .and_modify(|d| *d = &Value::Null)
+                                .or_insert(row);
+                        }
+                    }
+                }
                 if let Some(items) = details["jobs"].as_array() {
                     for item in items {
-                        self.subagent(item, None, jobs);
+                        let display = item["jobId"]
+                            .as_str()
+                            .and_then(|id| displays.get(id).copied())
+                            .unwrap_or(&Value::Null);
+                        self.subagent(item, SubagentSource::Inspect(display), jobs);
                     }
                 }
             }
@@ -221,8 +316,7 @@ impl PiRuntime {
                     }
                 }
             }
-            "bg_task" | "bg_task_spawn" | "bg_task_watch" | "bg_task_status" | "bg_task_stop"
-            | "bg_task_list" => {
+            _ if background_tool(name) => {
                 let action = name.strip_prefix("bg_task_").unwrap_or(&call.action);
                 if call.all_sessions || details["status"] == "outcome_unknown" {
                     return;
@@ -238,11 +332,21 @@ impl PiRuntime {
                             }
                         }
                     }
-                } else if matches!(
-                    action,
-                    "spawn" | "watch" | "status" | "stop" | "rebind" | ""
-                ) {
-                    if let Some((id, data)) = background(result, action, &call) {
+                } else if action == "log" {
+                    // A log can settle a known task, never discover a new one.
+                    let Some(id) = call.task_id else { return };
+                    let Some(status) = log_terminal(text(result), &id) else {
+                        return;
+                    };
+                    if self.jobs.contains_key(&(BG, id.clone())) {
+                        self.upsert(BG, &id, json!({"state":status}), jobs);
+                    }
+                } else if matches!(action, "spawn" | "watch" | "status" | "stop" | "rebind") {
+                    // Without a wrapper action the result could be arbitrary log output.
+                    let Some((id, data)) = background(result, action, &call) else {
+                        return;
+                    };
+                    if call.task_id.is_none_or(|requested| requested == id) {
                         self.upsert(BG, &id, data, jobs);
                     }
                 }
@@ -255,7 +359,7 @@ impl PiRuntime {
     fn message(&mut self, msg: &Value, jobs: &mut Vec<Value>) {
         let d = &msg["details"];
         match msg["customType"].as_str() {
-            Some("pi-subagents-completion") => self.subagent(d, None, jobs),
+            Some("pi-subagents-completion") => self.subagent(d, SubagentSource::Other, jobs),
             Some("pi-subagents-message") => {
                 let Some(id) = d["jobId"].as_str().filter(|id| valid_id(id)) else {
                     return;
@@ -282,17 +386,75 @@ impl PiRuntime {
         }
     }
 
-    fn subagent(&mut self, details: &Value, model: Option<String>, jobs: &mut Vec<Value>) {
-        let Some(id) = details["jobId"].as_str() else {
+    fn subagent(&mut self, details: &Value, source: SubagentSource<'_>, jobs: &mut Vec<Value>) {
+        let Some(id) = details["jobId"].as_str().filter(|id| valid_id(id)) else {
             return;
         };
         // timedOut/interrupted describe the wait itself, not the child.
-        let Some(status) = details["state"].as_str().and_then(state) else {
+        let Some(status) = details["state"].as_str().and_then(|raw| match raw {
+            "partial" => Some("partial"),
+            "timed_out" => Some("timed_out"),
+            _ => state(raw),
+        }) else {
             return;
         };
         let mut data = json!({"state":status});
-        if let Some(model) = model {
-            data["model"] = model.into();
+        let display = match &source {
+            SubagentSource::Inspect(row) => *row,
+            _ => &details["display"],
+        };
+        let millis = |key: &str| display[key].as_u64().filter(|n| *n <= MAX_SAFE_INTEGER);
+        if let Some(elapsed) = millis("elapsedMs") {
+            data["elapsedMs"] = elapsed.into();
+        }
+        match source {
+            SubagentSource::Spawn(call) => {
+                if let Some(model) = call.model {
+                    data["model"] = model.into();
+                }
+                if let Some(mut name) = call.label {
+                    if let Some(suffix) = label_suffix(display) {
+                        if display["label"] == format!("{name}{suffix}") {
+                            name.push_str(&suffix);
+                        }
+                    }
+                    data["label"] = name.into();
+                }
+            }
+            SubagentSource::Inspect(row) => {
+                // Like Pi's Inspect view, require a valid elapsed snapshot for
+                // the name. A later inspection cannot rename an existing job.
+                if data["elapsedMs"].is_number()
+                    && self
+                        .jobs
+                        .get(&(SUB, id.to_owned()))
+                        .is_none_or(|j| j["label"].is_null())
+                {
+                    if let Some(name) = inspect_label(details, row) {
+                        data["label"] = name.into();
+                    }
+                }
+                if matches!(status, "failed" | "partial" | "timed_out") {
+                    if let Some(reason) = row["reason"].as_str().filter(|r| {
+                        matches!(
+                            *r,
+                            "Missing tool"
+                                | "Unknown model"
+                                | "Model unavailable"
+                                | "Output limit"
+                                | "Timed out"
+                        )
+                    }) {
+                        data["reason"] = reason.into();
+                    }
+                }
+            }
+            SubagentSource::Wait => {
+                if let Some(waited) = millis("waitedMs") {
+                    data["waitedMs"] = waited.into();
+                }
+            }
+            SubagentSource::Other => {}
         }
         copy_times(&mut data, details);
         self.upsert(SUB, id, data, jobs);
@@ -311,6 +473,16 @@ impl PiRuntime {
         // but must never resurrect it. An inspect snapshot only sees running
         // while the child is waiting for an answer.
         if !old.is_null() && (!active(old) || (old != "queued" && data["state"] == "queued")) {
+            if kind == SUB && data["state"] != *old {
+                // A late active snapshot can supply missing identity or start
+                // time, never replace terminal timing or failure information.
+                if let Some(fields) = data.as_object_mut() {
+                    fields.retain(|key, _| {
+                        matches!(key.as_str(), "label" | "model" | "startedAt")
+                            && job[key].is_null()
+                    });
+                }
+            }
             data["state"] = old.clone();
         }
         // pending() runs for every RPC frame, including every output token.
@@ -337,6 +509,31 @@ impl PiRuntime {
         }
         jobs.push(job.clone());
     }
+}
+
+// Only the envelope header is trusted. Never scan log lines for status,
+// exit codes or timestamps, even if they look like another tool result.
+fn log_terminal(body: &str, id: &str) -> Option<&'static str> {
+    let mut lines = body.lines();
+    let header = lines.next()?.strip_prefix(id)?.strip_prefix(' ')?;
+    let raw = if let Some(log) = header.strip_prefix("log (") {
+        let (status, suffix) = log.split_once(')')?;
+        if !suffix.is_empty() {
+            let (rows, unit) = suffix.strip_prefix(" · newest ")?.split_once(' ')?;
+            if rows.parse::<usize>().ok()? == 0 || !matches!(unit, "display row" | "display rows") {
+                return None;
+            }
+        }
+        status
+    } else if let Some(log) = header.strip_prefix("raw log (") {
+        log.strip_suffix(')')?
+    } else if lines.next()? == "stdout:" {
+        // Durable logs start with "<id> <status>" followed by "stdout:".
+        header
+    } else {
+        return None;
+    };
+    state(raw).filter(|s| !active_state(s))
 }
 
 fn callback_row(line: &str) -> Option<(&str, &'static str)> {
@@ -603,11 +800,120 @@ mod tests {
     }
 
     #[test]
+    fn named_child_uses_only_explicit_name_and_separate_wait_timing() {
+        let mut rt = PiRuntime::default();
+        start(
+            &mut rt,
+            "subagent_spawn",
+            json!({"label":"检查 配置","task":"secret"}),
+        );
+        let mut spawn = tool(
+            "subagent_spawn",
+            json!({
+                "jobId":"a", "state":"queued",
+                "display":{"label":"检查 配置 (2)","labelIndex":2,"elapsedMs":0}
+            }),
+            "",
+        );
+        spawn["toolCallId"] = "c".into();
+        assert_eq!(
+            rt.observe(&spawn).unwrap()["jobs"][0]["label"],
+            "检查 配置 (2)"
+        );
+        let wait = tool(
+            "subagent_wait",
+            json!({
+                "jobId":"a","state":"running","timedOut":true,
+                "display":{"label":"secret","elapsedMs":123,"waitedMs":45}
+            }),
+            "",
+        );
+        assert_eq!(
+            rt.observe(&wait).unwrap()["jobs"][0],
+            json!({
+                "kind":SUB,"id":"a","state":"running","label":"检查 配置 (2)",
+                "elapsedMs":123,"waitedMs":45
+            })
+        );
+        let end = custom(
+            "pi-subagents-completion",
+            json!({
+                "jobId":"a","state":"partial","result":"secret",
+                "display":{"elapsedMs":234,"label":"secret"}
+            }),
+            "",
+        );
+        assert_eq!(
+            rt.observe(&end).unwrap()["jobs"][0],
+            json!({
+                "kind":SUB,"id":"a","state":"partial","label":"检查 配置 (2)",
+                "elapsedMs":234,"waitedMs":45
+            })
+        );
+        assert!(rt.observe(&wait).is_none());
+        assert_eq!(rt.pending(), 0);
+    }
+
+    #[test]
+    fn inspect_joins_unique_snapshots_by_id_without_private_text() {
+        let mut rt = PiRuntime::default();
+        let frame = tool(
+            "subagent_inspect",
+            json!({
+                "jobs":[
+                    {"jobId":"a","state":"timed_out"},
+                    {"jobId":"b","state":"partial","errorSummary":"secret"},
+                    {"jobId":"c","state":"failed"},
+                    {"jobId":"d","state":"running"}
+                ],
+                "display":{"jobs":[
+                    {"jobId":"d","label":"unsafe","elapsedMs":-1},
+                    {"jobId":"c","label":"wrong"},
+                    {"jobId":"c","label":"ambiguous"},
+                    {"jobId":"b","label":"contains secret","elapsedMs":9,"reason":"private error"},
+                    {"jobId":"a","label":"检查","elapsedMs":88,"reason":"Timed out"}
+                ]}
+            }),
+            "",
+        );
+        assert_eq!(
+            rt.observe(&frame).unwrap()["jobs"],
+            json!([
+                {"kind":SUB,"id":"a","state":"timed_out","label":"检查","elapsedMs":88,"reason":"Timed out"},
+                {"kind":SUB,"id":"b","state":"partial","elapsedMs":9},
+                {"kind":SUB,"id":"c","state":"failed"},
+                {"kind":SUB,"id":"d","state":"running"}
+            ])
+        );
+        assert_eq!(rt.pending(), 1);
+    }
+
+    #[test]
+    fn task_fallback_and_untrusted_duplicate_suffix_are_not_projected() {
+        for (args, expected) in [
+            (json!({"task":"secret"}), Value::Null),
+            (json!({"label":"ok"}), json!("ok")),
+        ] {
+            let mut rt = PiRuntime::default();
+            start(&mut rt, "subagent_spawn", args);
+            let mut frame = tool(
+                "subagent_spawn",
+                json!({
+                    "jobId":"a","state":"queued","display":{"label":"secret","labelIndex":2}
+                }),
+                "",
+            );
+            frame["toolCallId"] = "c".into();
+            assert_eq!(rt.observe(&frame).unwrap()["jobs"][0]["label"], expected);
+        }
+    }
+
+    #[test]
     fn terminal_child_wins_in_every_delivery_order() {
         for (raw, expected) in [
             ("cancelled", "cancelled"),
-            ("partial", "failed"),
-            ("timed_out", "failed"),
+            ("partial", "partial"),
+            ("timed_out", "timed_out"),
             ("failed", "failed"),
         ] {
             let events = [
@@ -759,6 +1065,117 @@ mod tests {
         );
         assert_eq!(rt.pending(), 0);
         assert!(rt.observe(&spawn).is_none());
+    }
+
+    fn running_background() -> PiRuntime {
+        let mut rt = PiRuntime::default();
+        start(&mut rt, "bg_task_spawn", json!({"callback":false}));
+        let mut spawn = tool(
+            "bg_task_spawn",
+            json!({"id":"x"}),
+            "Started background process x. Status: running.",
+        );
+        spawn["toolCallId"] = "c".into();
+        rt.observe(&spawn);
+        assert_eq!(rt.pending(), 1);
+        rt
+    }
+
+    fn finish(rt: &mut PiRuntime, name: &str, args: Value, body: &str) -> Option<Value> {
+        start(rt, name, args);
+        let mut end = tool(name, Value::Null, body);
+        end["toolCallId"] = "c".into();
+        rt.observe(&end)
+    }
+
+    #[test]
+    fn bg_status_settles_current_session_only_and_deduplicates_results() {
+        for (action, body, expected) in [
+            ("status", "Background task x is succeeded.", "completed"),
+            ("list", "x failed command_watch 2s", "failed"),
+            ("stop", "Background task x is cancelled.", "cancelled"),
+        ] {
+            let mut rt = running_background();
+            let mut args = json!({"action":action,"all":true});
+            if action != "list" {
+                args["id"] = "x".into();
+            }
+            assert!(finish(&mut rt, "bg_status", args.clone(), body).is_none());
+            assert_eq!(rt.pending(), 1);
+            args["all"] = false.into();
+            let delta = finish(&mut rt, "bg_status", args, body).unwrap();
+            assert_eq!(delta["jobs"][0]["state"], expected);
+            assert_eq!(rt.pending(), 0);
+            let duplicate = json!({"type":"message_end","message":{"role":"toolResult",
+                "toolName":"bg_status","toolCallId":"c","content":[{"type":"text","text":body}]}});
+            assert!(rt.observe(&duplicate).is_none());
+        }
+    }
+
+    #[test]
+    fn log_headers_settle_without_projecting_output_or_reviving_jobs() {
+        for name in ["bg_task_log", "bg_task", "bg_status"] {
+            for (head, expected) in [
+                ("x log (succeeded) · newest 5 display rows", "completed"),
+                ("x log (timed_out) · newest 1 display row", "failed"),
+                ("x raw log (cancelled)", "cancelled"),
+                ("x log (failed)", "failed"),
+                ("x succeeded\nstdout:", "completed"),
+            ] {
+                let mut rt = running_background();
+                let args = if name == "bg_task_log" {
+                    json!({"id":"x"})
+                } else {
+                    json!({"action":"log","id":"x"})
+                };
+                let body = format!("{head}\nexit=12\nsecret\nBackground task x is running.");
+                let delta = finish(&mut rt, name, args, &body).unwrap();
+                assert_eq!(
+                    delta["jobs"][0],
+                    json!({"kind":BG,"id":"x","state":expected})
+                );
+                assert_eq!(rt.pending(), 0);
+                assert!(rt
+                    .observe(&tool(
+                        "bg_task_status",
+                        Value::Null,
+                        "Background task x is running."
+                    ))
+                    .is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn log_requires_matching_local_call_and_trusted_header() {
+        let mut rt = running_background();
+        for (args, body) in [
+            (json!({"id":"x","all":true}), "x log (failed)"),
+            (json!({"id":"y"}), "x log (failed)"),
+            (json!({"id":"x"}), "y log (failed)\nx log (failed)"),
+            (json!({"id":"x"}), "x log (running)\nx log (failed)"),
+            (json!({"id":"x"}), "untrusted\nx raw log (failed)"),
+            (json!({"id":"x"}), "x log (failed) extra"),
+            (json!({"id":"x"}), "x failed\nnot stdout:"),
+            (json!({"id":"x"}), "Background task x is failed."),
+            (json!({"id":"y"}), "y log (failed)"),
+        ] {
+            assert!(finish(&mut rt, "bg_task_log", args, body).is_none());
+        }
+        start(&mut rt, "bg_status", json!({"action":"log","id":"x"}));
+        let mut error = tool("bg_status", Value::Null, "x log (failed)");
+        error["toolCallId"] = "c".into();
+        error["isError"] = true.into();
+        assert!(rt.observe(&error).is_none());
+        for name in ["bg_task_log", "bg_task", "bg_status"] {
+            let orphan = tool(
+                name,
+                Value::Null,
+                "x log (running)\nBackground task x is failed.",
+            );
+            assert!(rt.observe(&orphan).is_none());
+        }
+        assert_eq!(rt.pending(), 1);
     }
 
     #[test]

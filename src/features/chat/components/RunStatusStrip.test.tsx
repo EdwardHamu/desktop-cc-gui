@@ -841,6 +841,66 @@ describe("Pi runtime strip", () => {
     expect(panel().textContent).not.toContain("状态未知");
   });
 
+  it("prioritizes subagent exceptions without counting partial or timed out jobs as completed", async () => {
+    emit({ jobs: [
+      { id: "done", kind: "subagent", state: "completed" },
+      { id: "live", kind: "subagent", state: "running" },
+      { id: "lost", kind: "subagent", state: "unknown" },
+      { id: "short", kind: "subagent", state: "partial", label: "复核 (2)", reason: "Output limit",
+        startedAt: 1000, endedAt: 3500, elapsedMs: 9000, waitedMs: 700 },
+    ] });
+    show();
+    expect(pill("子代理").textContent).toContain("部分完成");
+    expect(pill("子代理").textContent).toContain("运行中");
+    emit({ jobs: [{ id: "late", kind: "subagent", state: "timed_out", reason: "Timed out", elapsedMs: 62000 }] });
+    expect(pill("子代理").textContent).toContain("已超时");
+    expect(pill("子代理").textContent).not.toContain("部分完成");
+    emit({ jobs: [
+      { id: "tools", kind: "subagent", state: "failed", reason: "Missing tool" },
+      { id: "missing", kind: "subagent", state: "failed", reason: "Unknown model" },
+      { id: "offline", kind: "subagent", state: "failed", reason: "Model unavailable" },
+    ] });
+    expect(pill("子代理").textContent).toContain("失败");
+    expect(pill("子代理").textContent).toContain("1/8");
+    await click(pill("子代理"));
+    for (const text of ["复核 (2)", "short", "部分完成", "耗时：2.5s", "等待耗时：0.7s", "原因：达到输出上限",
+      "已超时", "耗时：1m2s", "原因：执行超时", "原因：缺少工具", "原因：未知模型", "原因：模型不可用"]) {
+      expect(panel().textContent).toContain(text);
+    }
+    expect(panel().textContent).not.toContain("9.0s");
+  });
+
+  it("prefers the live clock over a snapshot and falls back to reported durations without a reliable interval", async () => {
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    emit({ jobs: [
+      { id: "live", kind: "subagent", state: "running", startedAt: now - 5000, elapsedMs: 800, waitedMs: 0 },
+      { id: "snapshot", kind: "subagent", state: "running", elapsedMs: 1200 },
+      { id: "reversed", kind: "subagent", state: "partial", startedAt: 5000, endedAt: 4000, elapsedMs: 2300 },
+    ] });
+    show();
+    await click(pill("子代理"));
+    for (const text of ["耗时：5.0s", "等待耗时：0.0s", "耗时：1.2s", "耗时：2.3s"]) {
+      expect(panel().textContent).toContain(text);
+    }
+    expect(panel().textContent).not.toContain("0.8s");
+    emit({ closed: true });
+    expect(panel().textContent).toContain("耗时：0.8s");
+    expect(panel().textContent).not.toContain("5.0s");
+  });
+
+  it("never renders subagent output or unrecognized reasons even from a legacy snapshot", async () => {
+    const snapshot = { jobs: [
+      { id: "private", kind: "subagent", state: "failed", reason: "raw error", summary: "private output" },
+      { id: "other", kind: "subagent", state: "failed", reason: "constructor" },
+    ] };
+    vi.spyOn(piRuntime, "get").mockReturnValue(snapshot as ReturnType<typeof piRuntime.get>);
+    show();
+    await click(pill("子代理"));
+    expect(panel().textContent).toContain("private");
+    expect(panel().textContent).not.toMatch(/原因：|raw error|private output|constructor/);
+  });
+
   it("keeps same-id jobs separate and never treats an RPC exit or exit code as completion", async () => {
     emit({ jobs: [
       { id: "1", kind: "subagent", state: "running", label: "检查", model: "test-model" },

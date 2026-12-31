@@ -4,7 +4,7 @@ import i18n from "@/lib/i18n";
 import type { EngineEventPayload } from "@/lib/events";
 import { useChatStore } from "../store";
 import { handleEngineEvents, optimisticMeta, settledRuns, type EngineEventDeps } from "./engine-events";
-import { PiRuntimeStore, piRuntime } from "./pi-runtime";
+import { piHistoryAgents, PiRuntimeStore, piRuntime } from "./pi-runtime";
 import { EMPTY_SESSION, runRouting, untrackRun } from "./stream";
 
 vi.mock("@/lib/ipc", () => ({
@@ -227,6 +227,131 @@ describe("Pi runtime event routing", () => {
     expect(s.bySession[key].messages).toHaveLength(0);
     expect(s.drafts[key]).toBe("unsent");
     expect(piRuntime.get(sessionId)?.parkedRunId).toBe(runId);
+  });
+});
+
+describe("Pi subagent snapshots", () => {
+  function tool(name: string, details: unknown, args?: unknown) {
+    return { seq: 1, ts: null, role: "tool", text: `subagent_${name} · private-task`, args, result: { details } };
+  }
+
+  it.each([
+    ["partial", "Output limit"], ["timed_out", "Timed out"], ["failed", "Missing tool"],
+    ["failed", "Unknown model"], ["failed", "Model unavailable"],
+  ])("retains %s (%s) across late events and cache recovery", async (state, reason) => {
+    const store = new PiRuntimeStore();
+    const agent = { kind: "subagent", id: "a" };
+    const expected = { ...agent, label: "Audit (2)", state, reason, elapsedMs: 90, waitedMs: 0 };
+    store.accept(sessionId, ev(1, "pi_runtime", { jobs: [
+      { ...agent, label: expected.label, state: "running", elapsedMs: 30, waitedMs: 25 },
+      { ...agent, state, reason, elapsedMs: 90, waitedMs: 0, label: "replacement", summary: "private-summary",
+        error: "private-error", task: "private-task", message: "private-message", display: { label: "private-task" } },
+    ] }));
+    store.accept(sessionId, ev(2, "pi_runtime", { jobs: [
+      { ...agent, state, elapsedMs: -1, waitedMs: null, reason: "private-error" },
+      { ...agent, state: "running", elapsedMs: 500, waitedMs: 40 },
+      { ...agent, state: "completed", elapsedMs: 800 },
+    ], closed: true }));
+    expect(store.get(sessionId)?.jobs).toEqual([expected]);
+    await Promise.resolve();
+    const raw = sessionStorage.getItem("ccgui-next.piRuntime:v1") ?? localStorage.getItem("ccgui-next.piRuntime:v1");
+    expect(raw).toContain(expected.label);
+    expect(raw).not.toContain("private-");
+    const restored = new PiRuntimeStore();
+    await restored.restore();
+    expect(restored.get(sessionId)?.jobs).toEqual([expected]);
+  });
+
+  it("rejects invalid metrics, arbitrary reasons and subagent-only fields on background jobs", () => {
+    const store = new PiRuntimeStore();
+    const agent = { kind: "subagent", id: "a", state: "failed" };
+    const invalid = [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, "12", {}, null];
+    store.accept(sessionId, ev(1, "pi_runtime", { jobs: [
+      ...invalid.map(n => ({ ...agent, elapsedMs: n, waitedMs: n, label: "Job #1", reason: "Timed out: private" })),
+      job, ...["timed_out", "partial"].map(state => ({ kind: job.kind, id: job.id, state,
+        reason: "Timed out", elapsedMs: 13, waitedMs: 9 })),
+    ] }));
+    expect(store.get(sessionId)?.jobs).toEqual([agent, job]);
+  });
+
+  it("revalidates cached fields and only backfills the name from a late spawn", async () => {
+    const agent = { kind: "subagent", id: "a", state: "partial", elapsedMs: 900 };
+    const stale = { ...agent, state: "queued", elapsedMs: 1, label: "Review" };
+    const raw = JSON.stringify([{ sessionId, runId, seq: 1, updated: Date.now(), value: { jobs: [
+      { ...agent, reason: "private-error", waitedMs: -4, summary: "private-output", display: { label: "private-task" } },
+    ] } }]);
+    for (const storage of [localStorage, sessionStorage]) storage.setItem("ccgui-next.piRuntime:v1", raw);
+    const restored = new PiRuntimeStore();
+    await restored.restore();
+    expect(restored.get(sessionId)?.jobs).toEqual([agent]);
+    restored.accept(sessionId, ev(2, "pi_runtime", { jobs: [stale] }));
+    const expected = [{ ...agent, label: stale.label }];
+    expect(restored.get(sessionId)?.jobs).toEqual(expected);
+    expect(piHistoryAgents([
+      tool("wait", { jobId: agent.id, state: agent.state, display: { elapsedMs: agent.elapsedMs } }),
+      tool("spawn", { jobId: agent.id, state: stale.state, display: { elapsedMs: 1 } }, { label: stale.label }),
+    ])).toEqual(expected);
+  });
+
+  it("matches inspect metadata by unique jobId and preserves terminal snapshots and explicit names", () => {
+    const first = { jobId: "first", state: "partial", resultSummary: "private-result" };
+    const second = { jobId: "second", state: "timed_out", error: "private-error" };
+    expect(piHistoryAgents([
+      tool("spawn", { jobId: "first", state: "queued", display: { label: "Audit (2)", labelIndex: 2 } }, { label: "Audit" }),
+      tool("wait", { ...first, display: { label: "private-task", elapsedMs: 60, waitedMs: 45 } }),
+      tool("inspect", { jobs: [first, second], display: { jobs: [
+        { jobId: "second", label: "Check", elapsedMs: 83, reason: "Timed out" },
+        { jobId: "first", label: "Other", elapsedMs: 60, reason: "Output limit" },
+        { jobId: "extra", label: "private-extra", elapsedMs: 5 },
+      ] } }),
+      tool("wait", { ...first, display: { waitedMs: 0 } }),
+      tool("wait", { ...first, state: "running", display: { elapsedMs: 200, waitedMs: 20 } }),
+      tool("cancel", { ...second, state: "cancelled", display: { elapsedMs: 1 } }),
+    ])).toEqual([
+      { kind: "subagent", id: "first", state: "partial", label: "Audit (2)", elapsedMs: 60, waitedMs: 0, reason: "Output limit" },
+      { kind: "subagent", id: "second", state: "timed_out", label: "Check", elapsedMs: 83, reason: "Timed out" },
+    ]);
+  });
+
+  it("does not promote a wait timeout, task preview or broker traffic to job metadata", () => {
+    const active = { jobId: "a", state: "running" };
+    const display = { label: "private-task", elapsedMs: 0, reason: "Timed out", question: "private-question" };
+    expect(piHistoryAgents([
+      tool("spawn", { ...active, display }, { task: "private-task" }),
+      tool("wait", { ...active, timedOut: true, interrupted: true, display: { ...display, waitedMs: 0 } }),
+      tool("send", { jobId: "broker", state: "completed", display }),
+      tool("inspect", { jobs: [active], display: { jobs: [{ ...display, jobId: "a", label: "Job #12" }] } }),
+      tool("cancel", { jobId: "old", state: "cancelled" }),
+      tool("wait", { jobId: "failed", state: "failed", error: "private-error" }),
+    ])).toEqual([
+      { kind: "subagent", id: "a", state: "unknown", elapsedMs: 0, waitedMs: 0 },
+      { kind: "subagent", id: "old", state: "cancelled" },
+      { kind: "subagent", id: "failed", state: "failed" },
+    ]);
+  });
+
+  it("only takes a matching numbered suffix from a spawn display", () => {
+    const displays = [undefined, { label: "private-task" }, { label: "Audit (2)", labelIndex: 3 },
+      { label: "Audit (2)" }, { label: "Audit (1)", labelIndex: 1 }, { label: "Audit (2)", labelIndex: "2" }];
+    for (const display of displays) {
+      expect(piHistoryAgents([tool("spawn", { jobId: "a", state: "queued", display }, { label: "Audit" })]))
+        .toEqual([{ kind: "subagent", id: "a", state: "unknown", label: "Audit" }]);
+    }
+  });
+
+  it("ignores ambiguous, malformed and private inspect fields", () => {
+    const labels = ["Job #1 (2)", "private-task", "prefix private-error", "private-summary", "private-output",
+      "bad\nname", "x".repeat(81), "  ", null];
+    const jobs = labels.map((_, i) => ({ jobId: `job-${i}`, state: "failed", task: "private-task",
+      error: "private-error", errorSummary: "private-summary", resultSummary: "private-output" }));
+    const items = jobs.map(({ jobId }, i) => ({ jobId, label: labels[i], elapsedMs: 0, reason: "private-error" }));
+    expect(piHistoryAgents([
+      tool("inspect", { jobs: [null, {}, ...jobs], display: { jobs: [null, ...items,
+        { jobId: "job-0", label: "ambiguous", reason: "Unknown model", elapsedMs: 9 }] } }),
+      tool("inspect", { jobs, display: { jobs: [{ jobId: "job-0", label: "unsafe", elapsedMs: -1 }] } }),
+    ])).toEqual(jobs.map(({ jobId }, i) => ({
+      kind: "subagent", id: jobId, state: "failed", ...(i !== 0 && { elapsedMs: 0 }),
+    })));
   });
 });
 
