@@ -1,6 +1,8 @@
 use super::*;
 
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+mod ack_tests;
 mod child;
 mod host;
 mod staging;
@@ -179,7 +181,7 @@ pub(super) fn reserve_chat_run(
         return Err("run id already active".into());
     }
     // The replacement borrows exactly one live slot, including a fallback
-    // launch: switch_claude_turn retires the old process before spawning.
+    // launch: switch_followup_turn retires the old process before spawning.
     let shares_slot = session_id
         .and_then(|id| map.get(id))
         .is_some_and(|entry| Some(entry.run_id.as_str()) == replacing && entry.pid != 0);
@@ -206,17 +208,21 @@ pub(super) fn reserve_chat_run(
     Ok((killed, reader_abort))
 }
 
-// 图片和启动配置已经校验。等待 stdin 期间读取器仍可处理自动续答，领取后
-// 交给同一个读取器裁决，不能由发送端直接向可能已经恢复的进程写入。
+// Pi 的旧轮可能仍需 reader 回复工作台 RPC。交接前只传递管道，不能持锁等 reader。
 pub(super) async fn deliver_to_idle_followup(
     registry: &Arc<ProcessRegistry>,
     parked: &Arc<registry::AwaitingFollowup>,
     run_id: &str,
     payload: Option<String>,
 ) -> Result<bool, String> {
-    let stdin = match registry.get(&parked.run_id).and_then(|entry| entry.stdin) {
-        Some(stdin) if payload.is_some() => Some(stdin.lock_owned().await),
-        _ => None,
+    use registry::FollowupInput;
+    let generation = registry.get(run_id).ok_or("CCGUI_FOLLOWUP_CHANGED")?.killed;
+    let input = match registry.get(&parked.run_id).and_then(|entry| entry.stdin) {
+        Some(stdin) if parked.prefs.engine == "pi" && payload.is_some() => {
+            FollowupInput::Deferred(stdin)
+        }
+        Some(stdin) if payload.is_some() => FollowupInput::Locked(stdin.lock_owned().await),
+        _ => FollowupInput::Restart,
     };
     let (reply, result) = tokio::sync::oneshot::channel();
     let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -227,7 +233,8 @@ pub(super) async fn deliver_to_idle_followup(
         .send(registry::FollowupRequest {
             run_id: run_id.to_string(),
             payload,
-            stdin,
+            input,
+            generation,
             committed: Arc::clone(&committed),
             reply,
         })
@@ -420,9 +427,16 @@ async fn resume_or_dispatch(
         };
 
         if deliver_to_idle_followup(&run.state.processes, &waiting, &run.run_id, payload).await? {
+            // Trusted Pi launches pin a transcript path in req.session_id.
+            // The reused reader still emits the parked native session ID.
+            let session_id = if run.engine == "pi" {
+                Some(waiting.session_id.clone())
+            } else {
+                prepared.launch.req.session_id
+            };
             return Ok(SendResult {
                 run_id: run.run_id,
-                session_id: prepared.launch.req.session_id,
+                session_id,
             });
         }
     }

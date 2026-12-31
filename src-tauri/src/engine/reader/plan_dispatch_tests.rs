@@ -172,12 +172,16 @@ async fn stage_claude_frame_closes_stdin_on_write_timeout() {
     let request = crate::engine::registry::FollowupRequest {
         run_id: "r-timeout".into(),
         payload: Some("x".repeat(512 * 1024)),
-        stdin: Some(guard),
+        input: crate::engine::registry::FollowupInput::Locked(guard),
+        generation: Arc::default(),
         committed: Default::default(),
         reply,
     };
     let returned = stage_claude_frame(request).await;
-    assert!(returned.stdin.is_none());
+    assert!(matches!(
+        returned.input,
+        crate::engine::registry::FollowupInput::Restart
+    ));
     assert!(
         stdin.lock().await.is_none(),
         "timed-out partial frame must close stdin so later control replies cannot splice"

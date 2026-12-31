@@ -85,17 +85,34 @@ impl ProcessRegistry {
     }
 
     // 由读取器串行切换轮次。只有进程和管道属于旧轮，新轮使用自己的取消标志和回调。
-    pub(crate) fn switch_claude_turn(
+    pub(crate) fn switch_followup_turn(
         &self,
         session: &str,
         old: &str,
-        new: &str,
+        owner: &Arc<std::sync::atomic::AtomicBool>,
+        request: &FollowupRequest,
         reuse: bool,
     ) -> Result<ChildEntry, String> {
+        let new = request.run_id.as_str();
         let mut map = self.0.lock().map_err(|e| e.to_string())?;
         let previous = map.get(old).ok_or("CCGUI_FOLLOWUP_CHANGED")?.clone();
         let mut next = map.get(new).ok_or("CCGUI_FOLLOWUP_CHANGED")?.clone();
-        if previous.killed.load(std::sync::atomic::Ordering::SeqCst)
+        if let FollowupInput::Deferred(pipe) = &request.input {
+            if previous
+                .stdin
+                .as_ref()
+                .is_none_or(|s| !Arc::ptr_eq(s, pipe))
+            {
+                return Err("CCGUI_FOLLOWUP_CHANGED".into());
+            }
+        }
+        if previous.run_id != old
+            || !Arc::ptr_eq(&previous.killed, owner)
+            || previous.killed.load(std::sync::atomic::Ordering::SeqCst)
+            || next.run_id != new
+            || next.pid != 0
+            || !Arc::ptr_eq(&next.killed, &request.generation)
+            || request.reply.is_closed()
             || next.killed.load(std::sync::atomic::Ordering::SeqCst)
             || map.get(session).is_none_or(|e| e.run_id != old)
         {

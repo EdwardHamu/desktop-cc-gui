@@ -46,7 +46,7 @@ pub struct ChildEntry {
     /// Interactive stdin kept open past the payload (`keep_stdin_open`):
     /// control responses (question answers) are written on it. Shared by the
     /// run-id and session-id entries; `None` for one-shot runs.
-    pub stdin: Option<Arc<TokioMutex<Option<tokio::process::ChildStdin>>>>,
+    pub stdin: Option<SharedStdin>,
     /// Pending question requests (request_id -> full tool input) awaiting the
     /// user's answer; shared by both registry keys of the run.
     pub questions: Arc<Mutex<HashMap<String, Value>>>,
@@ -78,7 +78,7 @@ impl FollowupPrefs {
 
 /// A settled run kept alive for the CLI's self-started follow-up turn.
 pub(crate) struct AwaitingFollowup {
-    session_id: String,
+    pub(super) session_id: String,
     pub run_id: String,
     pub prefs: FollowupPrefs,
 }
@@ -88,10 +88,21 @@ struct ParkedTurn {
     input: Option<oneshot::Sender<FollowupRequest>>,
 }
 
+pub(crate) type SharedStdin = Arc<TokioMutex<Option<tokio::process::ChildStdin>>>;
+pub(crate) type StdinGuard = tokio::sync::OwnedMutexGuard<Option<tokio::process::ChildStdin>>;
+
+pub(crate) enum FollowupInput {
+    Locked(StdinGuard),
+    // Pi must not own the pipe while waiting for its reader to drain old RPCs.
+    Deferred(SharedStdin),
+    Restart,
+}
+
 pub(crate) struct FollowupRequest {
     pub run_id: String,
     pub payload: Option<String>,
-    pub stdin: Option<tokio::sync::OwnedMutexGuard<Option<tokio::process::ChildStdin>>>,
+    pub input: FollowupInput,
+    pub generation: Arc<std::sync::atomic::AtomicBool>,
     /// The CLI can consume a complete line before the old turn gives up ownership.
     pub committed: Arc<std::sync::atomic::AtomicBool>,
     pub reply: oneshot::Sender<Result<bool, String>>,

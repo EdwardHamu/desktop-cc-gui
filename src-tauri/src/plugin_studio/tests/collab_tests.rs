@@ -51,6 +51,38 @@ fn put(id: &str, key: &str, rev: u64) -> Value {
 }
 
 #[test]
+fn pi_handoff_never_replays_a_lost_receipt_or_inherits_a_replaced_grant() {
+    let room = Room::new();
+    let grant = room.start(false);
+    let mut patch = put("once", "a", 0);
+    patch["action"] = json!("patch");
+    patch["grantId"] = grant.clone();
+    let send =
+        |run: &str, request| web_agent_request(&room.db, &room.path, "w", "local", run, request);
+    // The mutation commits but the pipe carrying the receipt is lost.
+    let committed = send("old", patch.clone()).unwrap();
+    let receipt = send(
+        "next",
+        json!({"action":"receipt","grantId":grant,"operationId":"once"}),
+    )
+    .unwrap();
+    assert_eq!(committed["action"], "patch");
+    assert_eq!(committed["status"], "applied");
+    assert_eq!(committed["stateRev"], 1);
+    let mut expected = committed;
+    expected["action"] = json!("receipt");
+    assert_eq!(receipt, expected);
+    let replacement = room.start(false);
+    assert_ne!(replacement, grant);
+    patch["operationId"] = json!("late");
+    patch["ops"][0]["key"] = json!("b");
+    assert!(send("next", patch).is_err());
+    let state = room.pi(&replacement, json!({"action":"state"})).unwrap();
+    assert_eq!(state["values"], json!({"a":"once"}));
+    assert_eq!(state["stateRev"], 1);
+}
+
+#[test]
 fn web_collab_scope_is_fixed_and_leases_never_follow_a_session_or_page_change() {
     let room = Room::new();
     let g = room.start(true);

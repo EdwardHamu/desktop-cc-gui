@@ -444,8 +444,8 @@ impl GoalRpc {
             return Err(STALE);
         }
         let stdin = entry.stdin.ok_or(STALE)?;
-        // A racing handoff holds the stdin lock while waiting for the
-        // reader. Never await it from that same reader.
+        // The reader also drives pending Studio responses. Never wait here
+        // for a write that needs this same reader to make progress.
         let mut guard = stdin.try_lock().map_err(|_| BUSY)?;
         let writer = guard.as_mut().ok_or(STALE)?;
         let line = format!("{frame}\n");
@@ -605,8 +605,14 @@ const emit = frame => console.log(JSON.stringify(frame));
 const status = statusText => emit({type:'extension_ui_request',method:'setStatus',statusKey:'goal',statusText});
 const notify = message => emit({type:'extension_ui_request',method:'notify',notifyType:'info',message});
 const mode = process.argv[1];
+let finishPause;
 require('readline').createInterface({input:process.stdin}).on('line', line => {
-  const {id,type,message} = JSON.parse(line);
+  const {id,type,message,value} = JSON.parse(line);
+  if(type==='extension_ui_response'){
+    if(id!=='studio-pause' || !JSON.parse(value).error || !finishPause) process.exit(2);
+    finishPause();
+    finishPause = null;
+  }
   const ack = data => emit({id,type:'response',command:type,success:true,data});
   if(type==='get_state') ack({sessionId:mode==='wrong'?'other':'session'});
   if(type==='get_commands') ack({commands:mode==='absent'?[]:[{name:'goal',source:'extension',
@@ -614,8 +620,13 @@ require('readline').createInterface({input:process.stdin}).on('line', line => {
   if(type==='prompt'){
     if(mode!=='ok') require('fs').writeFileSync('unexpected-prompt','1');
     if(message==='/goal pause'){
-      status('paused'); notify('Goal paused: test'); ack({disposition:'handled'});
-      emit({type:'agent_end'}); emit({type:'agent_settled'});
+      // Even a denied Studio request must be answered on this pipe while
+      // the correlated Goal command is still waiting for its response.
+      finishPause = () => {
+        status('paused'); notify('Goal paused: test'); ack({disposition:'handled'});
+        emit({type:'agent_end'}); emit({type:'agent_settled'});
+      };
+      emit({type:'extension_ui_request',method:'input',title:'ccgui:apps:v1',id:'studio-pause'});
     } else if(message==='/goal test'){
       notify('Goal started: test'); ack({disposition:'handled'});
       emit({type:'agent_start'}); status('active');

@@ -1,13 +1,14 @@
 import { WS, resetStore, engineDeps } from "./chat-store-test-fixture";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { assert, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type SessionMeta } from "@/lib/ipc";
 import i18n from "@/lib/i18n";
 import { useChatStore } from "./store";
-import { EMPTY_SESSION, routeRun } from "./store/stream";
+import { EMPTY_SESSION, routeRun, runRouting } from "./store/stream";
 import { sessionKey } from "./store/persistence";
 import { listenEngineEvents } from "@/lib/events";
-import { handleEngineEvents } from "./store/engine-events";
-import { registerRuntimeSwitchHooks, registerTurnHooks } from "@/features/plugins/runtime/hooks";
+import { handleEngineEvents, optimisticMeta } from "./store/engine-events";
+import { piRuntime } from "./store/pi-runtime";
+import { registerRuntimeSwitchHooks, registerSessionHooks, registerTurnHooks } from "@/features/plugins/runtime/hooks";
 
 describe("stop during an in-flight send", () => {
   beforeEach(resetStore);
@@ -127,6 +128,91 @@ describe("stop during an in-flight send", () => {
 
 describe("Pi send routing", () => {
   beforeEach(resetStore);
+
+  it("reports the native Pi session and acknowledged run to the plugin, not the history file", async () => {
+    const sessionId = "550e8400-e29b-41d4-a716-446655440000";
+    const tab = { engine: "pi", sessionId, workspacePath: WS };
+    const filePath = "E:\\会话 目录\\🚀\\2026-12-30_resume.jsonl";
+    const meta = { ...optimisticMeta("pi", sessionId, WS, "resume"), filePath };
+    useChatStore.setState({ activeEngine: "pi", sessions: [meta], openTabs: [tab], active: tab });
+    const onStarted = vi.fn();
+    const ack = { runId: "pi-acknowledged", sessionId };
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce(ack);
+
+    expect(await useChatStore.getState().send("resume", [], { onStarted })).toBe(true);
+    expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining(tab));
+    expect(useChatStore.getState().bySession[sessionKey("pi", sessionId, WS)].historySource?.filePath).toBe(filePath);
+    handleEngineEvents([{ ...ack, engine: "pi", seq: 1, kind: "done", data: {} }], engineDeps());
+    expect(onStarted).toHaveBeenCalledExactlyOnceWith({ runId: "pi-acknowledged", sessionId });
+  });
+
+  it("keeps one Pi session when adoption and a parked follow-up both outrun their ACKs", async () => {
+    const sessionId = "7284b13b-d29a-4ec4-b802-6dfade720f12";
+    const tab = { engine: "pi", sessionId, workspacePath: WS };
+    const pending = { ...tab, sessionId: null };
+    const key = sessionKey("pi", sessionId, WS);
+    const get = useChatStore.getState;
+    useChatStore.setState({ activeEngine: "pi", sessions: [], openTabs: [pending], active: pending });
+    const onCreated = vi.fn();
+    const onStarted = vi.fn();
+    const afterTurn = vi.fn();
+    const offSession = registerSessionHooks("test.pi-early", { onCreated });
+    const offTurn = registerTurnHooks("test.pi-early", { afterTurn });
+    try {
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+        assert(runId);
+        handleEngineEvents([
+          { ...pending, runId, seq: 1, kind: "session", data: sessionId },
+        ], engineDeps());
+        expect(runRouting.get(runId)).toBe(key);
+        return { runId, sessionId };
+      });
+      expect(await get().send("first", [])).toBe(true);
+      const first = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+      expect(runRouting.get(first)).toBe(key);
+      expect(onCreated).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ engine: "pi", sessionId }));
+      handleEngineEvents([
+        { ...tab, runId: first, seq: 2, kind: "done", data: { awaitingFollowup: true } },
+      ], engineDeps());
+      expect(piRuntime.get(sessionId)?.parkedRunId).toBe(first);
+
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+        assert(runId);
+        const event = { ...tab, runId };
+        handleEngineEvents([
+          { ...event, seq: 1, kind: "session", data: sessionId },
+          { ...event, seq: 2, kind: "pi_runtime", data: { continuedFrom: first } },
+          { ...event, seq: 3, kind: "delta", data: "answer" },
+          { ...event, seq: 4, kind: "done", data: { awaitingFollowup: true } },
+        ], engineDeps());
+        // A terminal event can settle the transcript, but afterTurn must wait for the ACK.
+        await Promise.resolve();
+        expect(get().bySession[key].streaming).toBe(false);
+        expect(afterTurn).toHaveBeenCalledTimes(1);
+        expect(onStarted).not.toHaveBeenCalled();
+        return { runId: event.runId, sessionId };
+      });
+      expect(await get().send("follow-up", [], { onStarted })).toBe(true);
+      const second = vi.mocked(ipc.sendMessage).mock.calls[1][0].runId!;
+      expect(second).not.toBe(first);
+      expect(ipc.sendMessage).toHaveBeenNthCalledWith(2, expect.objectContaining(tab));
+      expect(onStarted).toHaveBeenCalledExactlyOnceWith({ runId: second, sessionId });
+      expect(afterTurn.mock.calls.map(([event]) => event)).toEqual(
+        [first, second].map(runId => expect.objectContaining({ runId, turnId: runId, sessionId, status: "completed" })),
+      );
+      expect(onCreated).toHaveBeenCalledTimes(1);
+      expect(get().active).toEqual(tab);
+      expect(get().openTabs).toEqual([tab]);
+      expect(Object.keys(get().bySession)).toEqual([key]);
+      expect(get().bySession[key].messages.map(m => m.text)).toEqual(["first", "follow-up", "answer"]);
+      expect(runRouting.has(second)).toBe(false);
+      expect(piRuntime.get(sessionId)?.parkedRunId).toBe(second);
+    } finally {
+      offTurn();
+      offSession();
+      piRuntime.forget(sessionId);
+    }
+  });
 
   it.each([true, false])("restricts Studio to interactive Pi messages (host=%s)", async (host) => {
     const tab = { engine: "pi", sessionId: "studio-42", workspacePath: WS };

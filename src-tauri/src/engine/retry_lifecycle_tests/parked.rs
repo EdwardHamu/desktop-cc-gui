@@ -243,6 +243,34 @@ async fn parked_claude() -> (RunContext, TurnState) {
     (ctx, state)
 }
 
+#[tokio::test]
+async fn pi_followup_does_not_lock_out_studio_before_the_reader_claims_it() {
+    let (mut ctx, mut state) = parked_claude().await;
+    ctx.core.engine_id = "pi".into();
+    ctx.core.followup.as_mut().unwrap().engine = "pi".into();
+    ctx.core.observe_pi(&mut state, &pi_spawn(), false);
+    ctx.core
+        .dispatch_event(&mut state, EngineEvent::AgentSettled);
+    let registry = &ctx.core.registry;
+    let parked = registry.awaiting_followup("session").unwrap();
+    let send = deliver_to_idle_followup(registry, &parked, "new", Some("{}".into()));
+    tokio::pin!(send);
+    tokio::select! {
+        biased;
+        result = &mut send => panic!("premature delivery: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    let stdin = registry.get("old").unwrap().stdin.unwrap();
+    assert!(stdin.try_lock().is_ok(), "reader cannot reply to Studio");
+    ctx.core.observe_pi(
+        &mut state,
+        &serde_json::json!({"type":"agent_start"}),
+        false,
+    );
+    assert_eq!(send.await.unwrap_err(), "CCGUI_FOLLOWUP_CHANGED");
+    assert_eq!(registry.get("session").unwrap().run_id, "old");
+}
+
 async fn submit_parked(
     ctx: &mut RunContext,
     state: &mut TurnState,
@@ -253,8 +281,12 @@ async fn submit_parked(
     let send = deliver_to_idle_followup(&registry, &parked, "new", payload);
     let accept = async {
         let request = state.followup_rx.take().unwrap().await.unwrap();
+        if ctx.core.engine_id == "pi" {
+            reader::submit_pi_for_test(ctx, state, request).await;
+            return;
+        }
         let mut request = reader::stage_claude_frame(request).await;
-        let result = reader::accept_claude_turn(ctx, state, &mut request, false).await;
+        let result = reader::accept_followup(ctx, state, &mut request, false).await;
         request.reply.send(result).unwrap();
     };
     tokio::join!(send, accept).0

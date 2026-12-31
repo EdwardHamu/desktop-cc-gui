@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::registry::FollowupInput;
 
 pub(super) type ParkedCodeBuddy = (
     crate::engine::registry::ChildEntry,
@@ -72,15 +73,14 @@ pub(super) fn frame_live(
     request: &crate::engine::registry::FollowupRequest,
 ) -> bool {
     !request.reply.is_closed()
-        && ctx
-            .core
-            .registry
-            .get(&request.run_id)
-            .is_some_and(|next| !next.killed.load(std::sync::atomic::Ordering::SeqCst))
+        && ctx.core.registry.get(&request.run_id).is_some_and(|next| {
+            Arc::ptr_eq(&next.killed, &request.generation)
+                && !next.killed.load(std::sync::atomic::Ordering::SeqCst)
+        })
 }
 
 // 开始写之前仍能无损取消并恢复登记。写入半帧后则只能关闭旧进程。
-pub(super) fn begin_claude_frame(
+pub(super) fn begin_followup(
     ctx: &RunContext,
     state: &mut TurnState,
     request: crate::engine::registry::FollowupRequest,
@@ -97,7 +97,8 @@ pub(super) fn begin_claude_frame(
 pub(in crate::engine) async fn stage_claude_frame(
     mut request: crate::engine::registry::FollowupRequest,
 ) -> crate::engine::registry::FollowupRequest {
-    if let (Some(mut guard), Some(payload)) = (request.stdin.take(), request.payload.take()) {
+    let input = std::mem::replace(&mut request.input, FollowupInput::Restart);
+    if let (FollowupInput::Locked(mut guard), Some(payload)) = (input, request.payload.take()) {
         let ok = if let Some(stdin) = guard.as_mut() {
             matches!(
                 tokio::time::timeout(READER_SETTLE_GRACE, stdin.write_all(payload.as_bytes()))
@@ -108,19 +109,19 @@ pub(in crate::engine) async fn stage_claude_frame(
             false
         };
         if ok {
-            request.stdin = Some(guard);
+            request.input = FollowupInput::Locked(guard);
         } else {
             // 超时或出错时管道可能已残留半帧，必须关闭写端，禁止后续控制回复拼接。
             *guard = None;
         }
-    } else {
-        request.stdin = None;
     }
     request
 }
 
 pub(super) async fn finish_frame(request: &mut crate::engine::registry::FollowupRequest) -> bool {
-    let Some(mut guard) = request.stdin.take() else {
+    let FollowupInput::Locked(mut guard) =
+        std::mem::replace(&mut request.input, FollowupInput::Restart)
+    else {
         return false;
     };
     let Some(writer) = guard.as_mut() else {
@@ -140,7 +141,7 @@ pub(super) async fn finish_frame(request: &mut crate::engine::registry::Followup
     ok
 }
 
-pub(in crate::engine) async fn accept_claude_turn(
+pub(in crate::engine) async fn accept_followup(
     ctx: &mut RunContext,
     state: &mut TurnState,
     request: &mut crate::engine::registry::FollowupRequest,
@@ -155,16 +156,14 @@ pub(in crate::engine) async fn accept_claude_turn(
     if ctx.killed.load(SeqCst) {
         return Err("CCGUI_FOLLOWUP_CHANGED".into());
     }
-    // 半帧不可撤销，取消后必须关闭管道，不能把半帧留给下一条消息。
-    if request.reply.is_closed() {
-        let registry = Arc::clone(registry);
-        let old = ctx.core.run_id.clone();
-        tokio::task::spawn_blocking(move || registry.kill(&old));
-        return Err("CCGUI_FOLLOWUP_CHANGED".into());
-    }
-    let reuse = queued || request.stdin.is_some();
-    let activated = registry.switch_claude_turn(&session, &ctx.core.run_id, &request.run_id, reuse);
+    let reuse = queued || !matches!(request.input, FollowupInput::Restart);
+    let activated =
+        registry.switch_followup_turn(&session, &ctx.core.run_id, &ctx.killed, request, reuse);
     let (Ok(entry), true) = (&activated, reuse) else {
+        if matches!(request.input, FollowupInput::Deferred(_)) {
+            // The reader owns a partial frame and closes it on failure.
+            return Err("CCGUI_FOLLOWUP_CHANGED".into());
+        }
         let registry = Arc::clone(registry);
         let run = ctx.core.run_id.clone();
         tokio::task::spawn_blocking(move || registry.kill(&run))
@@ -195,6 +194,10 @@ pub(in crate::engine) async fn accept_claude_turn(
             "pi_runtime",
             serde_json::json!({ "continuedFrom": previous }),
         );
+    }
+    // Pi withholds both the final brace and newline until after activation.
+    if matches!(request.input, FollowupInput::Deferred(_)) {
+        return Ok(true);
     }
     if ctx.killed.load(SeqCst) || (!queued && !finish_frame(request).await) {
         ctx.dispatch_event(

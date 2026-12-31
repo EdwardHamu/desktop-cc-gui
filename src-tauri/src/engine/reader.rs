@@ -49,16 +49,34 @@ mod dispatch;
 mod frame;
 mod handoff;
 mod pi;
+mod pi_writes;
 mod process;
 mod settle;
 mod transport;
 
-pub(super) use handoff::{accept_claude_turn, stage_claude_frame};
+pub(super) use handoff::{accept_followup, stage_claude_frame};
 use handoff::{
-    begin_claude_frame, finish_frame, frame_live, park_codebuddy, write_codebuddy_prompt,
+    begin_followup, finish_frame, frame_live, park_codebuddy, write_codebuddy_prompt,
     ParkedCodeBuddy,
 };
 pub(crate) use process::run_process_reader;
+
+#[cfg(test)]
+pub(super) async fn submit_pi_for_test(
+    ctx: &mut RunContext,
+    state: &mut TurnState,
+    request: super::registry::FollowupRequest,
+) {
+    let mut frame = frame::Frame::Idle;
+    let mut writes = pi_writes::PiWrites::default();
+    frame.begin(request);
+    let guard = frame.acquire().await;
+    frame.start_pi(ctx, state, guard);
+    frame.stage_pi().await.unwrap();
+    frame.commit_pi(ctx, state, &mut writes).await.unwrap();
+    assert_eq!(writes.advance().await, Some(Ok(())));
+}
+
 use settle::finish_process;
 pub(super) use transport::redact_secrets;
 pub use transport::sweep_staging_dirs;

@@ -5,6 +5,14 @@ use crate::engine::pi_studio;
 use crate::engine::reader::frame::Frame;
 use crate::engine::registry::ToolPermissionDecision;
 
+enum Input {
+    Line(std::io::Result<LineRead>),
+    Again,
+    Acquired(Option<crate::engine::registry::StdinGuard>),
+    Stage(Result<(), &'static str>),
+    CommitPi,
+}
+
 enum ReadAction {
     Line(Vec<u8>),
     Again,
@@ -39,6 +47,7 @@ struct PiControl {
     deferred_settlement: bool,
     expected_session: Option<String>,
     studio: Option<pi_studio::Bridge>,
+    writes: pi_writes::PiWrites,
 }
 
 #[derive(Default)]
@@ -109,36 +118,49 @@ impl Pipe {
         frame: &mut Frame,
         can_switch: bool,
         child_exited: bool,
-    ) -> Option<std::io::Result<LineRead>> {
+    ) -> Input {
         let handoff = !matches!(frame, Frame::Idle);
         let queued = matches!(frame, Frame::Queued(_));
         let frame_ready = queued || matches!(frame, Frame::Staged { .. });
-        if queued && can_switch {
-            None
+        if matches!(frame, Frame::PiWriting { .. }) {
+            tokio::select! {
+                line = read_line_capped(&mut self.reader, &mut self.line_buf) => Input::Line(line),
+                result = frame.stage_pi() => Input::Stage(result),
+            }
+        } else if matches!(frame, Frame::PiStaged { .. }) && can_switch {
+            tokio::select! {
+                biased;
+                line = read_line_capped(&mut self.reader, &mut self.line_buf) => Input::Line(line),
+                _ = std::future::ready(()) => Input::CommitPi,
+            }
+        } else if matches!(frame, Frame::Waiting { .. }) && can_switch {
+            // An RPC or an automatic callback that was already readable wins.
+            // A cancelled partial read also belongs to the old run.
+            tokio::select! {
+                biased;
+                line = read_line_capped(&mut self.reader, &mut self.line_buf) => Input::Line(line),
+                guard = frame.acquire() => {
+                    if self.line_buf.is_empty() {
+                        Input::Acquired(guard)
+                    } else {
+                        Input::Again
+                    }
+                }
+            }
+        } else if queued && can_switch {
+            Input::Again
         } else if (handoff || state.followup_rx.is_some()) && !child_exited {
             tokio::select! {
                 biased;
-                line = read_line_capped(&mut self.reader, &mut self.line_buf) => Some(line),
+                line = read_line_capped(&mut self.reader, &mut self.line_buf) => Input::Line(line),
                 request = async { state.followup_rx.as_mut()?.await.ok() }, if !handoff && can_switch => {
                     state.followup_rx = None;
                     if let Some(request) = request {
-                        if let Some(mut request) = begin_claude_frame(ctx, state, request) {
-                            if request.stdin.is_some() && request.payload.is_some() {
-                                *frame = Frame::Writing {
-                                    write: Box::pin(stage_claude_frame(request)),
-                                    needs_reply: false,
-                                };
-                            } else {
-                                request.stdin = None;
-                                request.payload = None;
-                                *frame = Frame::Staged {
-                                    request,
-                                    needs_reply: false,
-                                };
-                            }
+                        if let Some(request) = begin_followup(ctx, state, request) {
+                            frame.begin(request);
                         }
                     }
-                    None
+                    Input::Again
                 }
                 Some((request, needs_reply)) = async {
                     match frame {
@@ -147,12 +169,12 @@ impl Pipe {
                     }
                 } => {
                     *frame = Frame::Staged { request, needs_reply };
-                    None
+                    Input::Again
                 }
-                _ = std::future::ready(()), if frame_ready && can_switch => None,
+                _ = std::future::ready(()), if frame_ready && can_switch => Input::Again,
             }
         } else {
-            Some(read_line_capped(&mut self.reader, &mut self.line_buf).await)
+            Input::Line(read_line_capped(&mut self.reader, &mut self.line_buf).await)
         }
     }
 }
@@ -169,6 +191,7 @@ impl Control {
         // Drain that request before closing stdin or publishing a parked turn.
         if self.pi.deferred_settlement
             && !self.pi.goal.pending()
+            && !self.pi.writes.pending()
             && !state.saw_error
             && !state.saw_done
         {
@@ -207,21 +230,61 @@ impl Control {
         let frame_ready = queued || matches!(frame, Frame::Staged { .. });
         let followup_deadline = state.followup_deadline.filter(|_| !goal.pending());
         // read_line_capped 可在半行处让出执行权，此时仍不能把剩余字节归入新轮。
-        let can_switch =
-            can_commit && output.pipe.line_buf.is_empty() && !child_exited && !goal.pending();
+        if !can_commit && frame.yield_to_callback(&mut pi.writes) {
+            return ReadAction::Again;
+        }
+        let writing = pi.writes.pending() && !frame.pi_partial();
+        let can_switch = can_commit
+            && output.pipe.line_buf.is_empty()
+            && !child_exited
+            && !goal.pending()
+            && !writing;
+        let waiting = matches!(frame, Frame::Waiting { .. });
         let deadline = state.next_permission_deadline();
         let read = tokio::select! {
             // 已经到达的自动续答优先于待投递消息。只在驻留时排序，不影响其他引擎和权限超时。
             action = output.pipe.next_input(ctx, state, frame, can_switch, child_exited) => match action {
-                Some(line) => line,
-                None => {
+                Input::Line(line) => line,
+                Input::Acquired(guard) => {
+                    frame.start_pi(ctx, state, guard);
+                    return ReadAction::Again;
+                }
+                Input::Stage(result) => {
+                    if let Err(error) = result {
+                        ctx.dispatch_event(state, EngineEvent::Error(error.into()));
+                        return ReadAction::Stop;
+                    }
+                    return ReadAction::Again;
+                }
+                Input::CommitPi => {
+                    if output.pipe.line_buf.is_empty() {
+                        if let Err(error) = frame.commit_pi(ctx, state, &mut pi.writes).await {
+                            ctx.dispatch_event(state, EngineEvent::Error(error.into()));
+                            return ReadAction::Stop;
+                        }
+                    }
+                    return ReadAction::Again;
+                }
+                Input::Again => {
+                    if !waiting && matches!(frame, Frame::Waiting { .. })
+                        && !reset_process_diagnostics(ctx, stderr_reset).await
+                    {
+                        frame.start_pi(ctx, state, None);
+                    }
                     if frame_ready && can_switch && output.pipe.line_buf.is_empty() {
                         frame.commit(ctx, state, stderr_reset, queued).await;
                     }
                     return ReadAction::Again;
                 }
             },
-            Some(control) = goal.recv(), if pi_live && !handoff => {
+            Some(result) = pi.writes.advance(), if writing && !child_exited => {
+                if let Err(error) = result {
+                    ctx.dispatch_event(state, EngineEvent::Error(error.into()));
+                    return ReadAction::Stop;
+                }
+                return ReadAction::Again;
+            }
+            Some(control) = goal.recv(), if pi_live && !handoff && !writing => {
                 if let Some(prefs) = &ctx.core.followup {
                     goal.control(control, state.awaiting_followup, &prefs.workspace).await;
                 }
@@ -289,6 +352,9 @@ impl Control {
             },
             _ = &mut output.exit_rx, if !child_exited => {
                 output.child_exited = true;
+                pi.writes.close(ctx, state);
+                *frame = Frame::Idle;
+                state.followup_rx = None;
                 settle::sweep_after_exit(ctx);
                 return ReadAction::Again;
             }
@@ -345,22 +411,45 @@ async fn parse_output(
     crate::engine::activity::output(&ctx.core.run_id, &ctx.core.engine_id);
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
         if ctx.core.engine_id == "pi" && pi_studio::reserved(&value) {
+            if child_exited
+                || state.saw_done
+                || state.saw_error
+                || ctx.killed.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok((Vec::new(), false));
+            }
+            // Refuse overload before a Studio mutation, never after replaying it.
+            if pi.writes.full() {
+                return Err(pi_writes::REPLY_FAILED.into());
+            }
             let live = pi.chat
-                && !child_exited
-                && !state.saw_done
-                && !state.saw_error
                 && !state.awaiting_followup
                 && state.pi.as_ref().is_some_and(|pi| pi.started);
-            let reply = pi_studio::respond(
+            let reply = pi_studio::prepare_response(
                 ctx,
                 pi.studio.as_mut().filter(|_| live),
                 &value,
                 state.native_session_id.as_deref(),
-            );
-            reply.await?;
+            )
+            .await;
+            if let Some(line) = reply {
+                pi.writes
+                    .response(ctx, state.native_session_id.clone(), line)?;
+            }
             return Ok((Vec::new(), false));
         }
         if pi.chat {
+            if value["type"] == "response"
+                && value["command"] == "get_state"
+                && value["id"] == "ccgui-handoff-state"
+            {
+                if value["success"] != true
+                    || value["data"]["sessionId"].as_str() != state.native_session_id.as_deref()
+                {
+                    return Err("CCGUI_FOLLOWUP_CHANGED".into());
+                }
+                return Ok((Vec::new(), false));
+            }
             if pi.goal.pending()
                 && value["type"] == "response"
                 && value["command"] == "get_state"
@@ -644,6 +733,7 @@ fn open_control(ctx: &RunContext) -> Control {
             deferred_settlement: false,
             expected_session: None,
             studio: None,
+            writes: Default::default(),
         },
         // A decline may have to wait for a partial user frame to release stdin.
         // Keep draining stdout and surface a failed reply to its original owner.
@@ -751,7 +841,9 @@ pub(crate) async fn run_process_reader(
                     // A duplicate settlement cannot re-park or steal a pending send.
                     continue;
                 }
-                if control.pi.goal.pending() {
+                if control.pi.goal.pending()
+                    || (control.pi.writes.pending() && !control.frame.pi_partial())
+                {
                     control.pi.deferred_settlement = true;
                     continue;
                 }
@@ -809,6 +901,8 @@ pub(crate) async fn run_process_reader(
     }
     // EOF、超时和退出均不能把未提交的帧留在 stdin 上，也不能让调用方等到 wait() 之后。
     drop(control.frame);
+    control.pi.writes.close(&ctx, &mut state);
+    state.followup_rx = None;
     if let Outcome::Error(error) = control.pi.goal.eof() {
         if !ctx.killed.load(std::sync::atomic::Ordering::SeqCst) {
             ctx.dispatch_event(&mut state, EngineEvent::Error(error.into()));
@@ -824,6 +918,10 @@ pub(crate) async fn run_process_reader(
     )
     .await;
 }
+
+#[cfg(test)]
+#[path = "process_pi_tests.rs"]
+mod pi_tests;
 
 #[cfg(all(test, unix))]
 #[path = "process_tests.rs"]

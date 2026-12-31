@@ -331,15 +331,15 @@ pub(super) fn reserved(frame: &Value) -> bool {
         && frame["title"] == MARKER
 }
 
-pub(super) async fn respond(
+// Only the sequential reader may authorize and execute an operation. The
+// resulting line is data, never a closure that could replay a mutation.
+pub(super) async fn prepare_response(
     ctx: &RunContext,
     bridge: Option<&mut Bridge>,
     frame: &Value,
     session: Option<&str>,
-) -> Result<(), String> {
-    let Some(id) = frame["id"].as_str().filter(|s| !s.is_empty()) else {
-        return Ok(());
-    };
+) -> Option<String> {
+    let id = frame["id"].as_str().filter(|s| !s.is_empty())?;
     let result = match (bridge, frame["placeholder"].as_str()) {
         (Some(bridge), Some(body)) => bridge.request(ctx, body, session).await,
         _ => Err(UNAVAILABLE.into()),
@@ -351,13 +351,7 @@ pub(super) async fn respond(
     let line = json!({
         "type": "extension_ui_response", "id": id, "value": value.to_string()
     });
-    let write = ctx
-        .core
-        .registry
-        .write_line(&ctx.core.run_id, line.to_string());
-    tokio::time::timeout(std::time::Duration::from_secs(10), write)
-        .await
-        .map_err(|_| "Timed out replying to Pi workspace tool")?
+    Some(format!("{line}\n"))
 }
 
 #[cfg(test)]
