@@ -58,11 +58,28 @@ jobs:
           done
           exit 1
 
-      - name: Verify app architecture
+      - name: Verify ARM64 architecture and macOS 14.0 compatibility
+        shell: bash
         run: |
           app="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/CC GUI.app"
-          executable=$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")
-          lipo "$app/Contents/MacOS/$executable" -verify_arch arm64
+          plist="$app/Contents/Info.plist"
+          executable=$(plutil -extract CFBundleExecutable raw "$plist")
+          binary="$app/Contents/MacOS/$executable"
+          lipo "$binary" -verify_arch arm64
+
+          # The runner and SDK can be newer than Sonoma. Check both runtime floors.
+          plist_min=$(plutil -extract LSMinimumSystemVersion raw "$plist")
+          binary_min=$(xcrun vtool -arch arm64 -show-build "$binary" | awk '$1 == "minos" {print $2}')
+          echo "Minimum macOS: Info.plist=$plist_min, ARM64 Mach-O=$binary_min"
+          node - "$plist_min" "$binary_min" <<'NODE'
+          for (const version of process.argv.slice(2)) {
+            const [major, minor = 0, patch = 0] = version.split(".").map(Number);
+            if (!/^\d+(?:\.\d+){0,2}$/.test(version) ||
+                major > 14 || (major === 14 && (minor > 0 || patch > 0))) {
+              throw new Error(`Expected a valid minimum macOS version <= 14.0, got "${version}"`);
+            }
+          }
+          NODE
 
       - name: Get version
         id: version
